@@ -1,0 +1,91 @@
+//! `nightrust --shot <what> <seconds> <out.bmp> [lyricsfile.json [style]]`: renders one frame without
+//! opening a window. `what` is a style name, `night`, `desktop`, `player:<image>` or `panel`.
+use crate::config::{Config, Palette, Rgb, Style};
+use crate::lyrics::{Song, Status};
+use crate::painter::{Painter, rect};
+use crate::panel::{self, Info, Panel};
+use crate::scene::{self, CoverArt};
+use crate::styles::{self, View};
+use std::error::Error;
+
+pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
+    let [what, t, out, rest @ ..] = args else { return Err("usage: --shot <what> <seconds> <out.bmp> [lyrics]".into()) };
+    let t: f32 = t.parse()?;
+    let song = match rest.first() {
+        Some(f) => {
+            let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(f)?)?;
+            v["lyricsfile"]
+                .as_str()
+                .and_then(Song::from_lyricsfile)
+                .or_else(|| v["syncedLyrics"].as_str().and_then(Song::from_lrc))
+                .ok_or("no lyrics in file")?
+        }
+        None => Song::demo(),
+    };
+    let mut p = Painter::new()?;
+    let mut cfg = Config::default();
+    let pal = cfg.palette();
+    let k = 1.5;
+    let (w, h) = if what == "panel" { (panel::W * k, panel::H * k) } else { (1920.0, 1080.0) };
+    let target = p.offscreen(w as u32, h as u32)?;
+    let night = View {
+        cx: w / 2.0, cy: h * scene::NIGHT_LYRICS, w, h: h * 0.8, size: h * 0.085, alpha: 1.0, icons: true, shadow: false,
+    };
+    let glow = |p: &mut Painter, pal: Palette| scene::glow(p, w, h, t, 0.7, cfg.thickness, cfg.glow, pal, 1.0);
+    if let Some(path) = what.strip_prefix("player:") {
+        let c = crate::media::decode(&std::fs::read(path)?)?;
+        let sharp = p.image(c.w, c.h, &c.bgra)?;
+        let soft = p.blurred(&sharp, c.w.min(c.h) as f32 * 0.035)?;
+        let pal = Palette::from_cover(&c.bgra).unwrap_or(pal);
+        p.begin(&target);
+        scene::player(&mut p, w, h, Some(&CoverArt { sharp, soft }), "Title", "Artist", true, (0.0, 0.0), 1.0, 1.0);
+        glow(&mut p, pal);
+        let style = rest.get(1).and_then(|n| Style::ALL.into_iter().find(|s| s.name().eq_ignore_ascii_case(n)));
+        p.clip(rect(0.0, 0.0, w, h * scene::PLAYER_LYRICS_END));
+        styles::draw(style.unwrap_or(cfg.style), &mut p, &song, t, scene::player_view(w, h, 1.0, true, 1.0), pal);
+        p.unclip();
+    } else {
+        p.begin(&target);
+        match what.as_str() {
+            "night" => {
+                scene::night(&mut p, w, h, 1.0, 0.8);
+                glow(&mut p, pal);
+                styles::draw(cfg.style, &mut p, &song, t, night, pal);
+            }
+            "desktop" => {
+                p.fill(rect(0.0, 0.0, w, h), 0.0, Rgb(0.93, 0.94, 0.95), 1.0);
+                glow(&mut p, pal);
+                let size = h * 0.058;
+                let v = View { cy: h * cfg.position, size, h: size * 7.0, shadow: true, ..night };
+                styles::draw(cfg.style, &mut p, &song, t, v, pal);
+            }
+            "panel" => {
+                let info = Info {
+                    title: "", artist: "", status: Status::Idle, song: &song, t, displays: 1, autostart: false,
+                };
+                Panel::default().draw(&mut p, k, &mut cfg, pal, &info);
+            }
+            name => {
+                let style = Style::ALL.into_iter().find(|s| s.name().eq_ignore_ascii_case(name)).ok_or("unknown style")?;
+                p.fill(rect(0.0, 0.0, w, h), 0.0, Rgb::BLACK, 1.0);
+                styles::draw(style, &mut p, &song, t, night, pal);
+            }
+        }
+    }
+    p.end()?;
+    let px = p.read(&target)?;
+    let mut f = Vec::with_capacity(px.len() + 54);
+    f.extend(b"BM");
+    f.extend((px.len() as u32 + 54).to_le_bytes());
+    f.extend([0; 4]);
+    f.extend(54u32.to_le_bytes());
+    f.extend(40u32.to_le_bytes());
+    f.extend((w as i32).to_le_bytes());
+    f.extend((-(h as i32)).to_le_bytes()); // negative: rows run top to bottom
+    f.extend(1u16.to_le_bytes());
+    f.extend(32u16.to_le_bytes());
+    f.extend([0; 24]);
+    f.extend(px);
+    std::fs::write(out, f)?;
+    Ok(())
+}
