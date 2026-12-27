@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>nightrust</title>
+<style>html,body{margin:0;background:#000;overflow:hidden}iframe{width:100vw;height:100vh;border:0}</style>
+<div id="p"></div>
+<script>
+// The only page the hidden engine shows for YouTube Music: it plays songs and fetches lists.
+// Everything visible is drawn by nightrust itself.
+const send = m => chrome.webview.postMessage(m);
+const ORIGIN = 'https://music.youtube.com';
+const cookie = n => document.cookie.split('; ').find(c => c.startsWith(n + '='))?.slice(n.length + 1);
+const secret = () => cookie('SAPISID') ?? cookie('__Secure-3PAPISID');
+
+async function api(endpoint, body) {
+  const headers = {'content-type': 'application/json'};
+  const s = secret();
+  if (s) {
+    const now = Math.floor(Date.now() / 1000);
+    const sum = await crypto.subtle.digest('SHA-1', new TextEncoder().encode(`${now} ${s} ${ORIGIN}`));
+    headers.authorization = `SAPISIDHASH ${now}_` + [...new Uint8Array(sum)].map(b => b.toString(16).padStart(2, '0')).join('');
+    headers['x-goog-authuser'] = '0';
+    headers['x-origin'] = ORIGIN;
+  }
+  const day = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const client = {clientName: 'WEB_REMIX', clientVersion: `1.${day}.01.00`, hl: 'en'};
+  const r = await fetch(`/youtubei/v1/${endpoint}?prettyPrint=false`, {method: 'POST', headers, body: JSON.stringify({context: {client}, ...body})});
+  if (!r.ok) throw new Error(`YouTube Music answered ${r.status}`);
+  return r.json();
+}
+
+const text = t => t?.runs?.map(r => r.text).join('') ?? t?.simpleText ?? '';
+const pageType = b => b?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType ?? '';
+const isTime = s => /^\d+(:\d\d)+$/.test(s);
+const seconds = s => s.split(':').reduce((a, b) => a * 60 + +b, 0);
+
+// First value under any of these keys, however deep.
+function find(o, ...keys) {
+  if (!o || typeof o !== 'object') return;
+  for (const k of keys) if (o[k] !== undefined) return o[k];
+  for (const v of Object.values(o)) { const r = find(v, ...keys); if (r !== undefined) return r; }
+}
+function art(o) {
+  const all = find(o, 'thumbnails');
+  return Array.isArray(all) ? (all.find(t => t.width >= 110) ?? all.at(-1))?.url ?? '' : '';
+}
+// "Artist • Album • 2:45", with links telling which part is which where there are any.
+function credits(runs) {
+  const linked = kind => runs.filter(r => pageType(r.navigationEndpoint?.browseEndpoint).includes(kind)).map(r => r.text);
+  const parts = runs.map(r => r.text).join('').split(' • ').map(s => s.trim()).filter(Boolean);
+  const plain = parts.filter(s => !isTime(s) && !['Song', 'Video'].includes(s) && !/ (plays|views)$/.test(s));
+  const time = parts.find(isTime);
+  return {artist: linked('ARTIST').join(', ') || linked('USER_CHANNEL').join(', ') || plain[0] || '', album: linked('ALBUM')[0] ?? '', duration: time ? seconds(time) : 0};
+}
+function row(m) {
+  const columns = (m.flexColumns ?? []).map(c => c.musicResponsiveListItemFlexColumnRenderer?.text);
+  const title = text(columns[0]);
+  const id = m.playlistItemData?.videoId ?? find(m.overlay, 'watchEndpoint')?.videoId ?? find(columns[0], 'watchEndpoint')?.videoId;
+  if (!id) {
+    const b = m.navigationEndpoint?.browseEndpoint;
+    return b && title ? {title, artist: columns.slice(1).map(text).join(' • '), list: b.browseId, art: art(m.thumbnail)} : null;
+  }
+  const c = credits(columns.slice(1).flatMap((t, i) => [...(i ? [{text: ' • '}] : []), ...(t?.runs ?? [])]));
+  const fixed = text(m.fixedColumns?.[0]?.musicResponsiveListItemFixedColumnRenderer?.text);
+  if (isTime(fixed)) c.duration = seconds(fixed);
+  return {id, title, ...c, art: art(m.thumbnail)};
+}
+function card(m) {
+  const title = text(m.title), n = m.navigationEndpoint ?? {};
+  const base = {title, artist: text(m.subtitle), art: art(m.thumbnailRenderer)};
+  if (n.watchEndpoint?.videoId) return {id: n.watchEndpoint.videoId, ...base, ...credits(m.subtitle?.runs ?? [])};
+  const list = n.browseEndpoint?.browseId ?? (n.watchPlaylistEndpoint?.playlistId && 'VL' + n.watchPlaylistEndpoint.playlistId);
+  return list ? {list, ...base} : null;
+}
+function queued(m) {
+  const c = credits(m.longBylineText?.runs ?? []);
+  const time = text(m.lengthText);
+  return {id: m.videoId, title: text(m.title), ...c, duration: isTime(time) ? seconds(time) : 0, art: art(m.thumbnail)};
+}
+function items(o, out = []) {
+  if (!o || typeof o !== 'object') return out;
+  // A song and its video come as a pair; one is enough.
+  if (o.playlistPanelVideoWrapperRenderer) return items(o.playlistPanelVideoWrapperRenderer.primaryRenderer, out);
+  const one = o.musicResponsiveListItemRenderer ? row(o.musicResponsiveListItemRenderer)
+    : o.musicTwoRowItemRenderer ? card(o.musicTwoRowItemRenderer)
+    : o.playlistPanelVideoRenderer ? queued(o.playlistPanelVideoRenderer) : undefined;
+  if (one !== undefined) { if (one) out.push(one); return out; }
+  for (const v of Object.values(o)) items(v, out);
+  return out;
+}
+const SHELVES = ['musicCarouselShelfRenderer', 'musicShelfRenderer', 'musicPlaylistShelfRenderer', 'gridRenderer', 'musicPlaylistShelfContinuation', 'musicShelfContinuation'];
+function shelves(o, out = []) {
+  if (!o || typeof o !== 'object') return out;
+  for (const [k, v] of Object.entries(o)) {
+    if (SHELVES.includes(k)) {
+      const list = items(v.contents ?? v.items);
+      if (list.length) out.push({title: text(find(v.header, 'title') ?? v.title), items: list});
+    } else shelves(v, out);
+  }
+  return out;
+}
+const more = o => find(o, 'nextContinuationData')?.continuation ?? find(o, 'continuationCommand')?.token;
+
+async function page(id, extra) {
+  let answer = await api('browse', {browseId: id});
+  const h = find(answer.header, 'musicImmersiveHeaderRenderer', 'musicVisualHeaderRenderer', 'musicDetailHeaderRenderer', 'musicHeaderRenderer')
+    ?? find(answer.contents, 'musicResponsiveHeaderRenderer', 'musicDetailHeaderRenderer');
+  const out = {title: text(h?.title), artist: text(h?.straplineTextOne) || text(h?.subtitle), art: art(h?.thumbnail), shelves: shelves(answer.contents)};
+  for (let token = more(answer.contents); token && extra > 0; extra--) {
+    answer = await api('browse', {continuation: token});
+    const got = shelves(answer.continuationContents);
+    const loose = got.length ? [] : items(answer.onResponseReceivedActions);
+    if (loose.length && out.shelves.length) out.shelves.at(-1).items.push(...loose);
+    else if (got.length === 1 && !got[0].title && out.shelves.length) out.shelves.at(-1).items.push(...got[0].items);
+    else if (got.length) out.shelves.push(...got);
+    else break;
+    token = more(answer.continuationContents ?? answer.onResponseReceivedActions);
+  }
+  // Songs on an album page leave out what the page's heading already says.
+  if (id.startsWith('MPRE')) for (const s of out.shelves.slice(0, 1)) for (const i of s.items) if (i.id) {
+    i.artist = !i.artist || / plays$/.test(i.artist) ? out.artist : i.artist;
+    i.album ||= out.title;
+    i.art ||= out.art;
+  }
+  return out;
+}
+const wanted = {
+  home: () => page('FEmusic_home', 2),
+  library: async () => {
+    const lists = await page('FEmusic_liked_playlists', 1);
+    return {...lists, shelves: lists.shelves.map(s => ({...s, title: s.title || 'Playlists'}))};
+  },
+  list: id => page(id, 4),
+  search: async query => {
+    const [songs, lists] = await Promise.all([api('search', {query, params: 'EgWKAQIIAWoKEAkQBRAKEAMQBA=='}), api('search', {query}).catch(() => null)]);
+    const rest = items(lists).filter(i => i.list).slice(0, 12);
+    return {title: '', shelves: [{title: 'Songs', items: items(songs).filter(i => i.id)}, {title: 'Artists, albums and playlists', items: rest}].filter(s => s.items.length)};
+  },
+  radio: async id => ({shelves: [{title: '', items: items(await api('next', {videoId: id, playlistId: 'RDAMVM' + id, isAudioOnly: true}))}]}),
+};
+
+let player, volume = 100;
+const report = () => {
+  if (player?.getPlayerState) send({type: 'state', state: player.getPlayerState(), id: player.getVideoData?.()?.video_id ?? '', at: player.getCurrentTime() || 0, length: player.getDuration() || 0});
+};
+chrome.webview.addEventListener('message', async ({data: m}) => {
+  switch (m.do) {
+    case 'load': player.setVolume(volume); player[m.play ? 'loadVideoById' : 'cueVideoById']({videoId: m.id, startSeconds: m.at}); break;
+    case 'play': player.playVideo(); break;
+    case 'pause': player.pauseVideo(); break;
+    case 'seek': player.seekTo(m.at, true); report(); break;
+    case 'volume': volume = m.to; player.setVolume(volume); break;
+    case 'get':
+      try { send({type: 'page', n: m.n, page: await wanted[m.what](m.arg)}); }
+      catch (e) { send({type: 'failed', n: m.n, why: String(e.message ?? e)}); }
+  }
+});
+window.onYouTubeIframeAPIReady = () => {
+  player = new YT.Player('p', {
+    width: '100%', height: '100%',
+    playerVars: {autoplay: 0, controls: 0, disablekb: 1, fs: 0, rel: 0, iv_load_policy: 3, playsinline: 1, origin: ORIGIN},
+    events: {
+      onReady: () => { send({type: 'ready', signed_in: !!secret()}); setInterval(report, 1000); },
+      onStateChange: report,
+      onError: e => send({type: 'error', code: e.data}),
+    },
+  });
+};
+const s = document.createElement('script');
+s.src = 'https://www.youtube.com/iframe_api';
+s.onerror = () => send({type: 'offline'});
+document.head.append(s);
+</script>

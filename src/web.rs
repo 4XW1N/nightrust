@@ -1,12 +1,13 @@
-//! The music player on the left of the window: Spotify's or YouTube Music's own site, on the WebView2
-//! engine that ships with Windows. nightrust reads what it plays through Windows' media controls, like
-//! any other player. Everything here runs on the main thread, and callbacks only report a `Notice`.
+//! The WebView2 engine that ships with Windows. For Spotify it shows Spotify's own site, read through
+//! Windows' media controls like any other player. For YouTube Music it stays hidden and holds one small
+//! page (player.html) that only plays songs and fetches lists; it is seen just for signing in.
+//! Everything here runs on the main thread, and callbacks only report a `Notice`.
 use crate::config::Service;
 use std::cell::{Cell, RefCell};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::*;
 use windows::Win32::Foundation::{E_POINTER, HWND, RECT};
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{SHCreateMemStream, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SW_SHOWNORMAL, SetTimer};
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, Result, w};
 
@@ -19,8 +20,42 @@ pub enum Notice {
     NoBlocker,
     /// The engine itself stopped; the view has to be opened again.
     Stopped,
+    /// The YouTube Music page says something, as JSON.
+    Message(String),
+    /// Google's sign-in is done; the page can come back.
+    SignedIn,
+    /// The YouTube Music page crashed and has to be loaded again.
+    Crashed,
 }
 type Notify = fn(Notice);
+
+/// Our own page, at an address on YouTube Music so it may use the service and its sign-in.
+const PAGE: &str = "https://music.youtube.com/nightrust";
+const PAGE_HTML: &str = include_str!("player.html");
+const SIGN_IN: &str = "https://accounts.google.com/ServiceLogin?ltmpl=music&service=youtube&uilel=3&passive=true\
+    &continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26hl%3Den\
+    %26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F";
+/// Requests the YouTube Music page never needs.
+const ADS: [&str; 6] = [
+    "*://*.doubleclick.net/*",
+    "*://*.googlesyndication.com/*",
+    "*://*.googleadservices.com/*",
+    "*://*.google.com/pagead/*",
+    "*://www.youtube.com/pagead/*",
+    "*://www.youtube.com/api/stats/ads*",
+];
+/// Takes the advertisements out of what YouTube's player is told to play.
+const NO_ADS: &str = r#"if (/(^|\.)youtube\.com$/.test(location.hostname)) {
+    const clean = o => {
+        if (o && typeof o === 'object') for (const p of [o, o.playerResponse]) if (p) { delete p.adPlacements; delete p.playerAds; delete p.adSlots; }
+        return o;
+    };
+    const parse = JSON.parse, json = Response.prototype.json;
+    JSON.parse = function (...a) { return clean(parse.apply(this, a)); };
+    Response.prototype.json = async function () { return clean(await json.call(this)); };
+}"#;
+/// What Windows answers while an engine with other options still holds the profile.
+const BUSY: i32 = 0x8007139Fu32 as i32;
 
 struct View {
     controller: ICoreWebView2Controller,
@@ -31,7 +66,8 @@ thread_local! {
     static VIEW: RefCell<Option<View>> = const { RefCell::new(None) };
     static OPENING: Cell<bool> = const { Cell::new(false) };
     static CHOSEN: Cell<Service> = const { Cell::new(Service::YouTubeMusic) };
-    static LATER: RefCell<Vec<Box<dyn FnOnce()>>> = const { RefCell::new(Vec::new()) };
+    static SIGNING_IN: Cell<bool> = const { Cell::new(false) };
+    static LATER: RefCell<Vec<(usize, Box<dyn FnOnce()>)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn view<R>(f: impl FnOnce(&ICoreWebView2Controller, &ICoreWebView2) -> Result<R>) -> Option<R> {
@@ -47,7 +83,16 @@ pub fn open(hwnd: HWND, service: Service, block: bool, notify: Notify) {
     }
     OPENING.set(true);
     CHOSEN.set(service);
+    SIGNING_IN.set(false);
+    start(hwnd, service, block, notify, 40);
+}
+
+fn start(hwnd: HWND, service: Service, block: bool, notify: Notify, tries: u32) {
     let fail = move |e: windows::core::Error| {
+        // After a change of service the engine before this one needs a moment to go.
+        if e.code().0 == BUSY && tries > 0 {
+            return later(300, move || start(hwnd, service, block, notify, tries - 1));
+        }
         OPENING.set(false);
         notify(Notice::Failed(e.to_string()));
     };
@@ -56,15 +101,23 @@ pub fn open(hwnd: HWND, service: Service, block: bool, notify: Notify) {
     let options = CoreWebView2EnvironmentOptions::default();
     // Opening a song plays it, without a second click on Play. Videos are drawn as part of the page: in a
     // display plane of their own they can flash through the lyrics and glow drawn on top.
-    let flags = "--autoplay-policy=no-user-gesture-required --disable-direct-composition-video-overlays";
+    let flags = match service {
+        Service::Spotify => "--autoplay-policy=no-user-gesture-required --disable-direct-composition-video-overlays",
+        // One small page needs few processes. Media keys are answered by nightrust itself.
+        Service::YouTubeMusic => {
+            "--autoplay-policy=no-user-gesture-required --renderer-process-limit=1 --in-process-gpu \
+             --js-flags=--max-old-space-size=96 \
+             --disable-features=BackForwardCache,SpareRendererForSitePerProcess,HardwareMediaKeyHandling"
+        }
+    };
     unsafe {
         options.set_additional_browser_arguments(flags.into());
-        options.set_are_browser_extensions_enabled(true);
+        options.set_are_browser_extensions_enabled(service == Service::Spotify);
     }
     let options: ICoreWebView2EnvironmentOptions = options.into();
 
     let on_view = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |code, controller| {
-        let done = code.and_then(|_| set_up(controller.ok_or(E_POINTER)?, block, notify));
+        let done = code.and_then(|_| set_up(controller.ok_or(E_POINTER)?, service, block, notify));
         match done {
             Ok(()) => {
                 OPENING.set(false);
@@ -89,7 +142,7 @@ pub fn open(hwnd: HWND, service: Service, block: bool, notify: Notify) {
     }
 }
 
-fn set_up(controller: ICoreWebView2Controller, block: bool, notify: Notify) -> Result<()> {
+fn set_up(controller: ICoreWebView2Controller, service: Service, block: bool, notify: Notify) -> Result<()> {
     unsafe {
         let web = controller.CoreWebView2()?;
         let settings = web.Settings()?;
@@ -133,7 +186,11 @@ fn set_up(controller: ICoreWebView2Controller, block: bool, notify: Notify) -> R
                 let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
                 args.ProcessFailedKind(&mut kind)?;
                 if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
-                    web.Reload()?;
+                    if service == Service::YouTubeMusic {
+                        notify(Notice::Crashed);
+                    } else {
+                        web.Reload()?;
+                    }
                 } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
                     notify(Notice::Stopped);
                 }
@@ -141,20 +198,158 @@ fn set_up(controller: ICoreWebView2Controller, block: bool, notify: Notify) -> R
             })),
             &mut token,
         )?;
+        if service == Service::YouTubeMusic {
+            set_up_page(&web, block, notify)?;
+            VIEW.set(Some(View { controller, web }));
+            load_page();
+            return Ok(());
+        }
         VIEW.set(Some(View { controller, web: web.clone() }));
         // The blocker has to be ready before the page, or the first ads get through.
         blocker(&web, block, move |state| {
             if state == Blocker::Missing {
                 notify(Notice::NoBlocker);
             }
-            let home = move || go(chosen());
-            if state == Blocker::Added { later(home) } else { home() }
+            let home = || {
+                view(|_, w| w.Navigate(&HSTRING::from(Service::Spotify.home())));
+            };
+            if state == Blocker::Added { later(3000, home) } else { home() }
         });
     }
     Ok(())
 }
 
-fn chosen() -> Service {
+/// Serves our page, listens to it, keeps ads out and notices when signing in is done.
+fn set_up_page(web: &ICoreWebView2, block: bool, notify: Notify) -> Result<()> {
+    unsafe {
+        web.Settings()?.SetAreDefaultContextMenusEnabled(false)?;
+        let mut token = 0;
+        let env = web.cast::<ICoreWebView2_2>()?.Environment()?;
+        // This kind of filter also covers the player's own frame.
+        let filters = web.cast::<ICoreWebView2_22>()?;
+        let ads: &[&str] = if block { &ADS } else { &[] };
+        for f in [&*format!("{PAGE}*")].iter().chain(ads) {
+            filters.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                &HSTRING::from(*f),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+            )?;
+        }
+        web.add_WebResourceRequested(
+            &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut url = PWSTR::null();
+                args.Request()?.Uri(&mut url)?;
+                let answer = if take_pwstr(url).starts_with(PAGE) {
+                    let body = SHCreateMemStream(Some(PAGE_HTML.as_bytes()));
+                    env.CreateWebResourceResponse(body.as_ref(), 200, w!("OK"), w!("Content-Type: text/html; charset=utf-8"))?
+                } else {
+                    env.CreateWebResourceResponse(None, 403, w!("Blocked"), w!(""))?
+                };
+                args.SetResponse(&answer)
+            })),
+            &mut token,
+        )?;
+        if block {
+            web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(NO_ADS), None)?;
+        }
+        web.add_WebMessageReceived(
+            &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let (mut from, mut json) = (PWSTR::null(), PWSTR::null());
+                args.Source(&mut from)?;
+                if take_pwstr(from).starts_with(PAGE) {
+                    args.WebMessageAsJson(&mut json)?;
+                    notify(Notice::Message(take_pwstr(json)));
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        web.add_NavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut url = PWSTR::null();
+                args.Uri(&mut url)?;
+                if leads_home(&take_pwstr(url)) {
+                    args.SetCancel(true)?;
+                    notify(Notice::SignedIn);
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether an address is YouTube's own site, where Google's sign-in ends.
+fn leads_home(url: &str) -> bool {
+    let path = url.splitn(4, '/').nth(3).unwrap_or("");
+    match host(url).as_deref() {
+        Some("music.youtube.com") => !url.starts_with(PAGE),
+        Some("www.youtube.com") => path.is_empty() || path.starts_with('?'),
+        _ => false,
+    }
+}
+
+/// (Re)loads the hidden page. The site's service worker would answer in its place, so it is bypassed.
+pub fn load_page() {
+    SIGNING_IN.set(false);
+    view(|_, w| unsafe {
+        w.CallDevToolsProtocolMethod(w!("Network.enable"), w!("{}"), None)?;
+        let ready = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| {
+            view(|_, w| w.Navigate(&HSTRING::from(PAGE)));
+            Ok(())
+        }));
+        w.CallDevToolsProtocolMethod(w!("Network.setBypassServiceWorker"), w!("{\"bypass\":true}"), &ready)
+    });
+}
+
+pub fn send(message: &serde_json::Value) {
+    view(|_, w| unsafe { w.PostWebMessageAsJson(&HSTRING::from(message.to_string())) });
+}
+
+/// Opens Google's sign-in, which ends in `SignedIn`.
+pub fn sign_in() {
+    if view(|_, w| unsafe { w.Navigate(&HSTRING::from(SIGN_IN)) }).is_some() {
+        SIGNING_IN.set(true);
+    }
+}
+
+pub fn signing_in() -> bool {
+    SIGNING_IN.get()
+}
+
+/// Forgets the Google account and starts the page again. Spotify's sign-in stays.
+pub fn sign_out() {
+    view(|_, w| unsafe {
+        let jar = w.cast::<ICoreWebView2_2>()?.CookieManager()?;
+        let from = jar.clone();
+        let on_list = GetCookiesCompletedHandler::create(Box::new(move |code, list| {
+            code?;
+            let list = list.ok_or(E_POINTER)?;
+            let mut n = 0;
+            list.Count(&mut n)?;
+            for i in 0..n {
+                let c = list.GetValueAtIndex(i)?;
+                let mut domain = PWSTR::null();
+                c.Domain(&mut domain)?;
+                let domain = take_pwstr(domain);
+                let domain = domain.trim_start_matches('.');
+                if ["youtube.com", "google.com"].iter().any(|d| domain == *d || domain.ends_with(&format!(".{d}"))) {
+                    jar.DeleteCookie(&c)?;
+                }
+            }
+            load_page();
+            Ok(())
+        }));
+        from.GetCookies(PCWSTR::null(), &on_list)
+    });
+}
+
+/// The service the engine was opened for.
+pub fn chosen() -> Service {
     CHOSEN.get()
 }
 
@@ -239,7 +434,7 @@ pub fn block_ads(on: bool, notify: Notify) {
             if state == Blocker::Missing {
                 return notify(Notice::NoBlocker);
             }
-            later(|| {
+            later(3000, || {
                 view(|_, w| unsafe { w.Reload() });
             });
         });
@@ -247,21 +442,17 @@ pub fn block_ads(on: bool, notify: Notify) {
     });
 }
 
-/// Runs `f` on this thread once the blocker has had time to set up.
-fn later(f: impl FnOnce() + 'static) {
+/// Runs `f` on this thread after a while.
+fn later(ms: u32, f: impl FnOnce() + 'static) {
     unsafe extern "system" fn run(_: HWND, _: u32, id: usize, _: u32) {
         let _ = unsafe { KillTimer(None, id) };
-        for f in LATER.take() {
+        let f = LATER.with_borrow_mut(|l| l.iter().position(|(i, _)| *i == id).map(|n| l.swap_remove(n).1));
+        if let Some(f) = f {
             f();
         }
     }
-    LATER.with_borrow_mut(|l| l.push(Box::new(f)));
-    unsafe { SetTimer(None, 0, 3000, Some(run)) };
-}
-
-pub fn go(service: Service) {
-    CHOSEN.set(service);
-    view(|_, w| unsafe { w.Navigate(&HSTRING::from(service.home())) });
+    let id = unsafe { SetTimer(None, 0, ms, Some(run)) };
+    LATER.with_borrow_mut(|l| l.push((id, Box::new(f))));
 }
 
 pub fn fit(r: RECT) {
@@ -286,6 +477,7 @@ pub fn focus() {
 }
 
 pub fn close() {
+    SIGNING_IN.set(false);
     if let Some(v) = VIEW.take() {
         let _ = unsafe { v.controller.Close() };
     }
@@ -311,6 +503,16 @@ fn stays_inside(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signing_in_ends_at_youtube() {
+        assert!(leads_home("https://music.youtube.com/"));
+        assert!(leads_home("https://www.youtube.com/"));
+        assert!(leads_home("https://www.youtube.com/?app=desktop"));
+        assert!(!leads_home(PAGE));
+        assert!(!leads_home("https://www.youtube.com/signin?next=https%3A%2F%2Fmusic.youtube.com%2F"));
+        assert!(!leads_home("https://accounts.google.com/signin?continue=https://music.youtube.com/"));
+    }
 
     #[test]
     fn only_music_and_sign_in_stay_inside() {

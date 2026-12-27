@@ -186,6 +186,10 @@ pub struct Config {
     pub follow_others: bool,
     /// Run the bundled ad blocker in the built-in player.
     pub block_ads: bool,
+    /// Volume of the built-in YouTube Music player, 0..1.
+    pub volume: f32,
+    /// Look for a new version once a day.
+    pub check_updates: bool,
     pub style: Style,
     pub show_lyrics: bool,
     pub show_glow: bool,
@@ -217,6 +221,8 @@ impl Default for Config {
             service: Service::YouTubeMusic,
             follow_others: true,
             block_ads: true,
+            volume: 1.0,
+            check_updates: true,
             style: Style::Butter,
             show_lyrics: true,
             show_glow: true,
@@ -252,6 +258,7 @@ impl Config {
         let Ok(text) = std::fs::read_to_string(&path) else { return Config::default() };
         match serde_json::from_str::<Config>(&text) {
             Ok(mut c) => {
+                c.volume = c.volume.clamp(0.0, 1.0);
                 c.size = c.size.clamp(0.5, 1.8);
                 c.position = c.position.clamp(0.1, 0.9);
                 c.thickness = c.thickness.clamp(0.0, 1.0);

@@ -1,0 +1,698 @@
+//! The left of the window for YouTube Music: search, lists of songs, the queue and the controls, all
+//! drawn here. Immediate mode, like the settings column.
+use crate::config::{Palette, Rgb};
+use crate::lyrics;
+use crate::media::{self, Command, Cover};
+use crate::music::{Item, Kind, Load, Player, Shelf};
+use crate::painter::{Align, Painter, rect};
+use crate::panel::{BG, CARD, Input, LINE, MUTED, TEXT, UI, Ui};
+use crate::scene::ICONS;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, mpsc};
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::System::DataExchange::*;
+use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+const TOP: f32 = 60.0;
+const BOTTOM: f32 = 88.0;
+/// Height of the strip left above Google's sign-in.
+pub const STRIP: f32 = 48.0;
+const EDGE: f32 = 24.0;
+const ROW: f32 = 54.0;
+const CARD_W: f32 = 148.0;
+const CARD_H: f32 = CARD_W + 56.0;
+const GAP: f32 = 16.0;
+
+/// Something only the window itself can do.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Ask {
+    SignIn,
+    SignOut,
+    CancelSignIn,
+}
+
+enum Todo {
+    Song(Item),
+    List(Vec<Item>, String),
+    Queued(usize),
+    Open(Kind),
+    Shelf(usize),
+    Retry,
+}
+
+// ---- cover thumbnails ----
+
+const THUMB: u32 = 160;
+/// About 100 KB each.
+const THUMBS: usize = 90;
+
+/// An address for the picture at another size, where the server offers that.
+pub fn sized(url: &str, n: u32) -> String {
+    match url.rfind("=w") {
+        Some(i) if url.contains("googleusercontent.com") => format!("{}=w{n}-h{n}-l90-rj", &url[..i]),
+        _ => url.to_string(),
+    }
+}
+
+/// Small covers, fetched in the background and forgotten when not drawn for a while.
+pub struct Thumbs {
+    kept: HashMap<String, (ID2D1Bitmap1, u64)>,
+    asked: HashSet<String>,
+    jobs: mpsc::Sender<String>,
+    done: Arc<Mutex<Vec<(String, Option<Cover>)>>>,
+    now: u64,
+}
+
+impl Thumbs {
+    pub fn new() -> Thumbs {
+        let (jobs, rx) = mpsc::channel::<String>();
+        let (rx, done) = (Arc::new(Mutex::new(rx)), Arc::new(Mutex::new(Vec::new())));
+        for _ in 0..2 {
+            let (rx, done) = (rx.clone(), done.clone());
+            std::thread::spawn(move || {
+                media::com_init();
+                let agent = lyrics::agent();
+                loop {
+                    let Ok(url) = rx.lock().unwrap().recv() else { return };
+                    let cover = agent
+                        .get(sized(&url, THUMB))
+                        .call()
+                        .and_then(|mut r| r.body_mut().read_to_vec())
+                        .ok()
+                        .and_then(|b| media::decode_to(&b, THUMB * 2).ok())
+                        .map(square);
+                    done.lock().unwrap().push((url, cover));
+                }
+            });
+        }
+        Thumbs { kept: HashMap::new(), asked: HashSet::new(), jobs, done, now: 0 }
+    }
+    /// Takes in what has arrived. Returns whether there is anything new to draw.
+    pub fn arrive(&mut self, p: &Painter) -> bool {
+        let done = std::mem::take(&mut *self.done.lock().unwrap());
+        let mut new = false;
+        for (url, cover) in done {
+            // One that failed stays in `asked`, so it is not tried over and over.
+            if let Some(b) = cover.and_then(|c| p.image(c.w, c.h, &c.bgra).ok()) {
+                self.asked.remove(&url);
+                self.kept.insert(url, (b, self.now));
+                new = true;
+            }
+        }
+        while self.kept.len() > THUMBS {
+            let Some(old) = self.kept.iter().min_by_key(|e| e.1.1).map(|e| e.0.clone()) else { break };
+            self.kept.remove(&old);
+        }
+        new
+    }
+    /// Pictures belong to the graphics device and die with it.
+    pub fn clear(&mut self) {
+        self.kept.clear();
+        self.asked.clear();
+    }
+    fn get(&mut self, url: &str) -> Option<ID2D1Bitmap1> {
+        if let Some(e) = self.kept.get_mut(url) {
+            e.1 = self.now;
+            return Some(e.0.clone());
+        }
+        if url.starts_with("https://") && self.asked.insert(url.into()) {
+            let _ = self.jobs.send(url.into());
+        }
+        None
+    }
+}
+
+/// The middle square, as video pictures are wide.
+fn square(c: Cover) -> Cover {
+    let n = c.w.min(c.h);
+    if c.w == c.h {
+        return c;
+    }
+    let (x, y) = (((c.w - n) / 2) as usize, ((c.h - n) / 2) as usize);
+    let (w, n4) = (c.w as usize * 4, n as usize * 4);
+    let bgra = (y..y + n as usize).flat_map(|r| &c.bgra[r * w + x * 4..r * w + x * 4 + n4]).copied().collect();
+    Cover { w: n, h: n, bgra }
+}
+
+// ---- drawing ----
+
+#[derive(Default)]
+pub struct Library {
+    pub input: Input,
+    drag: Option<&'static str>,
+    /// Whether typing goes to the search box.
+    typing: bool,
+    query: Vec<char>,
+    caret: usize,
+    /// Everything in the box is selected.
+    all: bool,
+    /// First half of a character that needs two.
+    half: u16,
+    /// Where the progress knob is being dragged to.
+    seek: Option<f32>,
+    /// Height of the page, measured by the previous frame.
+    full: f32,
+}
+
+fn clock(s: f32) -> String {
+    let s = s.max(0.0) as u32;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+impl Ui<'_> {
+    fn icon(&mut self, s: &str, x: f32, y: f32, size: f32, c: Rgb) {
+        let k = self.k;
+        self.p.text(s, ICONS, x * k, (y - size * 0.52) * k, size * k, 400, Align::Center, c, 1.0);
+    }
+    /// Text that ends in … where it would not fit.
+    #[allow(clippy::too_many_arguments)]
+    fn short(&mut self, s: &str, x: f32, y: f32, w: f32, size: f32, weight: i32, c: Rgb) {
+        let k = self.k;
+        if self.p.text_width(s, UI, size * k, weight) <= w * k {
+            return self.text(s, x, y, size, weight, Align::Left, c);
+        }
+        let chars: Vec<char> = s.chars().collect();
+        let cut = |n: usize| chars[..n].iter().collect::<String>().trim_end().to_string() + "…";
+        let (mut lo, mut hi) = (0, chars.len());
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2;
+            if self.p.text_width(&cut(mid), UI, size * k, weight) <= w * k { lo = mid } else { hi = mid }
+        }
+        self.text(&cut(lo), x, y, size, weight, Align::Left, c);
+    }
+    fn cover(&mut self, thumbs: &mut Thumbs, url: &str, x: f32, y: f32, size: f32) {
+        let k = self.k;
+        match thumbs.get(url) {
+            Some(b) => self.p.draw_bitmap(&b, rect(x * k, y * k, size * k, size * k), 1.0),
+            None => self.fill(x, y, size, size, 0.0, LINE),
+        }
+    }
+    /// A round button with an icon.
+    fn round(&mut self, icon: &str, x: f32, y: f32, r: f32, size: f32, on: bool) -> bool {
+        let (px, py) = (self.input.x, self.input.y);
+        let hover = (px - x).hypot(py - y) < r;
+        if hover && on {
+            self.fill(x - r, y - r, r * 2.0, r * 2.0, r, LINE);
+        }
+        self.icon(icon, x, y, size, if on { TEXT } else { MUTED.mix(BG, 0.5) });
+        hover && on && self.input.press
+    }
+}
+
+impl Library {
+    /// `w` and `h` are the visible size in logical pixels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &mut self, p: &mut Painter, k: f32, w: f32, h: f32, pal: Palette, m: &mut Player, thumbs: &mut Thumbs, signing: bool,
+    ) -> Option<Ask> {
+        let mut ask = None;
+        thumbs.now += 1;
+        p.fill(rect(0.0, 0.0, w * k, h * k), 0.0, BG, 1.0);
+        if !self.input.down {
+            if self.drag.take() == Some("progress")
+                && let Some(to) = self.seek.take()
+            {
+                m.seek(to);
+            }
+            self.seek = None;
+        }
+        if signing {
+            let mut ui = Ui { p, k, pal, input: &self.input, drag: &mut self.drag };
+            ui.short("Sign in to see your playlists and library. Music is paused meanwhile.", EDGE, 15.0, w - 190.0, 13.5, 400, MUTED);
+            return ui.button(w - 142.0, 7.0, 124.0, "Back to music", false).then_some(Ask::CancelSignIn);
+        }
+
+        let wheel = std::mem::take(&mut self.input.wheel);
+        let view = (h - TOP - BOTTOM).max(1.0);
+        let hidden = (self.full - view).max(0.0);
+        let bar = (view * view / self.full.max(1.0)).max(36.0);
+        if hidden > 0.0 && self.input.press && self.input.x > w - 14.0 && (TOP..h - BOTTOM).contains(&self.input.y) {
+            self.drag = Some("scroll");
+        }
+        let page = m.page_mut();
+        page.scroll -= wheel;
+        if self.drag == Some("scroll") {
+            page.scroll = (self.input.y - TOP - bar / 2.0) / (view - bar).max(1.0) * hidden;
+        }
+        // Until something has been drawn there is no height to go by.
+        if self.full > 0.0 {
+            page.scroll = page.scroll.clamp(0.0, hidden);
+        }
+        let scroll = page.scroll;
+
+        // Only what is inside the page area can be pointed at there.
+        let inside = (TOP..h - BOTTOM).contains(&self.input.y) && self.input.x < w - 14.0 && self.drag.is_none();
+        let input = Input { x: if inside { self.input.x } else { -1.0 }, y: self.input.y, press: self.input.press, ..Input::default() };
+        let mut ui = Ui { p, k, pal, input: &input, drag: &mut self.drag };
+        ui.p.clip(rect(0.0, TOP * k, w * k, view * k));
+        let (end, mut todo) = content(&mut ui, m, thumbs, w, h, TOP - scroll + 4.0);
+        ui.p.unclip();
+        self.full = end + scroll - TOP + 20.0;
+
+        let mut ui = Ui { p, k, pal, input: &self.input, drag: &mut self.drag };
+        if hidden > 0.0 {
+            let near = *ui.drag == Some("scroll") || ui.over(w - 14.0, TOP, 14.0, view);
+            ui.fill(w - 9.0, TOP + scroll / hidden * (view - bar) + 3.0, 5.0, bar - 6.0, 2.5, if near { MUTED } else { LINE });
+        }
+
+        // ---- top: places, search, account ----
+        let mut x = EDGE;
+        let deep = m.pages.len() > 1;
+        if ui.round("\u{E72B}", x + 6.0, 30.0, 16.0, 14.0, deep) {
+            m.back();
+        }
+        x += 34.0;
+        for (name, kind) in [("Home", Kind::Home), ("Library", Kind::Library), ("Queue", Kind::Queue)] {
+            let tw = ui.p.text_width(name, UI, 14.0 * k, 600) / k;
+            let on = m.page().kind == kind;
+            let hover = ui.over(x - 8.0, 12.0, tw + 16.0, 36.0);
+            ui.text(name, x, 20.0, 14.0, 600, Align::Left, if on || hover { TEXT } else { MUTED });
+            if on {
+                ui.fill(x, 43.0, tw, 2.0, 1.0, pal.lyric);
+            }
+            if ui.clicked(x - 8.0, 12.0, tw + 16.0, 36.0) && (!on || m.page().load != Load::Waiting) {
+                todo = Some(Todo::Open(kind));
+            }
+            x += tw + 22.0;
+        }
+        let account = if m.signed_in { "Sign out" } else { "Sign in" };
+        if ui.button(w - EDGE - 84.0, 13.0, 84.0, account, false) && m.ready {
+            ask = Some(if m.signed_in { Ask::SignOut } else { Ask::SignIn });
+        }
+        let (bx, bw) = (x + 6.0, (w - EDGE - 84.0 - 16.0 - x - 6.0).max(80.0));
+        if ui.input.press {
+            let inside = ui.over(bx, 13.0, bw, 34.0);
+            // The first click selects the old search, so typing replaces it.
+            self.all = inside && !self.typing && !self.query.is_empty();
+            self.typing = inside;
+            if inside {
+                self.caret = self.query.len();
+            }
+        }
+        ui.fill(bx, 13.0, bw, 34.0, 7.0, CARD);
+        ui.stroke(bx, 13.0, bw, 34.0, 7.0, 1.0, if self.typing { pal.lyric } else { LINE });
+        ui.icon("\u{E721}", bx + 18.0, 30.0, 13.0, MUTED);
+        let (tx, tw) = (bx + 34.0, bw - 44.0);
+        ui.p.clip(rect(tx * k, 13.0 * k, tw * k, 34.0 * k));
+        if self.query.is_empty() && !self.typing {
+            ui.short("Search YouTube Music", tx, 21.0, tw, 13.5, 400, MUTED);
+        } else {
+            let text: String = self.query.iter().collect();
+            let before: String = self.query[..self.caret].iter().collect();
+            // A trailing space has no width of its own, so it is measured with something after it.
+            let dot = ui.p.text_width(".", UI, 13.5 * k, 400);
+            let mut width = |s: &str| (ui.p.text_width(&format!("{s}."), UI, 13.5 * k, 400) - dot) / k;
+            let (at, full) = (width(&before), width(&text));
+            let shift = (at - tw + 4.0).max(0.0);
+            if self.all {
+                ui.fill(tx - shift, 20.0, full, 20.0, 2.0, pal.accent);
+            }
+            ui.text(&text, tx - shift, 21.0, 13.5, 400, Align::Left, TEXT);
+            if self.typing && !self.all {
+                ui.fill(tx + at - shift, 21.0, 1.5, 18.0, 0.0, TEXT);
+            }
+        }
+        ui.p.unclip();
+
+        // ---- bottom: what is playing ----
+        let y = h - BOTTOM;
+        ui.fill(0.0, y, w, BOTTOM, 0.0, CARD);
+        ui.fill(0.0, y, w, 1.0, 0.0, LINE);
+        let side = ((w - 300.0) / 2.0).clamp(120.0, 300.0);
+        let song = m.song().cloned();
+        if let Some(s) = &song {
+            ui.cover(thumbs, &s.art, EDGE - 8.0, y + 16.0, 56.0);
+            let tx = EDGE + 60.0;
+            let note = if m.note.is_empty() { &s.artist } else { &m.note };
+            ui.short(&s.title, tx, y + 24.0, side - tx, 14.0, 600, TEXT);
+            ui.short(note, tx, y + 45.0, side - tx, 12.5, 400, if m.note.is_empty() { MUTED } else { pal.lyric });
+        } else if !m.note.is_empty() {
+            ui.short(&m.note, EDGE, y + 34.0, side - EDGE, 12.5, 400, pal.lyric);
+        }
+        let on = song.is_some();
+        let mid = w / 2.0;
+        for (icon, dx, c) in [("\u{E892}", -48.0, Command::Previous), ("\u{E893}", 48.0, Command::Next)] {
+            if ui.round(icon, mid + dx, y + 30.0, 17.0, 15.0, on) {
+                m.command(c);
+            }
+        }
+        if ui.round(if m.playing { "\u{E769}" } else { "\u{E768}" }, mid, y + 30.0, 21.0, 21.0, on) {
+            m.command(Command::Toggle);
+        }
+        let (px, pw) = (side + 48.0, (w - side * 2.0 - 96.0).max(40.0));
+        let length = m.length();
+        if on && length > 0.0 && ui.clicked(px - 6.0, y + 54.0, pw + 12.0, 24.0) {
+            *ui.drag = Some("progress");
+        }
+        if *ui.drag == Some("progress") {
+            self.seek = Some(((ui.input.x - px) / pw).clamp(0.0, 1.0) * length);
+        }
+        let at = self.seek.unwrap_or_else(|| m.position());
+        let u = if length > 0.0 { (at / length).clamp(0.0, 1.0) } else { 0.0 };
+        ui.fill(px, y + 64.5, pw, 3.0, 1.5, LINE);
+        if on {
+            ui.fill(px, y + 64.5, pw * u, 3.0, 1.5, pal.lyric);
+            if self.seek.is_some() || ui.over(px - 6.0, y + 54.0, pw + 12.0, 24.0) {
+                ui.p.circle((px + pw * u) * k, (y + 66.0) * k, 6.0 * k, TEXT, 1.0);
+            }
+            ui.text(&clock(at), px - 10.0, y + 58.0, 12.0, 400, Align::Right, MUTED);
+            ui.text(&clock(length), px + pw + 10.0, y + 58.0, 12.0, 400, Align::Left, MUTED);
+        }
+        let vw = 90.0_f32.min(side - 90.0);
+        let vx = w - EDGE - vw;
+        ui.icon("\u{E767}", vx - 20.0, y + 44.0, 15.0, MUTED);
+        if ui.clicked(vx - 6.0, y + 32.0, vw + 12.0, 24.0) {
+            *ui.drag = Some("volume");
+        }
+        if *ui.drag == Some("volume") {
+            let to = ((ui.input.x - vx) / vw).clamp(0.0, 1.0);
+            if to != m.volume {
+                m.set_volume(to);
+            }
+        }
+        ui.fill(vx, y + 42.5, vw, 3.0, 1.5, LINE);
+        ui.fill(vx, y + 42.5, vw * m.volume, 3.0, 1.5, TEXT);
+        ui.p.circle((vx + vw * m.volume) * k, (y + 44.0) * k, 5.0 * k, TEXT, 1.0);
+
+        match todo {
+            Some(Todo::Song(i)) => m.play_song(i),
+            Some(Todo::List(l, id)) => m.play_list(&l, &id),
+            Some(Todo::Queued(n)) => m.play_queued(n),
+            Some(Todo::Open(kind)) => m.open(kind),
+            Some(Todo::Shelf(n)) => m.open_shelf(n),
+            Some(Todo::Retry) => m.fetch(),
+            None => {}
+        }
+        ask
+    }
+
+    // ---- keyboard ----
+
+    /// A UTF-16 unit from WM_CHAR, control characters included.
+    pub fn char(&mut self, unit: u16, m: &mut Player) {
+        if !self.typing {
+            match unit {
+                0x20 => m.command(Command::Toggle),
+                0x06 | 0x2F => (self.typing, self.all, self.caret) = (true, !self.query.is_empty(), self.query.len()), // Ctrl+F, /
+                _ => {}
+            }
+            return;
+        }
+        match unit {
+            0x08 if self.all => self.replace(""),
+            0x08 if self.caret > 0 => {
+                self.caret -= 1;
+                self.query.remove(self.caret);
+            }
+            0x0D => {
+                let q: String = self.query.iter().collect();
+                if !q.trim().is_empty() {
+                    m.open(Kind::Search(q.trim().into()));
+                    self.typing = false;
+                }
+            }
+            0x1B => self.typing = false,
+            0x01 => (self.all, self.caret) = (!self.query.is_empty(), self.query.len()),
+            0x16 => {
+                let text = clipboard().unwrap_or_default();
+                self.replace(&text);
+            }
+            0xD800..=0xDBFF => self.half = unit,
+            0xDC00..=0xDFFF => {
+                let pair = [std::mem::take(&mut self.half), unit];
+                if let Ok(s) = String::from_utf16(&pair) {
+                    self.replace(&s);
+                }
+            }
+            0x20.. if unit != 0x7F => self.replace(&String::from_utf16_lossy(&[unit])),
+            _ => {}
+        }
+    }
+    fn replace(&mut self, with: &str) {
+        if std::mem::take(&mut self.all) {
+            self.query.clear();
+            self.caret = 0;
+        }
+        for c in with.chars().filter(|c| !c.is_control()) {
+            if self.query.len() < 200 {
+                self.query.insert(self.caret, c);
+                self.caret += 1;
+            }
+        }
+    }
+    /// Keys that make no character.
+    pub fn key(&mut self, key: u16, m: &mut Player) {
+        let key = VIRTUAL_KEY(key);
+        if !self.typing {
+            let by = match key {
+                VK_UP => -60.0,
+                VK_DOWN => 60.0,
+                VK_PRIOR => -400.0,
+                VK_NEXT => 400.0,
+                VK_HOME => -1e6,
+                VK_END => 1e6,
+                _ => 0.0,
+            };
+            self.input.wheel -= by;
+            if key == VK_BROWSER_BACK {
+                m.back();
+            }
+            return;
+        }
+        match key {
+            VK_LEFT => self.caret = if self.all { 0 } else { self.caret.saturating_sub(1) },
+            VK_RIGHT => self.caret = (self.caret + 1).min(self.query.len()),
+            VK_HOME => self.caret = 0,
+            VK_END => self.caret = self.query.len(),
+            VK_DELETE if self.all => return self.replace(""),
+            VK_DELETE if self.caret < self.query.len() => {
+                self.query.remove(self.caret);
+            }
+            _ => return,
+        }
+        self.all = false;
+    }
+}
+
+fn clipboard() -> Option<String> {
+    const TEXT: u32 = 13; // CF_UNICODETEXT
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let text = GetClipboardData(TEXT).ok().and_then(|h| {
+            let h = windows::Win32::Foundation::HGLOBAL(h.0);
+            let p = GlobalLock(h) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let s = windows::core::PCWSTR(p).to_string().ok();
+            let _ = GlobalUnlock(h);
+            s
+        });
+        let _ = CloseClipboard();
+        text
+    }
+}
+
+/// Draws the current page from `y` down. Returns where it ends and what was clicked.
+fn content(ui: &mut Ui, m: &Player, thumbs: &mut Thumbs, w: f32, h: f32, mut y: f32) -> (f32, Option<Todo>) {
+    let page = m.page();
+    let inner = w - EDGE * 2.0;
+    let mut todo = None;
+    let playing = m.song().map_or("", |s| &s.id);
+    let visible = |y: f32, height: f32| y < h - BOTTOM && y + height > TOP;
+
+    if page.kind == Kind::Queue {
+        ui.text("Queue", EDGE, y, 22.0, 600, Align::Left, TEXT);
+        y += 42.0;
+        if m.queue.is_empty() {
+            ui.text("Songs you play line up here.", EDGE, y, 13.5, 400, Align::Left, MUTED);
+        }
+        for (n, i) in m.queue.iter().enumerate() {
+            if visible(y, ROW) && song_row(ui, thumbs, i, y, w, n == m.at) {
+                todo = Some(Todo::Queued(n));
+            }
+            y += ROW;
+        }
+        return (y, todo);
+    }
+    match &page.load {
+        Load::Waiting => {
+            let what = if m.ready { "Loading…" } else { "Starting YouTube Music…" };
+            ui.text(what, w / 2.0, TOP + 80.0, 14.0, 400, Align::Center, MUTED);
+            return (y, None);
+        }
+        Load::Failed(why) => {
+            ui.text(why, w / 2.0, TOP + 80.0, 14.0, 400, Align::Center, TEXT);
+            if ui.button(w / 2.0 - 60.0, TOP + 112.0, 120.0, "Try again", true) {
+                todo = Some(Todo::Retry);
+            }
+            return (y, todo);
+        }
+        Load::Done => {}
+    }
+    let songs = |s: &Shelf| s.items.iter().all(|i| !i.id.is_empty());
+
+    if !page.title.is_empty() {
+        let mut x = EDGE;
+        if !page.art.is_empty() {
+            ui.cover(thumbs, &page.art, EDGE, y, 112.0);
+            x += 130.0;
+        }
+        ui.short(&page.title, x, y + 4.0, w - EDGE - x, 24.0, 600, TEXT);
+        ui.short(&page.artist, x, y + 40.0, w - EDGE - x, 13.5, 400, MUTED);
+        let first = page.shelves.iter().find(|s| songs(s) && !s.items.is_empty());
+        if let Some(s) = first
+            && ui.button(x, y + 70.0, 96.0, "Play", true)
+        {
+            todo = Some(Todo::List(s.items.clone(), s.items[0].id.clone()));
+        }
+        y += if page.art.is_empty() && first.is_none() { 48.0 } else { 132.0 };
+    }
+    if page.shelves.is_empty() {
+        let text = match page.kind {
+            Kind::Search(_) => "Nothing found.",
+            Kind::Library if !m.signed_in => "Sign in to see your playlists here.",
+            _ => "Nothing here.",
+        };
+        ui.text(text, w / 2.0, TOP + 80.0, 14.0, 400, Align::Center, MUTED);
+    }
+    let fits = (((inner + GAP) / (CARD_W + GAP)) as usize).max(1);
+    for (n, shelf) in page.shelves.iter().enumerate() {
+        let rows = songs(shelf) && page.kind != Kind::Home;
+        // Pages of many shelves show one line of each.
+        let line = !rows && (page.shelves.len() > 1 || page.kind == Kind::Home);
+        if !shelf.title.is_empty() {
+            ui.short(&shelf.title, EDGE, y + 6.0, inner - 90.0, 17.0, 600, TEXT);
+            if line && shelf.items.len() > fits {
+                let hover = ui.over(w - EDGE - 70.0, y, 70.0, 30.0);
+                ui.text("Show all", w - EDGE, y + 9.0, 13.0, 600, Align::Right, if hover { TEXT } else { MUTED });
+                if ui.clicked(w - EDGE - 70.0, y, 70.0, 30.0) {
+                    todo = Some(Todo::Shelf(n));
+                }
+            }
+            y += 40.0;
+        }
+        if rows {
+            for i in &shelf.items {
+                if visible(y, ROW) && song_row(ui, thumbs, i, y, w, i.id == playing) {
+                    todo = Some(match page.kind {
+                        Kind::Search(_) => Todo::Song(i.clone()),
+                        _ => Todo::List(shelf.items.clone(), i.id.clone()),
+                    });
+                }
+                y += ROW;
+            }
+            y += 18.0;
+            continue;
+        }
+        let shown = if line { fits.min(shelf.items.len()) } else { shelf.items.len() };
+        for (c, i) in shelf.items[..shown].iter().enumerate() {
+            let (x, y) = (EDGE + (c % fits) as f32 * (CARD_W + GAP), y + (c / fits) as f32 * (CARD_H + GAP));
+            if visible(y, CARD_H) && card(ui, thumbs, i, x, y, !i.id.is_empty() && i.id == playing) {
+                todo = Some(if i.id.is_empty() { Todo::Open(Kind::List(i.list.clone())) } else { Todo::Song(i.clone()) });
+            }
+        }
+        y += shown.div_ceil(fits) as f32 * (CARD_H + GAP) + 6.0;
+    }
+    (y, todo)
+}
+
+fn song_row(ui: &mut Ui, thumbs: &mut Thumbs, i: &Item, y: f32, w: f32, now: bool) -> bool {
+    let (x, inner) = (EDGE - 8.0, w - EDGE * 2.0 + 16.0);
+    let hover = ui.over(x, y, inner, ROW - 2.0);
+    if hover || now {
+        ui.fill(x, y, inner, ROW - 2.0, 7.0, if now { LINE } else { LINE.mix(BG, 0.5) });
+    }
+    ui.cover(thumbs, &i.art, x + 6.0, y + 6.0, 40.0);
+    let tx = x + 58.0;
+    let time = if i.duration > 0.0 { clock(i.duration) } else { String::new() };
+    ui.text(&time, w - EDGE - 2.0, y + 17.0, 12.5, 400, Align::Right, MUTED);
+    let room = w - EDGE - 60.0 - tx;
+    // The album gets a column of its own where there is room.
+    let wide = room > 460.0 && !i.album.is_empty();
+    let tw = if wide { room * 0.6 } else { room };
+    let c = if now { ui.pal.lyric } else { TEXT };
+    ui.short(&i.title, tx, y + 8.0, tw, 14.0, 600, c);
+    ui.short(&i.artist, tx, y + 28.0, tw, 12.5, 400, MUTED);
+    if wide {
+        ui.short(&i.album, tx + room * 0.6 + 16.0, y + 17.0, room * 0.4 - 16.0, 12.5, 400, MUTED);
+    }
+    ui.clicked(x, y, inner, ROW - 2.0)
+}
+
+fn card(ui: &mut Ui, thumbs: &mut Thumbs, i: &Item, x: f32, y: f32, now: bool) -> bool {
+    ui.cover(thumbs, &i.art, x, y, CARD_W);
+    if ui.over(x, y, CARD_W, CARD_H) {
+        ui.stroke(x, y, CARD_W, CARD_W, 0.0, 2.0, ui.pal.lyric);
+    }
+    let c = if now { ui.pal.lyric } else { TEXT };
+    ui.short(&i.title, x, y + CARD_W + 8.0, CARD_W, 13.5, 600, c);
+    ui.short(&i.artist, x, y + CARD_W + 28.0, CARD_W, 12.5, 400, MUTED);
+    ui.clicked(x, y, CARD_W, CARD_H)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn type_in(l: &mut Library, m: &mut Player, s: &str) {
+        s.encode_utf16().for_each(|u| l.char(u, m));
+    }
+
+    #[test]
+    fn typing_a_search() {
+        let mut m = Player::new(1.0);
+        let mut l = Library { typing: true, ..Library::default() };
+        type_in(&mut l, &mut m, "lauffy \u{1F319}");
+        type_in(&mut l, &mut m, "\u{8}\u{8}\u{8}");
+        l.key(VK_LEFT.0, &mut m);
+        type_in(&mut l, &mut m, "\u{8}");
+        l.key(VK_END.0, &mut m);
+        type_in(&mut l, &mut m, "ey\r");
+        assert_eq!(m.page().kind, Kind::Search("laufey".into()));
+        assert!(!l.typing);
+        // Starting again replaces the old search.
+        type_in(&mut l, &mut m, "/new\r");
+        assert_eq!(m.page().kind, Kind::Search("new".into()));
+    }
+
+    #[test]
+    fn clicking_a_song_plays_it() {
+        let mut p = Painter::new().unwrap();
+        let target = p.offscreen(900, 700).unwrap();
+        let mut m = Player::new(1.0);
+        let song = |id: &str| Item { id: id.into(), title: id.into(), duration: 100.0, ..Item::default() };
+        let page = m.page_mut();
+        page.kind = Kind::List("x".into());
+        page.load = Load::Done;
+        page.shelves = vec![Shelf { title: String::new(), items: vec![song("a"), song("b")] }];
+        let (mut l, mut t) = (Library::default(), Thumbs::new());
+        let mut click = |x: f32, y: f32, m: &mut Player| {
+            (l.input.x, l.input.y, l.input.press, l.input.down) = (x, y, true, true);
+            p.begin(&target);
+            let ask = l.draw(&mut p, 1.0, 900.0, 700.0, Config::default().palette(), m, &mut t, false);
+            p.end().unwrap();
+            (l.input.press, l.input.down) = (false, false);
+            ask
+        };
+        click(300.0, TOP + 4.0 + ROW * 1.5, &mut m);
+        assert_eq!(m.song().unwrap().id, "b");
+        assert_eq!(m.queue.len(), 2);
+        // The player bar covers the page, so nothing beneath it can be hit.
+        click(20.0, 690.0, &mut m);
+        assert_eq!(m.at, 1);
+        assert_eq!(click(850.0, 30.0, &mut m), None);
+        m.ready = true;
+        assert_eq!(click(850.0, 30.0, &mut m), Some(Ask::SignIn));
+    }
+
+    #[test]
+    fn pictures() {
+        assert_eq!(sized("https://lh3.googleusercontent.com/ab=w60-h60-l90-rj", 160), "https://lh3.googleusercontent.com/ab=w160-h160-l90-rj");
+        assert_eq!(sized("https://i.ytimg.com/vi/x/sd.jpg", 160), "https://i.ytimg.com/vi/x/sd.jpg");
+        let c = square(Cover { w: 4, h: 2, bgra: (0..32).collect() });
+        assert_eq!((c.w, c.h, c.bgra[0], c.bgra[8]), (2, 2, 4, 20));
+    }
+}

@@ -33,6 +33,19 @@ pub struct State {
     pub status: Status,
     pub cover: Option<Arc<Cover>>,
     pub palette: Option<Palette>,
+    /// This is our own YouTube Music player, which takes its commands directly.
+    pub own: bool,
+}
+
+/// What our own YouTube Music player is doing.
+#[derive(Clone)]
+pub struct Own {
+    pub track: Track,
+    pub playing: bool,
+    pub position: f32,
+    pub at: Instant,
+    /// Address of the cover.
+    pub art: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -47,6 +60,9 @@ pub struct Media {
     pub commands: mpsc::Sender<Command>,
     /// Whether to follow players other than the one in our own window.
     pub others: Arc<AtomicBool>,
+    /// Whether our window shows a music site that reports to Windows by itself.
+    pub site: Arc<AtomicBool>,
+    pub own: Arc<Mutex<Option<Own>>>,
 }
 
 pub fn start(others: bool) -> Media {
@@ -60,13 +76,15 @@ pub fn start(others: bool) -> Media {
         status: Status::Idle,
         cover: None,
         palette: None,
+        own: false,
     }));
+    let (site, own) = (Arc::new(AtomicBool::new(true)), Arc::new(Mutex::new(None)));
     let (tx, rx) = mpsc::channel();
     let shared = state.clone();
-    let follow = others.clone();
+    let (follow, on_site, ours) = (others.clone(), site.clone(), own.clone());
     std::thread::spawn(move || {
         com_init();
-        let mut watcher = Watcher { shared, others: follow, manager: None, played: 0.0, last: Instant::now(), cover_tries: 0 };
+        let mut watcher = Watcher { shared, others: follow, site: on_site, own: ours, manager: None, played: 0.0, last: Instant::now(), cover_tries: 0 };
         loop {
             // Waking early for a command keeps the buttons responsive.
             let command = rx.recv_timeout(Duration::from_millis(250));
@@ -80,7 +98,7 @@ pub fn start(others: bool) -> Media {
             }
         }
     });
-    Media { state, commands: tx, others }
+    Media { state, commands: tx, others, site, own }
 }
 
 /// Every thread that decodes pictures or talks to the media service needs this first.
@@ -93,6 +111,8 @@ pub fn com_init() {
 struct Watcher {
     shared: Arc<Mutex<State>>,
     others: Arc<AtomicBool>,
+    site: Arc<AtomicBool>,
+    own: Arc<Mutex<Option<Own>>>,
     manager: Option<Manager>,
     /// Time spent playing this track, for players that report no position.
     played: f32,
@@ -109,6 +129,7 @@ impl Watcher {
         s.cover = None;
         s.palette = None;
         s.status = Status::Idle;
+        s.own = false;
     }
 
     /// The session to follow: playing beats paused, then our own player, then music apps beat browser tabs, and tabs that
@@ -119,8 +140,15 @@ impl Watcher {
         }
         let m = self.manager.as_ref().unwrap();
         let others = self.others.load(Ordering::Relaxed);
+        let site = self.site.load(Ordering::Relaxed);
+        let session_kind = |s: &Session| session_kind(s, site);
         let mut all: Vec<Session> = m.GetCurrentSession().into_iter().chain(m.GetSessions()?).collect();
-        all.retain(|s| others || session_kind(s) == Ok(Kind::Own));
+        all.retain(|s| match session_kind(s) {
+            // What we tell Windows ourselves is no news.
+            Ok(Kind::Nightrust) => false,
+            Ok(Kind::Own) => true,
+            _ => others,
+        });
         let rank = |s: &Session| {
             let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|p| p == Playback::Playing);
             let music = match session_kind(s) {
@@ -142,7 +170,27 @@ impl Watcher {
     }
 
     fn poll(&mut self, command: Option<Command>) -> Result<()> {
-        let Some(session) = self.session()? else {
+        // Our own player comes first, unless it is paused and something else plays.
+        let own = self.own.lock().unwrap().clone();
+        if let Some(o) = own.clone().filter(|o| o.playing) {
+            self.follow_own(o);
+            return Ok(());
+        }
+        let session = match self.session() {
+            Err(_) if own.is_some() => {
+                self.manager = None;
+                None
+            }
+            s => s?,
+        };
+        if let Some(o) = own {
+            let playing = |s: &Session| s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()) == Ok(Playback::Playing);
+            if !session.as_ref().is_some_and(playing) {
+                self.follow_own(o);
+                return Ok(());
+            }
+        }
+        let Some(session) = session else {
             self.clear();
             return Ok(());
         };
@@ -173,17 +221,7 @@ impl Watcher {
         }
 
         let now = Instant::now();
-        let changed = {
-            let s = self.shared.lock().unwrap();
-            // The duration often arrives a moment after the title, so it alone must not restart the
-            // position clock, but it does deserve a better-informed lyrics search.
-            match &s.track {
-                Some(t) if t.title == track.title && t.artist == track.artist => {
-                    if (t.duration - track.duration).abs() > 1.0 { Change::Duration } else { Change::None }
-                }
-                _ => Change::Track,
-            }
-        };
+        let changed = self.change(&track);
         if matches!(changed, Change::Track) {
             self.played = 0.0;
             self.cover_tries = 0;
@@ -210,24 +248,7 @@ impl Watcher {
         };
         self.last = now;
 
-        {
-            let mut s = self.shared.lock().unwrap();
-            s.playing = playing;
-            s.position = position;
-            s.at = now;
-            if !matches!(changed, Change::None) {
-                s.track = Some(track.clone());
-                s.song = None;
-                s.status = Status::Searching;
-                if matches!(changed, Change::Track) {
-                    s.cover = None;
-                    s.palette = None;
-                }
-            }
-        }
-        if !matches!(changed, Change::None) {
-            self.search(track);
-        }
+        self.report(track, playing, position, now, false, &changed);
 
         // Cover art also tends to lag behind the title.
         let missing = self.shared.lock().unwrap().cover.is_none();
@@ -247,6 +268,64 @@ impl Watcher {
             }
         }
         Ok(())
+    }
+
+    fn change(&self, track: &Track) -> Change {
+        // The duration often arrives a moment after the title, so it alone must not restart the
+        // position clock, but it does deserve a better-informed lyrics search.
+        match &self.shared.lock().unwrap().track {
+            Some(t) if t.title == track.title && t.artist == track.artist => {
+                if (t.duration - track.duration).abs() > 1.0 { Change::Duration } else { Change::None }
+            }
+            _ => Change::Track,
+        }
+    }
+
+    /// Passes on what is playing, and looks for lyrics when that is something new.
+    fn report(&self, track: Track, playing: bool, position: f32, at: Instant, own: bool, changed: &Change) {
+        {
+            let mut s = self.shared.lock().unwrap();
+            (s.playing, s.position, s.at, s.own) = (playing, position, at, own);
+            if matches!(changed, Change::None) {
+                return;
+            }
+            s.track = Some(track.clone());
+            s.song = None;
+            s.status = Status::Searching;
+            if matches!(changed, Change::Track) {
+                s.cover = None;
+                s.palette = None;
+            }
+        }
+        self.search(track);
+    }
+
+    fn follow_own(&mut self, o: Own) {
+        self.last = Instant::now();
+        let changed = self.change(&o.track);
+        let new = matches!(changed, Change::Track);
+        self.report(o.track.clone(), o.playing, o.position, o.at, true, &changed);
+        if !new {
+            return;
+        }
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            com_init();
+            let same = |s: &State| s.track.as_ref().is_some_and(|t| t.title == o.track.title && t.artist == o.track.artist);
+            let mut cover = artwork::download(&crate::library::sized(&o.art, 1000)).ok();
+            // Videos only have a still, so the song's real cover is worth a look.
+            let good = cover.as_ref().is_some_and(|c| c.w == c.h && c.w >= 400);
+            if !good && same(&shared.lock().unwrap()) {
+                cover = artwork::fetch(&o.track, cover.as_ref()).ok().flatten().or(cover);
+            }
+            let mut s = shared.lock().unwrap();
+            if let Some(c) = cover
+                && same(&s)
+            {
+                s.palette = Some(Palette::from_cover(&c.bgra));
+                s.cover = Some(Arc::new(c));
+            }
+        });
     }
 
     /// Swaps the player's small cover for a large one once it is found. Colours stay as they were.
@@ -313,8 +392,10 @@ impl Watcher {
 
 #[derive(PartialEq, Debug)]
 enum Kind {
-    /// The player in our own window.
+    /// The music site in our own window.
     Own,
+    /// Our own YouTube Music player, followed without going through Windows.
+    Nightrust,
     Spotify,
     YouTubeMusic,
     Browser,
@@ -323,9 +404,10 @@ enum Kind {
 
 /// Windows names every app built on WebView2 "msedgewebview2.exe", our own window
 /// included, so that name only counts as music while the window is open.
-fn session_kind(s: &Session) -> Result<Kind> {
+fn session_kind(s: &Session, site: bool) -> Result<Kind> {
     let id = s.SourceAppUserModelId()?.to_string();
-    let ours = id.eq_ignore_ascii_case("msedgewebview2.exe")
+    let ours = site
+        && id.eq_ignore_ascii_case("msedgewebview2.exe")
         && unsafe { windows::Win32::UI::WindowsAndMessaging::FindWindowW(windows::core::w!("nightrust-window"), None) }.is_ok();
     Ok(if ours { Kind::Own } else { kind(&id) })
 }
@@ -334,7 +416,9 @@ fn session_kind(s: &Session) -> Result<Kind> {
 fn kind(id: &str) -> Kind {
     let id = id.to_lowercase();
     // The installed web app keeps this id in Chrome, Edge and Brave.
-    if id.contains("youtube-music") || id.contains("youtubemusic") || id.contains("cinhimbnkkaeohfgghhklpknlkffjgod") {
+    if id.contains("nightrust") {
+        Kind::Nightrust
+    } else if id.contains("youtube-music") || id.contains("youtubemusic") || id.contains("cinhimbnkkaeohfgghhklpknlkffjgod") {
         Kind::YouTubeMusic
     } else if id.contains("spotify") {
         Kind::Spotify
@@ -383,6 +467,11 @@ fn read_cover(thumb: &windows::Storage::Streams::IRandomAccessStreamReference) -
 }
 
 pub fn decode(bytes: &[u8]) -> Result<Cover> {
+    decode_to(bytes, 1000)
+}
+
+/// Decodes a picture, scaled down to at most `most` pixels a side.
+pub fn decode_to(bytes: &[u8], most: u32) -> Result<Cover> {
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let stream = wic.CreateStream()?;
@@ -391,7 +480,7 @@ pub fn decode(bytes: &[u8]) -> Result<Cover> {
         let frame = decoder.GetFrame(0)?;
         let (mut w, mut h) = (0, 0);
         frame.GetSize(&mut w, &mut h)?;
-        let k = (1600.0 / w.max(h) as f32).min(1.0);
+        let k = (most as f32 / w.max(h) as f32).min(1.0);
         let (w, h) = (((w as f32 * k) as u32).max(1), ((h as f32 * k) as u32).max(1));
         let scaler = wic.CreateBitmapScaler()?;
         scaler.Initialize(&frame, w, h, WICBitmapInterpolationModeFant)?;
@@ -421,6 +510,7 @@ mod tests {
         assert_eq!(kind("Chrome"), Kind::Browser);
         assert_eq!(kind("308046B0AF4A39CB"), Kind::Browser);
         assert_eq!(kind("Chrome._crx_cinhimbnkkaeohfgghhklpknlkffjgod"), Kind::YouTubeMusic);
+        assert_eq!(kind("nightrust.exe"), Kind::Nightrust);
         assert_eq!(kind("vlc.exe"), Kind::Other);
     }
 }

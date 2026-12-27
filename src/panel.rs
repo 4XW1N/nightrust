@@ -5,14 +5,15 @@ use crate::config::{Config, FONTS, PRESETS, Palette, Rgb, SERVICES, Style};
 use crate::lyrics::{Song, Status};
 use crate::painter::{Align, Painter, rect};
 use crate::styles::{self, View};
+use crate::update;
 
 pub const W: f32 = 372.0;
-const UI: &str = "Segoe UI Variable Text";
-const BG: Rgb = Rgb(0.047, 0.043, 0.043);
-const CARD: Rgb = Rgb(0.0, 0.0, 0.0);
-const LINE: Rgb = Rgb(0.17, 0.16, 0.155);
-const TEXT: Rgb = Rgb(0.90, 0.88, 0.85);
-const MUTED: Rgb = Rgb(0.60, 0.575, 0.545);
+pub const UI: &str = "Segoe UI Variable Text";
+pub const BG: Rgb = Rgb(0.047, 0.043, 0.043);
+pub const CARD: Rgb = Rgb(0.0, 0.0, 0.0);
+pub const LINE: Rgb = Rgb(0.17, 0.16, 0.155);
+pub const TEXT: Rgb = Rgb(0.90, 0.88, 0.85);
+pub const MUTED: Rgb = Rgb(0.60, 0.575, 0.545);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Action {
@@ -26,6 +27,8 @@ pub enum Action {
     /// Something in the config changed; `done` once the mouse is released.
     Changed,
     Autostart(bool),
+    CheckUpdate,
+    InstallUpdate,
 }
 
 #[derive(Default)]
@@ -47,6 +50,7 @@ pub struct Info<'a> {
     pub t: f32,
     pub displays: usize,
     pub autostart: bool,
+    pub update: update::State,
 }
 
 #[derive(Default)]
@@ -58,36 +62,37 @@ pub struct Panel {
     full: f32,
 }
 
-struct Ui<'a> {
-    p: &'a mut Painter,
-    k: f32,
-    pal: Palette,
-    input: &'a Input,
-    drag: &'a mut Option<&'static str>,
+/// Shared by the settings and the music library.
+pub struct Ui<'a> {
+    pub p: &'a mut Painter,
+    pub k: f32,
+    pub pal: Palette,
+    pub input: &'a Input,
+    pub drag: &'a mut Option<&'static str>,
 }
 
 impl Ui<'_> {
-    fn over(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
+    pub fn over(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
         let i = self.input;
         i.x >= x && i.x < x + w && i.y >= y && i.y < y + h
     }
-    fn clicked(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
+    pub fn clicked(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
         self.input.press && self.over(x, y, w, h)
     }
     #[allow(clippy::too_many_arguments)]
-    fn text(&mut self, s: &str, x: f32, y: f32, size: f32, weight: i32, align: Align, c: Rgb) {
+    pub fn text(&mut self, s: &str, x: f32, y: f32, size: f32, weight: i32, align: Align, c: Rgb) {
         let k = self.k;
         self.p.text(s, UI, x * k, y * k, size * k, weight, align, c, 1.0);
     }
-    fn fill(&self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgb) {
+    pub fn fill(&self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgb) {
         let k = self.k;
         self.p.fill(rect(x * k, y * k, w * k, h * k), r * k, c, 1.0);
     }
-    fn stroke(&self, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, c: Rgb) {
+    pub fn stroke(&self, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, c: Rgb) {
         let k = self.k;
         self.p.stroke(rect(x * k, y * k, w * k, h * k), r * k, width * k, c, 1.0);
     }
-    fn toggle(&mut self, x: f32, y: f32, w: f32, label: &str, on: &mut bool) -> bool {
+    pub fn toggle(&mut self, x: f32, y: f32, w: f32, label: &str, on: &mut bool) -> bool {
         let hit = self.clicked(x, y, w, 26.0);
         if hit {
             *on = !*on;
@@ -101,7 +106,7 @@ impl Ui<'_> {
         hit
     }
     #[allow(clippy::too_many_arguments)]
-    fn slider(&mut self, x: f32, y: f32, w: f32, label: &'static str, shown: &str, v: &mut f32, lo: f32, hi: f32) -> bool {
+    pub fn slider(&mut self, x: f32, y: f32, w: f32, label: &'static str, shown: &str, v: &mut f32, lo: f32, hi: f32) -> bool {
         if self.clicked(x - 6.0, y + 16.0, w + 12.0, 22.0) {
             *self.drag = Some(label);
         }
@@ -121,7 +126,7 @@ impl Ui<'_> {
         self.p.circle((x + w * u) * k, (y + 27.0) * k, r * k, TEXT, 1.0);
         changed
     }
-    fn button(&mut self, x: f32, y: f32, w: f32, label: &str, primary: bool) -> bool {
+    pub fn button(&mut self, x: f32, y: f32, w: f32, label: &str, primary: bool) -> bool {
         let hover = self.over(x, y, w, 34.0);
         let (bg, fg) = if primary {
             (self.pal.lyric.mix(Rgb::WHITE, if hover { 0.25 } else { 0.0 }), Rgb(0.08, 0.05, 0.05))
@@ -157,6 +162,21 @@ impl Panel {
         let mut changed = false;
         let (x, w) = (20.0, 332.0);
         let mut y = 18.0 - self.scroll;
+
+        // ---- a new version ----
+        let news = match &info.update {
+            update::State::Available(r) => Some(format!("nightrust {} is ready", r.version)),
+            update::State::Downloading(k) => Some(format!("Downloading the update… {:.0}%", k * 100.0)),
+            update::State::Installing => Some("Installing, nightrust will reopen…".into()),
+            _ => None,
+        };
+        if let Some(news) = news {
+            ui.text(&news, x, y + 8.0, 13.5, 600, Align::Left, pal.lyric);
+            if matches!(info.update, update::State::Available(_)) && ui.button(x + w - 96.0, y, 96.0, "Update", true) {
+                out.push(Action::InstallUpdate);
+            }
+            y += 48.0;
+        }
 
         // ---- music service ----
         ui.text("Music player", x, y, 13.0, 400, Align::Left, TEXT);
@@ -360,6 +380,22 @@ impl Panel {
             ui.text(keys, x + w, line, 12.0, 400, Align::Right, MUTED);
         }
         y += 4.0 * 19.0 + 14.0;
+
+        // ---- version ----
+        changed |= ui.toggle(x, y, w, "Look for updates every day", &mut cfg.check_updates);
+        y += 34.0;
+        let state = match &info.update {
+            update::State::Checking => "Checking…",
+            update::State::Current => "Up to date",
+            update::State::Failed(why) => why,
+            _ => "",
+        };
+        ui.text(&format!("Version {}", update::VERSION), x, y, 12.5, 400, Align::Left, TEXT);
+        ui.text(state, x, y + 18.0, 12.0, 400, Align::Left, MUTED);
+        if ui.button(x + w - 96.0, y, 96.0, "Check now", false) {
+            out.push(Action::CheckUpdate);
+        }
+        y += 52.0;
         if hidden > 0.0 {
             let top = self.scroll / hidden * (h - bar);
             let near = scrolling || ui.over(W - 14.0, 0.0, 14.0, h);
@@ -387,7 +423,7 @@ mod tests {
         let mut ui = Panel::default();
         let mut click = |x: f32, cfg: &mut Config| {
             let info =
-                Info { title: "", artist: "", status: Status::Idle, song: &song, t: 6.0, displays: 1, autostart: false };
+                Info { title: "", artist: "", status: Status::Idle, song: &song, t: 6.0, displays: 1, autostart: false, update: update::State::Unknown };
             (ui.input.x, ui.input.y, ui.input.press) = (x, 60.0, true);
             p.begin(&target);
             let pal = cfg.palette();
@@ -410,7 +446,7 @@ mod tests {
         let song = Song::demo();
         let mut press = |x: f32, y: f32, auto_player: bool| {
             let info =
-                Info { title: "", artist: "", status: Status::Idle, song: &song, t: 6.0, displays: 1, autostart: false };
+                Info { title: "", artist: "", status: Status::Idle, song: &song, t: 6.0, displays: 1, autostart: false, update: update::State::Unknown };
             let mut cfg = Config { auto_player, ..Config::default() };
             let mut ui = Panel::default();
             (ui.input.x, ui.input.y, ui.input.press, ui.input.down) = (x, y, true, true);

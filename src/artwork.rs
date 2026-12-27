@@ -49,6 +49,12 @@ fn difference(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(a, b)| (a - b).abs()).sum::<f32>() / a.len() as f32
 }
 
+/// Fetches one picture.
+pub fn download(url: &str) -> Result<Cover, String> {
+    let bytes = lyrics::agent().get(url).call().and_then(|mut r| r.body_mut().read_to_vec()).map_err(|e| e.to_string())?;
+    decode(&bytes).map_err(|e| e.to_string())
+}
+
 /// Blocking lookup. `Err` means the network failed, `Ok(None)` that there is nothing better.
 pub fn fetch(raw: &Track, small: Option<&Cover>) -> Result<Option<Cover>, String> {
     let t = lyrics::normalize(raw);
@@ -106,7 +112,7 @@ pub fn fetch(raw: &Track, small: Option<&Cover>) -> Result<Option<Cover>, String
         }
     }
     let Some(url) = pick else { return Ok(None) };
-    let big = picture(&url.replace("100x100bb", "1500x1500bb"))?;
+    let big = picture(&url.replace("100x100bb", "1000x1000bb"))?;
     // Never swap in something smaller than what is already there.
     Ok(Some(big).filter(|b| small.is_none_or(|s| b.w.min(b.h) > s.w.min(s.h))))
 }

@@ -26,7 +26,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut cfg = Config::default();
     let pal = cfg.palette();
     let k = 1.5;
-    let (w, h) = if what == "panel" { (panel::W * k, 1240.0 * k) } else { (1920.0, 1080.0) };
+    let (w, h) = if what == "panel" { (panel::W * k, 1330.0 * k) } else { (1920.0, 1080.0) };
     let target = p.offscreen(w as u32, h as u32)?;
     let night = View {
         cx: w / 2.0, cy: h * scene::NIGHT_LYRICS, w, h: h * 0.8, size: h * 0.085, alpha: 1.0, icons: true, shadow: false,
@@ -62,6 +62,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             "panel" => {
                 let info = Info {
                     title: "", artist: "", status: Status::Idle, song: &song, t, displays: 1, autostart: false,
+                    update: crate::update::State::Unknown,
                 };
                 Panel::default().draw(&mut p, k, h / k, &mut cfg, pal, &info);
             }

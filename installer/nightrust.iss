@@ -1,6 +1,6 @@
 ; Makes the installer that the animated setup (installer\setup) carries and runs silently.
 ; Run installer\build.ps1 to make the finished nightrust-setup-<version>.exe.
-#define Version "0.2.0"
+#define Version "1.1.0"
 #ifndef Bin
   #define Bin "..\target\release"
 #endif
@@ -51,6 +51,8 @@ Name: "{autodesktop}\nightrust"; Filename: "{app}\nightrust.exe"; IconFilename: 
 
 [Run]
 Filename: "{app}\nightrust.exe"; Description: "Open nightrust"; Flags: nowait postinstall skipifsilent
+; An update started from nightrust itself opens it again.
+Filename: "{app}\nightrust.exe"; Flags: nowait; Check: Reopen
 
 [UninstallRun]
 ; Only the installed copies are closed, not ones running from another folder.
@@ -64,6 +66,11 @@ Type: filesandordirs; Name: "{app}\adblock"
 const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   WebView2 = 'Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
+
+function Reopen: Boolean;
+begin
+  Result := ExpandConstant('{param:REOPEN|0}') = '1';
+end;
 
 function HasWebView2: Boolean;
 var

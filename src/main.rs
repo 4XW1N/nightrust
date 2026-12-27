@@ -3,16 +3,21 @@
 mod artwork;
 mod config;
 mod icons;
+mod keys;
+mod library;
 mod lyrics;
 mod media;
+mod music;
 mod painter;
 mod panel;
 mod scene;
 mod shot;
 mod styles;
+mod update;
 mod web;
 
-use config::{Config, Palette, Style};
+use config::{Config, Palette, Service, Style};
+use library::{Ask, Library, Thumbs};
 use lyrics::{DEMO_LEN, Song};
 use painter::{Painter, Surface, wide};
 use panel::{Action, Info, Panel};
@@ -43,6 +48,8 @@ use windows::core::{PCWSTR, Result, w};
 const WM_TRAY: u32 = WM_APP + 1;
 /// Sent by a second launch to the running one.
 const WM_OPEN: u32 = WM_APP + 2;
+/// A media key, sent by `keys`.
+const WM_MEDIA: u32 = WM_APP + 3;
 
 const KEY_LYRICS: usize = 1;
 const KEY_NIGHT: usize = 2;
@@ -56,6 +63,13 @@ const CMD_QUIT: usize = 12;
 const PANEL_FRAME: Duration = Duration::from_millis(32);
 /// With nothing playing and the mouse elsewhere the previews stand still, so a rare redraw is enough.
 const PANEL_IDLE: Duration = Duration::from_millis(250);
+/// The library changes little by itself; clicks and arriving songs redraw it at once.
+const LIBRARY_FRAME: Duration = Duration::from_millis(250);
+const DAY: Duration = Duration::from_secs(24 * 3600);
+const CURSOR_REST: Duration = Duration::from_millis(2500);
+/// The least time between redraws of the library, and between passes, while the mouse moves.
+const MOUSE_FRAME: Duration = Duration::from_millis(15);
+const MOUSE_PASS: Duration = Duration::from_millis(8);
 /// The edge glow shows for this long after a settings change, even with nothing playing.
 const GLOW_PREVIEW: Duration = Duration::from_secs(3);
 /// Smallest useful size of the window, in logical pixels.
@@ -70,10 +84,15 @@ enum Event {
     Escape,
     Space,
     Click(f32, f32),
-    PanelMouse(f32, f32),
-    PanelButton(bool),
-    PanelWheel(f32),
-    PanelResized,
+    /// These four are for the settings and the library.
+    Mouse(Kind, f32, f32),
+    Press(Kind, bool),
+    Wheel(Kind, f32),
+    Resized(Kind),
+    /// Typed into the library.
+    Char(u16),
+    Key(u16),
+    MediaKey(usize),
     WindowClose,
     WindowShown(bool),
     Web(web::Notice),
@@ -85,12 +104,17 @@ enum Kind {
     /// The window itself, with the music player and the settings column inside it.
     Main,
     Panel,
+    /// Our own view of YouTube Music, in the place of the web page.
+    Library,
 }
 thread_local! {
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
     static MAIN_HWND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static PANEL_HWND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static LIBRARY_HWND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     /// Where the window was before a video went full screen.
+    /// The full-screen scenes hide the cursor.
+    static NO_CURSOR: Cell<bool> = const { Cell::new(false) };
     static BEFORE_FULL: Cell<Option<WINDOWPLACEMENT>> = const { Cell::new(None) };
 }
 fn push(e: Event) {
@@ -100,11 +124,14 @@ fn push(e: Event) {
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let kind = if PANEL_HWND.get() == hwnd {
         Kind::Panel
+    } else if LIBRARY_HWND.get() == hwnd {
+        Kind::Library
     } else if MAIN_HWND.get() == hwnd {
         Kind::Main
     } else {
         Kind::Overlay
     };
+    let drawn = matches!(kind, Kind::Panel | Kind::Library);
     let (x, y) = ((lp.0 & 0xffff) as i16 as f32, ((lp.0 >> 16) & 0xffff) as i16 as f32);
     unsafe {
         match msg {
@@ -119,18 +146,24 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             },
             WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize && kind == Kind::Overlay => push(Event::Escape),
             WM_KEYDOWN if wp.0 == VK_SPACE.0 as usize && kind == Kind::Overlay => push(Event::Space),
-            WM_LBUTTONDOWN if kind == Kind::Panel => {
+            WM_LBUTTONDOWN if drawn => {
+                if kind == Kind::Library {
+                    let _ = SetFocus(Some(hwnd));
+                }
                 SetCapture(hwnd);
-                push(Event::PanelMouse(x, y));
-                push(Event::PanelButton(true));
+                push(Event::Mouse(kind, x, y));
+                push(Event::Press(kind, true));
             }
-            WM_LBUTTONUP if kind == Kind::Panel => {
+            WM_LBUTTONUP if drawn => {
                 let _ = ReleaseCapture();
-                push(Event::PanelButton(false));
+                push(Event::Press(kind, false));
             }
-            WM_CAPTURECHANGED if kind == Kind::Panel => push(Event::PanelButton(false)),
-            WM_MOUSEMOVE if kind == Kind::Panel => push(Event::PanelMouse(x, y)),
-            WM_MOUSEWHEEL if kind == Kind::Panel => push(Event::PanelWheel((wp.0 >> 16) as i16 as f32 / 120.0 * 90.0)),
+            WM_CAPTURECHANGED if drawn => push(Event::Press(kind, false)),
+            WM_MOUSEMOVE if drawn => push(Event::Mouse(kind, x, y)),
+            WM_MOUSEWHEEL if drawn => push(Event::Wheel(kind, (wp.0 >> 16) as i16 as f32 / 120.0 * 90.0)),
+            WM_CHAR if kind == Kind::Library => push(Event::Char(wp.0 as u16)),
+            WM_KEYDOWN if kind == Kind::Library => push(Event::Key(wp.0 as u16)),
+            WM_MEDIA => push(Event::MediaKey(wp.0)),
             WM_LBUTTONDOWN if kind == Kind::Overlay => push(Event::Click(x, y)),
             WM_SIZE if kind == Kind::Main => {
                 let shown = wp.0 as u32 != SIZE_MINIMIZED;
@@ -139,13 +172,24 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 push(Event::WindowShown(shown));
             }
-            WM_SIZE if kind == Kind::Panel => push(Event::PanelResized),
+            WM_SIZE if drawn => push(Event::Resized(kind)),
             WM_MOVE if kind == Kind::Main => web::moved(),
-            WM_SETFOCUS if kind == Kind::Main => web::focus(),
+            WM_SETFOCUS if kind == Kind::Main => {
+                if web::chosen() == Service::Spotify || web::signing_in() {
+                    web::focus();
+                } else {
+                    let _ = SetFocus(Some(LIBRARY_HWND.get()));
+                }
+            }
             WM_GETMINMAXINFO if kind == Kind::Main => {
                 let k = GetDpiForWindow(hwnd) as f32 / 96.0;
                 let info = &mut *(lp.0 as *mut MINMAXINFO);
                 info.ptMinTrackSize = POINT { x: (MIN_SIZE.0 * k) as i32, y: (MIN_SIZE.1 * k) as i32 };
+            }
+            // Windows asks on every movement. Leaving this to the default would bring the arrow back each time.
+            WM_SETCURSOR if kind == Kind::Overlay && NO_CURSOR.get() => {
+                SetCursor(None);
+                return LRESULT(1);
             }
             WM_DISPLAYCHANGE => push(Event::DisplaysChanged),
             WM_DPICHANGED if kind == Kind::Main => {
@@ -174,7 +218,22 @@ fn layout(hwnd: HWND) {
                 let _ = SetWindowPos(panel, None, split, 0, column, c.bottom, SWP_NOZORDER | SWP_NOACTIVATE);
             }
         }
-        web::fit(RECT { left: 0, top: 0, right: split, bottom: c.bottom });
+        let library = LIBRARY_HWND.get();
+        let ours = web::chosen() == Service::YouTubeMusic;
+        // Signing in happens on Google's own page, under a strip with the way back.
+        let bar = if web::signing_in() { (library::STRIP * GetDpiForWindow(hwnd) as f32 / 96.0) as i32 } else { 0 };
+        if !library.is_invalid() {
+            let _ = ShowWindow(library, if ours && !full { SW_SHOWNA } else { SW_HIDE });
+            if ours {
+                let _ = SetWindowPos(library, None, 0, 0, split, if bar > 0 { bar } else { c.bottom }, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        web::fit(if ours && bar == 0 {
+            // Never seen, but YouTube's player wants at least this much room.
+            RECT { left: 0, top: 0, right: 256, bottom: 200 }
+        } else {
+            RECT { left: 0, top: bar, right: split, bottom: c.bottom }
+        });
     }
 }
 
@@ -239,6 +298,34 @@ enum Mode {
     Desktop,
     Night,
     Player,
+}
+
+/// The player has buttons, so there the cursor comes back when the mouse moves.
+fn no_cursor(mode: Mode, still: Duration) -> bool {
+    match mode {
+        Mode::Night => true,
+        Mode::Player => still > CURSOR_REST,
+        Mode::Desktop => false,
+    }
+}
+
+/// How many refreshes each picture of the overlay stays up. A full-screen window redrawn 240 times a
+/// second keeps slower graphics chips so busy that the mouse stutters.
+fn refreshes(hz: u32) -> u32 {
+    // 59.94 Hz and its multiples are reported rounded down.
+    ((hz + 1) / 60).clamp(1, 4)
+}
+
+fn refresh_rate(display: RECT) -> u32 {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    unsafe {
+        let m = MonitorFromRect(&display, MONITOR_DEFAULTTONEAREST);
+        let known = GetMonitorInfoW(m, (&raw mut info).cast()).as_bool()
+            && EnumDisplaySettingsW(PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool();
+        if known { mode.dmDisplayFrequency } else { 60 }
+    }
 }
 
 fn monitors() -> Vec<RECT> {
@@ -373,17 +460,44 @@ struct Window {
     surface: Option<Surface>,
     scale: f32,
     ui: Panel,
+    library: HWND,
+    library_surface: Option<Surface>,
+    library_ui: Library,
+    library_drawn: Option<Instant>,
+    /// Something was pointed at, clicked or typed since.
+    library_dirty: bool,
+}
+
+impl Window {
+    /// Mouse state of the settings or the library, which it also marks for redrawing.
+    fn input(&mut self, kind: Kind) -> &mut panel::Input {
+        if kind == Kind::Library {
+            self.library_dirty = true;
+            return &mut self.library_ui.input;
+        }
+        &mut self.ui.input
+    }
 }
 
 struct App {
     cfg: Config,
     media: media::Media,
+    /// The built-in YouTube Music player.
+    player: music::Player,
+    thumbs: Thumbs,
+    keys: Option<keys::Keys>,
+    update: update::Shared,
+    update_checked: Option<Instant>,
     p: Painter,
     overlay: HWND,
     /// None only while being replaced: a window can have just one swap chain at a time.
     surface: Option<Surface>,
     size: (f32, f32),
     origin: (i32, i32),
+    mouse_at: (f32, f32),
+    mouse_moved: Instant,
+    /// Refreshes of the display per picture of the overlay.
+    interval: u32,
     visible: bool,
     mode: Mode,
     /// 0..1 fade of the full-screen scenes.
@@ -458,6 +572,11 @@ impl App {
             let media = media::start(cfg.follow_others);
             let mut app = App {
                 palette: cfg.palette(),
+                player: music::Player::new(cfg.volume),
+                thumbs: Thumbs::new(),
+                keys: keys::Keys::new(overlay, WM_MEDIA).ok(),
+                update: Arc::new(std::sync::Mutex::new(update::State::Unknown)),
+                update_checked: None,
                 cfg,
                 media,
                 p,
@@ -465,6 +584,9 @@ impl App {
                 surface,
                 size: (w as f32, h as f32),
                 origin: (r.left, r.top),
+                mouse_at: (0.0, 0.0),
+                mouse_moved: Instant::now(),
+                interval: refreshes(refresh_rate(r)),
                 visible: false,
                 mode: Mode::Desktop,
                 curtain: 0.0,
@@ -575,6 +697,7 @@ impl App {
         }
         self.mode = mode;
         self.mode_since = Instant::now();
+        self.mouse_moved = Instant::now();
         unsafe {
             if mode == Mode::Desktop {
                 self.snooze = GetTickCount();
@@ -611,6 +734,7 @@ impl App {
         }
         self.origin = (r.left, r.top);
         self.size = (w as f32, h as f32);
+        self.interval = refreshes(refresh_rate(*r));
         self.surface = None;
         self.p.flush();
         self.surface = Some(self.p.surface(self.overlay, w as u32, h as u32, true)?);
@@ -627,11 +751,55 @@ impl App {
                 let _ = SetForegroundWindow(w.main);
             }
         }
-        if let Some(w) = &self.window {
-            web::open(w.main, self.cfg.service, self.cfg.block_ads, |n| push(Event::Web(n)));
-        }
+        self.open_web();
         self.window_shown(true);
         Ok(())
+    }
+
+    fn open_web(&mut self) {
+        if let Some(w) = &self.window {
+            web::open(w.main, self.cfg.service, self.cfg.block_ads, |n| push(Event::Web(n)));
+            layout(w.main);
+        }
+    }
+    /// Starts the engine over, which changes of service and ad blocking need.
+    fn reopen_web(&mut self) {
+        if self.cfg.service == Service::YouTubeMusic {
+            self.player.stopped();
+        } else {
+            self.player.clear();
+        }
+        web::close();
+        self.open_web();
+    }
+
+    /// To whatever is playing.
+    fn media_command(&mut self, c: media::Command) {
+        if self.media.state.lock().unwrap().own {
+            self.player.command(c);
+        } else {
+            let _ = self.media.commands.send(c);
+        }
+    }
+
+    fn ask(&mut self, a: Ask) {
+        self.player.stopped();
+        match a {
+            Ask::SignIn => web::sign_in(),
+            Ask::SignOut => web::sign_out(),
+            Ask::CancelSignIn => web::load_page(),
+        }
+        self.arrange();
+    }
+    /// After the page or its size changed.
+    fn arrange(&mut self) {
+        let Some(w) = &mut self.window else { return };
+        layout(w.main);
+        w.library_drawn = None;
+        self.update_player();
+        if web::signing_in() {
+            web::focus();
+        }
     }
 
     fn create_window(&mut self) -> Result<()> {
@@ -667,7 +835,11 @@ impl App {
             }
             let style = WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS;
             let made = create_window(w!("nightrust"), w!("settings"), WINDOW_EX_STYLE(0), style, Some(main), RECT { left: 0, top: 0, right: 1, bottom: 1 });
-            let panel = match made {
+            let made = made.and_then(|panel| {
+                let r = RECT { left: 0, top: 0, right: 1, bottom: 1 };
+                Ok((panel, create_window(w!("nightrust"), w!("library"), WINDOW_EX_STYLE(0), style, Some(main), r)?))
+            });
+            let (panel, library) = match made {
                 Ok(h) => h,
                 Err(e) => {
                     MAIN_HWND.set(HWND::default());
@@ -676,10 +848,12 @@ impl App {
                 }
             };
             PANEL_HWND.set(panel);
-            self.window = Some(Window { main, panel, shown: true, drawing: true, border: DWMWA_COLOR_DEFAULT, surface: None, scale, ui: Panel::default() });
+            LIBRARY_HWND.set(library);
+            self.window = Some(Window { main, panel, shown: true, drawing: true, border: DWMWA_COLOR_DEFAULT, surface: None, scale, ui: Panel::default(), library, library_surface: None, library_ui: Library::default(), library_drawn: None, library_dirty: false });
             let _ = ShowWindow(main, show);
             layout(main);
             self.resize_panel()?;
+            self.resize_library()?;
             let _ = SetForegroundWindow(main);
         }
         Ok(())
@@ -722,7 +896,8 @@ impl App {
     fn update_player(&mut self) {
         let covered = self.covered();
         if let Some(w) = &mut self.window {
-            let on = w.shown && !covered;
+            // For YouTube Music the page only makes the sound, so it is never drawn.
+            let on = w.shown && !covered && (web::chosen() == Service::Spotify || web::signing_in());
             if on != w.drawing {
                 w.drawing = on;
                 web::set_visible(on);
@@ -747,6 +922,7 @@ impl App {
             Place::save(w.main);
             web::close();
             drop(w.surface);
+            drop(w.library_surface);
             unsafe {
                 let _ = DestroyWindow(w.main);
             }
@@ -755,13 +931,34 @@ impl App {
     }
 
     fn web(&mut self, n: web::Notice) {
-        let Some(w) = &self.window else { return };
+        if matches!(n, web::Notice::Ready) {
+            if web::chosen() != self.cfg.service {
+                // The service was changed while this one was starting.
+                return self.reopen_web();
+            }
+            self.update_player();
+        }
+        let Some(w) = &mut self.window else { return };
+        w.library_drawn = None;
         match n {
+            web::Notice::Message(text) => self.player.receive(&text),
+            web::Notice::SignedIn => {
+                if web::signing_in() {
+                    web::load_page();
+                    self.player.open(music::Kind::Home);
+                    self.arrange();
+                }
+            }
+            web::Notice::Crashed => {
+                self.player.stopped();
+                web::load_page();
+                self.arrange();
+            }
             web::Notice::Ready => {
                 layout(w.main);
                 web::set_visible(w.drawing);
                 if w.shown && unsafe { GetForegroundWindow() } == w.main {
-                    web::focus();
+                    unsafe { SendMessageW(w.main, WM_SETFOCUS, None, None) };
                 }
             }
             // The switch shows what is really the case.
@@ -769,12 +966,13 @@ impl App {
             web::Notice::FullScreen(on) => set_full_screen(w.main, on),
             web::Notice::Stopped => {
                 web::close();
+                self.player.stopped();
                 set_full_screen(w.main, false);
                 // Once is bad luck; twice in a row is left until the window is opened again.
                 let again = self.web_stopped.is_none_or(|t| t.elapsed() > Duration::from_secs(30));
                 self.web_stopped = Some(Instant::now());
                 if again {
-                    web::open(w.main, self.cfg.service, self.cfg.block_ads, |n| push(Event::Web(n)));
+                    self.open_web();
                 }
             }
             web::Notice::Failed(e) => {
@@ -787,10 +985,10 @@ impl App {
         }
     }
 
-    fn over_panel(&self) -> bool {
+    fn over(&self, child: impl Fn(&Window) -> HWND) -> bool {
         let Some(w) = self.window.as_ref().filter(|w| w.shown) else { return false };
         let mut at = POINT::default();
-        unsafe { GetCursorPos(&mut at).is_ok() && WindowFromPoint(at) == w.panel }
+        unsafe { GetCursorPos(&mut at).is_ok() && WindowFromPoint(at) == child(w) }
     }
 
     fn resize_panel(&mut self) -> Result<()> {
@@ -807,6 +1005,40 @@ impl App {
         Ok(())
     }
 
+    fn resize_library(&mut self) -> Result<()> {
+        let Some(w) = &mut self.window else { return Ok(()) };
+        w.library_surface = None;
+        self.p.flush();
+        // Spotify has its own page, and an unused picture of the window would cost memory.
+        if web::chosen() == Service::YouTubeMusic {
+            let mut c = RECT::default();
+            unsafe { GetClientRect(w.library, &mut c)? };
+            w.library_surface = Some(self.p.surface(w.library, c.right.max(1) as u32, c.bottom.max(1) as u32, false)?);
+        }
+        w.scale = unsafe { GetDpiForWindow(w.main) } as f32 / 96.0;
+        w.library_drawn = None;
+        Ok(())
+    }
+
+    /// Hides the cursor over the night screen, and over the player while the mouse rests.
+    fn hide_cursor(&mut self) {
+        let mouse = self.mouse();
+        if mouse != self.mouse_at {
+            (self.mouse_at, self.mouse_moved) = (mouse, Instant::now());
+        }
+        let hide = no_cursor(self.mode, self.mouse_moved.elapsed());
+        if hide == NO_CURSOR.replace(hide) {
+            return;
+        }
+        // Windows only asks when the mouse moves. On another display the cursor is left alone.
+        let mut at = POINT::default();
+        unsafe {
+            if GetCursorPos(&mut at).is_ok() && WindowFromPoint(at) == self.overlay {
+                SetCursor(if hide { None } else { LoadCursorW(None, IDC_ARROW).ok() });
+            }
+        }
+    }
+
     fn mouse(&self) -> (f32, f32) {
         let mut at = POINT::default();
         unsafe {
@@ -820,8 +1052,11 @@ impl App {
             Event::Command(id) => self.command(id),
             Event::TrayMenu => self.tray_menu(),
             Event::Escape => self.set_mode(Mode::Desktop),
-            Event::Space => {
-                let _ = self.media.commands.send(media::Command::Toggle);
+            Event::Space => self.media_command(media::Command::Toggle),
+            Event::MediaKey(code) => {
+                if let Some(c) = keys::command(code, self.player.playing) {
+                    self.player.command(c);
+                }
             }
             Event::Click(x, y) => match self.mode {
                 Mode::Desktop => {}
@@ -831,39 +1066,123 @@ impl App {
                         .into_iter()
                         .find(|b| (b.1 - x).hypot(b.2 - y) < b.3);
                     match hit.map(|b| b.0) {
-                        Some(Button::Media(c)) => {
-                            let _ = self.media.commands.send(c);
-                        }
+                        Some(Button::Media(c)) => self.media_command(c),
                         Some(Button::Night) => self.set_mode(Mode::Night),
                         Some(Button::Close) => self.set_mode(Mode::Desktop),
                         None => {}
                     }
                 }
             },
-            Event::PanelMouse(x, y) => {
+            Event::Mouse(kind, x, y) => {
                 if let Some(w) = &mut self.window {
-                    (w.ui.input.x, w.ui.input.y) = (x / w.scale, y / w.scale);
+                    let k = w.scale;
+                    let i = w.input(kind);
+                    (i.x, i.y) = (x / k, y / k);
                 }
             }
-            Event::PanelWheel(by) => {
+            Event::Wheel(kind, by) => {
                 if let Some(w) = &mut self.window {
-                    w.ui.input.wheel += by;
+                    w.input(kind).wheel += by;
                 }
             }
-            Event::PanelButton(down) => {
+            Event::Press(kind, down) => {
                 if let Some(w) = &mut self.window {
-                    w.ui.input.press |= down;
-                    w.ui.input.down = down;
+                    let i = w.input(kind);
+                    i.press |= down;
+                    i.down = down;
                     if !down {
+                        self.cfg.volume = self.player.volume;
                         self.cfg.save();
                     }
+                }
+            }
+            Event::Char(c) => {
+                if let Some(w) = &mut self.window {
+                    w.library_drawn = None;
+                    w.library_ui.char(c, &mut self.player);
+                }
+            }
+            Event::Key(key) => {
+                if let Some(w) = &mut self.window {
+                    w.library_drawn = None;
+                    w.library_ui.key(key, &mut self.player);
                 }
             }
             Event::WindowClose => self.hide_window(),
             Event::WindowShown(on) => self.window_shown(on),
             Event::Web(n) => self.web(n),
-            Event::PanelResized => self.resize_panel()?,
+            Event::Resized(Kind::Library) => self.resize_library()?,
+            Event::Resized(_) => self.resize_panel()?,
             Event::DisplaysChanged => self.place()?,
+        }
+        Ok(())
+    }
+
+    /// Keeps the hidden page, the media watcher and Windows in step with our own player.
+    fn run_player(&mut self) {
+        if std::mem::take(&mut self.player.refresh) {
+            web::load_page();
+        }
+        for m in self.player.take_messages() {
+            web::send(&m);
+        }
+        let ours = self.cfg.service == Service::YouTubeMusic;
+        self.media.site.store(!ours, Ordering::Relaxed);
+        let own = self.player.track().filter(|_| ours).map(|track| media::Own {
+            track,
+            playing: self.player.playing,
+            position: self.player.position(),
+            at: Instant::now(),
+            art: self.player.song().map_or(String::new(), |s| s.art.clone()),
+        });
+        *self.media.own.lock().unwrap() = own;
+        if let Some(k) = &mut self.keys {
+            let song = self.player.song().filter(|_| ours).map(|s| (&*s.title, &*s.artist, &*s.art));
+            let _ = k.tell(song, self.player.playing);
+        }
+    }
+
+    fn run_updates(&mut self) {
+        if self.cfg.check_updates && self.update_checked.is_none_or(|t| t.elapsed() > DAY) {
+            self.update_checked = Some(Instant::now());
+            update::check(&self.update);
+        }
+        // The setup is waiting to replace this program.
+        if *self.update.lock().unwrap() == update::State::Installing {
+            self.quit = true;
+        }
+    }
+
+    fn draw_library(&mut self) -> Result<()> {
+        let hovered = self.over(|w| w.library);
+        let new = self.thumbs.arrive(&self.p);
+        let Some(w) = &mut self.window else { return Ok(()) };
+        let Some(surface) = &w.library_surface else { return Ok(()) };
+        let every = if w.library_dirty { MOUSE_FRAME } else { LIBRARY_FRAME };
+        if !new && w.library_drawn.is_some_and(|t| t.elapsed() < every) {
+            return Ok(());
+        }
+        w.library_dirty = false;
+        w.library_drawn = Some(Instant::now());
+        let ui = &mut w.library_ui;
+        if !hovered && !ui.input.down && !ui.input.press {
+            ui.input.x = -1.0;
+        }
+        let (chain, target) = (surface.chain.clone(), surface.target.clone());
+        let size = unsafe { target.GetSize() };
+        self.p.begin(&target);
+        let ask = ui.draw(
+            &mut self.p, w.scale, size.width / w.scale, size.height / w.scale, self.palette, &mut self.player, &mut self.thumbs,
+            web::signing_in(),
+        );
+        if std::mem::take(&mut ui.input.press) {
+            // Show at once what the click did.
+            w.library_drawn = None;
+        }
+        self.p.end()?;
+        unsafe { chain.Present(0, DXGI_PRESENT(0)).ok()? };
+        if let Some(a) = ask {
+            self.ask(a);
         }
         Ok(())
     }
@@ -871,6 +1190,8 @@ impl App {
     /// Draws whatever is showing. Returns false when there was nothing to draw.
     fn frame(&mut self) -> Result<bool> {
         self.media.others.store(self.cfg.follow_others, Ordering::Relaxed);
+        self.run_player();
+        self.run_updates();
         let s = self.media.state.lock().unwrap().clone();
         let dt = self.last.elapsed().as_secs_f32().min(0.1);
         self.last = Instant::now();
@@ -897,7 +1218,7 @@ impl App {
         // With nothing playing the desktop stays clear, apart from a moment of glow while it is adjusted.
         let preview = self.tweaked.is_some_and(|t| t.elapsed() < GLOW_PREVIEW);
         // Previews move while music plays or the mouse is over the settings.
-        let hovered = self.over_panel();
+        let hovered = self.over(|w| w.panel);
         if hovered && !s.playing {
             self.demo_t = (self.demo_t + dt) % DEMO_LEN;
         }
@@ -912,6 +1233,7 @@ impl App {
         let glow_on = self.cfg.show_glow && (s.playing || preview || full);
         let on = full || self.curtain > 0.0 || glow_on || (lyrics_on && song.is_some());
         self.show(on);
+        self.hide_cursor();
 
         let awake = self.cfg.keep_awake && s.playing && on;
         if awake != self.awake {
@@ -939,6 +1261,9 @@ impl App {
                         self.cover = Some((id, CoverArt { sharp, soft }));
                     }
                 }
+            }
+            if self.mode == Mode::Desktop && self.curtain <= 0.0 {
+                self.cover = None;
             }
             let veil = if self.mode == Mode::Player && song.is_some() { 1.0 } else { 0.0 };
             self.veil += (veil - self.veil).clamp(-dt / 0.6, dt / 0.6);
@@ -989,11 +1314,7 @@ impl App {
                 }
             }
             self.p.end()?;
-            // The cursor hides on the still parts of the full-screen scenes.
-            if self.mode == Mode::Night && self.mode_since.elapsed().as_secs_f32() > 0.5 {
-                unsafe { SetCursor(None) };
-            }
-            unsafe { chain.Present(1, DXGI_PRESENT(0)).ok()? };
+            unsafe { chain.Present(self.interval, DXGI_PRESENT(0)).ok()? };
         }
 
         let mut actions = Vec::new();
@@ -1003,8 +1324,12 @@ impl App {
         let panel_shown = self.window.as_ref().is_some_and(|w| w.shown) && BEFORE_FULL.get().is_none() && !self.covered();
         if !on && !(panel_shown && due) {
             // Nothing else paces the loop here. Messages end the wait, so the music player is never held up.
-            let wait = if !panel_shown { 50 } else if every == PANEL_FRAME { 5 } else { 60 };
+            let soon = every == PANEL_FRAME || self.window.as_ref().is_some_and(|w| w.library_dirty);
+            let wait = if !panel_shown { 50 } else if soon { 5 } else { 60 };
             unsafe { MsgWaitForMultipleObjects(None, false, wait, QS_ALLINPUT) };
+        }
+        if panel_shown {
+            self.draw_library()?;
         }
         if let Some(w) = &mut self.window
             && panel_shown
@@ -1029,6 +1354,7 @@ impl App {
                 t: *t,
                 displays: monitors().len(),
                 autostart: self.autostart,
+                update: self.update.lock().unwrap().clone(),
             };
             let Some(surface) = &w.surface else { return Err(E_POINTER.into()) };
             let (chain, target) = (surface.chain.clone(), surface.target.clone());
@@ -1045,7 +1371,10 @@ impl App {
             match a {
                 Action::Night => self.set_mode(Mode::Night),
                 Action::Player => self.set_mode(Mode::Player),
-                Action::Service => web::go(self.cfg.service),
+                Action::Service => self.reopen_web(),
+                Action::CheckUpdate => update::check(&self.update),
+                Action::InstallUpdate => update::install(&self.update),
+                Action::BlockAds if self.cfg.service == Service::YouTubeMusic => self.reopen_web(),
                 Action::BlockAds => web::block_ads(self.cfg.block_ads, |n| push(Event::Web(n))),
                 Action::Autostart(on) => {
                     set_autostart(on);
@@ -1067,10 +1396,13 @@ impl App {
         self.surface = None;
         if let Some(w) = &mut self.window {
             w.surface = None;
+            w.library_surface = None;
         }
+        self.thumbs.clear();
         self.p = Painter::new()?;
         self.place()?;
-        self.resize_panel()
+        self.resize_panel()?;
+        self.resize_library()
     }
 
     fn run(&mut self) {
@@ -1087,8 +1419,17 @@ impl App {
                 }
             }
             let mut result = Ok(true);
-            for e in EVENTS.take() {
+            let events = EVENTS.take();
+            let moves = !events.is_empty() && events.iter().all(|e| matches!(e, Event::Mouse(..)));
+            for e in events {
                 result = result.and(self.handle(e).map(|_| true));
+            }
+            // The overlay's Present paces the loop when it shows. Without it, only a click or key cuts this short.
+            let since = self.last.elapsed();
+            if moves && result.is_ok() && !self.visible && since < MOUSE_PASS {
+                let left = (MOUSE_PASS - since).as_millis() as u32 + 1;
+                unsafe { MsgWaitForMultipleObjects(None, false, left, QS_ALLINPUT & !QS_MOUSEMOVE) };
+                continue;
             }
             match result.and_then(|_| self.frame()) {
                 Ok(true) => failures = 0,
@@ -1136,6 +1477,7 @@ fn main() {
             }
             return;
         }
+        update::tidy();
         match App::new(Config::load()) {
             Ok(mut app) => {
                 if !args.iter().any(|a| a == "--background") {
@@ -1158,11 +1500,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_cursor_hides_only_in_full_screen() {
+        let (moving, resting) = (Duration::from_millis(100), Duration::from_secs(60));
+        assert!(no_cursor(Mode::Night, moving) && no_cursor(Mode::Night, resting));
+        assert!(!no_cursor(Mode::Player, moving) && no_cursor(Mode::Player, resting));
+        assert!(!no_cursor(Mode::Desktop, moving) && !no_cursor(Mode::Desktop, resting));
+    }
+
+    #[test]
+    fn fast_displays_are_not_drawn_on_every_refresh() {
+        for (hz, n) in [(0, 1), (30, 1), (59, 1), (60, 1), (75, 1), (100, 1), (119, 2), (120, 2), (144, 2), (165, 2), (240, 4), (360, 4)] {
+            assert_eq!(refreshes(hz), n, "{hz} Hz");
+        }
+        assert!(monitors().into_iter().all(|m| refresh_rate(m) >= 24));
+    }
+
+    #[test]
     fn clock_holds_still_while_paused() {
         let wait = || std::thread::sleep(std::time::Duration::from_millis(30));
         let mut s = media::State {
             track: None, playing: true, position: 10.0, at: Instant::now(), song: None,
-            status: lyrics::Status::Idle, cover: None, palette: None,
+            status: lyrics::Status::Idle, cover: None, palette: None, own: false,
         };
         let mut c = Clock { t: 0.0, at: Instant::now() };
         let a = c.tick(&s);
