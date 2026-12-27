@@ -1,12 +1,12 @@
 <!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="referrer" content="strict-origin-when-cross-origin">
-<title>nightrust</title>
+<title>NightRust</title>
 <style>html,body{margin:0;background:#000;overflow:hidden}iframe{width:100vw;height:100vh;border:0}</style>
 <div id="p"></div>
 <script>
 // The only page the hidden engine shows for YouTube Music: it plays songs and fetches lists.
-// Everything visible is drawn by nightrust itself.
+// Everything visible is drawn by NightRust itself.
 const send = m => chrome.webview.postMessage(m);
 const ORIGIN = 'https://music.youtube.com';
 const cookie = n => document.cookie.split('; ').find(c => c.startsWith(n + '='))?.slice(n.length + 1);
@@ -128,13 +128,21 @@ const wanted = {
   home: () => page('FEmusic_home', 2),
   library: async () => {
     const lists = await page('FEmusic_liked_playlists', 1);
-    return {...lists, shelves: lists.shelves.map(s => ({...s, title: s.title || 'Playlists'}))};
+    return {...lists, shelves: lists.shelves.map(s => ({...s, title: s.title || 'Libraries'}))};
   },
   list: id => page(id, 4),
   search: async query => {
-    const [songs, lists] = await Promise.all([api('search', {query, params: 'EgWKAQIIAWoKEAkQBRAKEAMQBA=='}), api('search', {query}).catch(() => null)]);
-    const rest = items(lists).filter(i => i.list).slice(0, 12);
-    return {title: '', shelves: [{title: 'Songs', items: items(songs).filter(i => i.id)}, {title: 'Artists, albums and playlists', items: rest}].filter(s => s.items.length)};
+    // YouTube Music's own filters; without one it answers with the best of everything.
+    const only = params => api('search', {query, params});
+    const [songs, all, lists] = await Promise.all([
+      only('EgWKAQIIAWoKEAkQBRAKEAMQBA=='), only(undefined).catch(() => null), only('EgWKAQIoAWoKEAkQBRAKEAMQBA==').catch(() => null)]);
+    const best = items(all).filter(i => i.list), isList = i => i.list.startsWith('VL');
+    const playlists = new Map([...best, ...items(lists)].filter(i => i.list && isList(i)).map(i => [i.list, {...i, artist: i.artist.replace(/^Playlist • /, '')}]));
+    return {title: '', shelves: [
+      {title: 'Songs', items: items(songs).filter(i => i.id)},
+      {title: 'Libraries', items: [...playlists.values()]},
+      {title: 'Artists and albums', items: best.filter(i => !isList(i))},
+    ].filter(s => s.items.length)};
   },
   radio: async id => ({shelves: [{title: '', items: items(await api('next', {videoId: id, playlistId: 'RDAMVM' + id, isAudioOnly: true}))}]}),
 };

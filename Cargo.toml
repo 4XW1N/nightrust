@@ -5,6 +5,7 @@ edition = "2024"
 description = "Spotify and YouTube Music player with animated word-by-word lyrics for Windows"
 
 [dependencies]
+icu_segmenter = { version = "2", default-features = false, features = ["compiled_data"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"

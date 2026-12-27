@@ -68,6 +68,10 @@ pub struct Painter {
     masks: HashMap<MaskKey, ID2D1Bitmap1>,
     runs: HashMap<String, Rc<Run>>,
     formats: HashMap<(String, u32, i32), IDWriteTextFormat>,
+    /// Measured labels, by text, font, size and weight.
+    widths: HashMap<(String, String, u32, i32), f32>,
+    /// Height of what is being drawn on.
+    bottom: f32,
     edge: Option<(u32, u32, ID2D1Bitmap1)>,
     font: String,
 }
@@ -109,6 +113,8 @@ impl Painter {
                 masks: HashMap::new(),
                 runs: HashMap::new(),
                 formats: HashMap::new(),
+                widths: HashMap::new(),
+                bottom: 0.0,
                 edge: None,
                 font: "Segoe UI Variable Display".into(),
             })
@@ -188,6 +194,7 @@ impl Painter {
             self.runs.clear();
         }
         unsafe {
+            self.bottom = target.GetPixelSize().height as f32;
             self.dc.SetTarget(target);
             self.dc.BeginDraw();
             self.reset();
@@ -333,6 +340,9 @@ impl Painter {
                 x += c.width / S;
                 at = end;
             }
+            if crate::styles::joined(text) {
+                glyphs = vec![Glyph { text: text.to_string(), x: 0.0 }];
+            }
             Ok(Run { glyphs, w: x })
         }
     }
@@ -443,6 +453,10 @@ impl Painter {
     }
 
     pub fn text_width(&mut self, text: &str, font: &str, size: f32, weight: i32) -> f32 {
+        let key = (text.to_string(), font.to_string(), size.to_bits(), weight);
+        if let Some(w) = self.widths.get(&key) {
+            return *w;
+        }
         let Ok(f) = self.format(font, size, weight) else { return 0.0 };
         let utf16: Vec<u16> = text.encode_utf16().collect();
         let mut m = DWRITE_TEXT_METRICS::default();
@@ -451,7 +465,15 @@ impl Painter {
                 let _ = l.GetMetrics(&mut m);
             }
         }
+        if self.widths.len() > 2000 {
+            self.widths.clear();
+        }
+        self.widths.insert(key, m.widthIncludingTrailingWhitespace);
         m.widthIncludingTrailingWhitespace
+    }
+    /// Whether anything between these heights can be seen, with some room for things that grow.
+    pub fn in_view(&self, top: f32, bottom: f32) -> bool {
+        bottom > -24.0 && top < self.bottom + 24.0
     }
 
     /// Unanimated text. `x` is the left, centre or right according to `align`; `y` the top.
@@ -478,6 +500,33 @@ impl Painter {
         }
     }
 
+    /// A picture with rounded corners.
+    pub fn draw_rounded(&self, b: &ID2D1Bitmap1, dst: D2D_RECT_F, radius: f32, a: f32) {
+        unsafe {
+            let s = b.GetPixelSize();
+            let (w, h) = (dst.right - dst.left, dst.bottom - dst.top);
+            let modes = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+            };
+            let place = D2D1_BRUSH_PROPERTIES {
+                opacity: a.clamp(0.0, 1.0),
+                transform: Matrix3x2 {
+                    M11: w / s.width as f32, M12: 0.0, M21: 0.0, M22: h / s.height as f32, M31: dst.left, M32: dst.top,
+                },
+            };
+            let Ok(brush) = self.dc.CreateBitmapBrush(b, Some(&modes), Some(&place)) else {
+                return self.draw_bitmap(b, dst, a);
+            };
+            self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: dst, radiusX: radius, radiusY: radius }, &brush);
+        }
+    }
+
+    /// Scales what follows about a point, until `reset`.
+    pub fn grow(&self, x: f32, y: f32, s: f32) {
+        self.transform(Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: x * (1.0 - s), M32: y * (1.0 - s) });
+    }
     pub fn transform(&self, m: Matrix3x2) {
         unsafe { self.dc.SetTransform(&m) }
     }

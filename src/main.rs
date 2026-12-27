@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! nightrust: word-by-word lyrics, edge glow and a night screen for whatever Windows is playing.
+//! NightRust: word-by-word lyrics, edge glow and a night screen for whatever Windows is playing.
 mod artwork;
 mod config;
 mod icons;
@@ -7,6 +7,7 @@ mod keys;
 mod library;
 mod lyrics;
 mod media;
+mod motion;
 mod music;
 mod painter;
 mod panel;
@@ -175,7 +176,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_SIZE if drawn => push(Event::Resized(kind)),
             WM_MOVE if kind == Kind::Main => web::moved(),
             WM_SETFOCUS if kind == Kind::Main => {
-                if web::chosen() == Service::Spotify || web::signing_in() {
+                if !web::built_in() || web::signing_in() {
                     web::focus();
                 } else {
                     let _ = SetFocus(Some(LIBRARY_HWND.get()));
@@ -219,7 +220,7 @@ fn layout(hwnd: HWND) {
             }
         }
         let library = LIBRARY_HWND.get();
-        let ours = web::chosen() == Service::YouTubeMusic;
+        let ours = web::built_in();
         // Signing in happens on Google's own page, under a strip with the way back.
         let bar = if web::signing_in() { (library::STRIP * GetDpiForWindow(hwnd) as f32 / 96.0) as i32 } else { 0 };
         if !library.is_invalid() {
@@ -228,7 +229,10 @@ fn layout(hwnd: HWND) {
                 let _ = SetWindowPos(library, None, 0, 0, split, if bar > 0 { bar } else { c.bottom }, SWP_NOZORDER | SWP_NOACTIVATE);
             }
         }
-        web::fit(if ours && bar == 0 {
+        web::fit(if ours && bar == 0 && web::chosen() == Service::Spotify {
+            // Never seen either, but songs are read from the page, so it needs its full layout.
+            RECT { left: 0, top: 0, right: split, bottom: c.bottom }
+        } else if ours && bar == 0 {
             // Never seen, but YouTube's player wants at least this much room.
             RECT { left: 0, top: 0, right: 256, bottom: 200 }
         } else {
@@ -572,7 +576,7 @@ impl App {
             let media = media::start(cfg.follow_others);
             let mut app = App {
                 palette: cfg.palette(),
-                player: music::Player::new(cfg.volume),
+                player: music::Player::of(cfg.service, cfg.volume),
                 thumbs: Thumbs::new(),
                 keys: keys::Keys::new(overlay, WM_MEDIA).ok(),
                 update: Arc::new(std::sync::Mutex::new(update::State::Unknown)),
@@ -625,7 +629,7 @@ impl App {
             hIcon: self.icon,
             ..Default::default()
         };
-        for (to, from) in d.szTip.iter_mut().zip("nightrust".encode_utf16()) {
+        for (to, from) in d.szTip.iter_mut().zip("NightRust".encode_utf16()) {
             *to = from;
         }
         unsafe {
@@ -640,7 +644,7 @@ impl App {
             for (i, s) in Style::ALL.iter().enumerate() {
                 let _ = AppendMenuW(sub, check(*s == self.cfg.style), CMD_STYLE0 + i, PCWSTR(wide(s.name()).as_ptr()));
             }
-            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, w!("Open nightrust"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, w!("Open NightRust"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, KEY_NIGHT, w!("Night screen\tCtrl+Alt+N"));
             let _ = AppendMenuW(menu, MF_STRING, KEY_PLAYER, w!("Full-screen player\tCtrl+Alt+P"));
@@ -758,16 +762,16 @@ impl App {
 
     fn open_web(&mut self) {
         if let Some(w) = &self.window {
-            web::open(w.main, self.cfg.service, self.cfg.block_ads, |n| push(Event::Web(n)));
+            web::open(w.main, self.cfg.service, self.cfg.built_in(), self.cfg.block_ads, |n| push(Event::Web(n)));
             layout(w.main);
         }
     }
     /// Starts the engine over, which changes of service and ad blocking need.
     fn reopen_web(&mut self) {
-        if self.cfg.service == Service::YouTubeMusic {
+        if self.cfg.built_in() && self.cfg.service == self.player.service {
             self.player.stopped();
         } else {
-            self.player.clear();
+            self.player.clear(self.cfg.service);
         }
         web::close();
         self.open_web();
@@ -816,7 +820,7 @@ impl App {
             let h = ((860.0 * scale) as i32).min(work.bottom - work.top);
             let (x, y) = ((work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2);
             let r = RECT { left: x, top: y, right: x + w, bottom: y + h };
-            let main = create_window(w!("nightrust-window"), w!("nightrust"), WINDOW_EX_STYLE(0), WINDOW_STYLE_NORMAL, None, r)?;
+            let main = create_window(w!("nightrust-window"), w!("NightRust"), WINDOW_EX_STYLE(0), WINDOW_STYLE_NORMAL, None, r)?;
             MAIN_HWND.set(main);
             let dark = windows::core::BOOL(1);
             let _ = DwmSetWindowAttribute(main, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), 4);
@@ -896,8 +900,8 @@ impl App {
     fn update_player(&mut self) {
         let covered = self.covered();
         if let Some(w) = &mut self.window {
-            // For YouTube Music the page only makes the sound, so it is never drawn.
-            let on = w.shown && !covered && (web::chosen() == Service::Spotify || web::signing_in());
+            // Behind our own interface the page only makes the sound, so it is never drawn.
+            let on = w.shown && !covered && (!web::built_in() || web::signing_in());
             if on != w.drawing {
                 w.drawing = on;
                 web::set_visible(on);
@@ -931,8 +935,11 @@ impl App {
     }
 
     fn web(&mut self, n: web::Notice) {
+        if matches!(n, web::Notice::Ready | web::Notice::Stopped | web::Notice::Failed(_)) {
+            self.media.still.store(false, Ordering::Relaxed);
+        }
         if matches!(n, web::Notice::Ready) {
-            if web::chosen() != self.cfg.service {
+            if web::chosen() != self.cfg.service || web::built_in() != self.cfg.built_in() {
                 // The service was changed while this one was starting.
                 return self.reopen_web();
             }
@@ -942,6 +949,7 @@ impl App {
         w.library_drawn = None;
         match n {
             web::Notice::Message(text) => self.player.receive(&text),
+            web::Notice::Still(still) => self.media.still.store(still, Ordering::Relaxed),
             web::Notice::SignedIn => {
                 if web::signing_in() {
                     web::load_page();
@@ -980,7 +988,7 @@ impl App {
                     "The music player could not start. It needs the Microsoft Edge WebView2 Runtime, a free download from Microsoft.\n\n\
                      Lyrics still work for music playing in other apps.\n\n{e}"
                 ));
-                unsafe { MessageBoxW(Some(w.main), PCWSTR(text.as_ptr()), w!("nightrust"), MB_ICONWARNING) };
+                unsafe { MessageBoxW(Some(w.main), PCWSTR(text.as_ptr()), w!("NightRust"), MB_ICONWARNING) };
             }
         }
     }
@@ -1009,8 +1017,8 @@ impl App {
         let Some(w) = &mut self.window else { return Ok(()) };
         w.library_surface = None;
         self.p.flush();
-        // Spotify has its own page, and an unused picture of the window would cost memory.
-        if web::chosen() == Service::YouTubeMusic {
+        // Next to Spotify's own page, an unused picture of the window would cost memory.
+        if web::built_in() {
             let mut c = RECT::default();
             unsafe { GetClientRect(w.library, &mut c)? };
             w.library_surface = Some(self.p.surface(w.library, c.right.max(1) as u32, c.bottom.max(1) as u32, false)?);
@@ -1126,7 +1134,7 @@ impl App {
         for m in self.player.take_messages() {
             web::send(&m);
         }
-        let ours = self.cfg.service == Service::YouTubeMusic;
+        let ours = self.cfg.built_in();
         self.media.site.store(!ours, Ordering::Relaxed);
         let own = self.player.track().filter(|_| ours).map(|track| media::Own {
             track,
@@ -1158,7 +1166,9 @@ impl App {
         let new = self.thumbs.arrive(&self.p);
         let Some(w) = &mut self.window else { return Ok(()) };
         let Some(surface) = &w.library_surface else { return Ok(()) };
-        let every = if w.library_dirty { MOUSE_FRAME } else { LIBRARY_FRAME };
+        // One more frame once the pointer has left, so no highlight stays behind.
+        let left = !hovered && w.library_ui.input.x >= 0.0;
+        let every = if w.library_dirty || left || w.library_ui.motion.busy { MOUSE_FRAME } else { LIBRARY_FRAME };
         if !new && w.library_drawn.is_some_and(|t| t.elapsed() < every) {
             return Ok(());
         }
@@ -1168,6 +1178,14 @@ impl App {
         if !hovered && !ui.input.down && !ui.input.press {
             ui.input.x = -1.0;
         }
+        ui.motion.on = self.cfg.animations;
+        ui.sung = {
+            let s = self.media.state.lock().unwrap();
+            match (&s.song, &s.track, self.player.track()) {
+                (Some(song), Some(t), Some(own)) if t.title == own.title && t.artist == own.artist => library::sung(&song.lines),
+                _ => Vec::new(),
+            }
+        };
         let (chain, target) = (surface.chain.clone(), surface.target.clone());
         let size = unsafe { target.GetSize() };
         self.p.begin(&target);
@@ -1319,12 +1337,14 @@ impl App {
 
         let mut actions = Vec::new();
         // Dragging a slider stays at full rate.
-        let every = if s.playing || hovered { PANEL_FRAME } else { PANEL_IDLE };
+        let (moving, left) =
+            self.window.as_ref().map_or((false, false), |w| (w.ui.motion.busy, !hovered && w.ui.input.x >= 0.0));
+        let every = if moving { MOUSE_FRAME } else if s.playing || hovered || left { PANEL_FRAME } else { PANEL_IDLE };
         let due = self.panel_drawn.is_none_or(|t| t.elapsed() >= every);
         let panel_shown = self.window.as_ref().is_some_and(|w| w.shown) && BEFORE_FULL.get().is_none() && !self.covered();
         if !on && !(panel_shown && due) {
             // Nothing else paces the loop here. Messages end the wait, so the music player is never held up.
-            let soon = every == PANEL_FRAME || self.window.as_ref().is_some_and(|w| w.library_dirty);
+            let soon = every != PANEL_IDLE || self.window.as_ref().is_some_and(|w| w.library_dirty || w.library_ui.motion.busy);
             let wait = if !panel_shown { 50 } else if soon { 5 } else { 60 };
             unsafe { MsgWaitForMultipleObjects(None, false, wait, QS_ALLINPUT) };
         }
@@ -1360,6 +1380,7 @@ impl App {
             let (chain, target) = (surface.chain.clone(), surface.target.clone());
             let height = unsafe { target.GetSize() }.height / w.scale;
             self.p.begin(&target);
+            w.ui.motion.on = self.cfg.animations;
             actions = w.ui.draw(&mut self.p, w.scale, height, &mut self.cfg, self.palette, &info);
             w.ui.input.press = false;
             self.p.end()?;
@@ -1371,10 +1392,14 @@ impl App {
             match a {
                 Action::Night => self.set_mode(Mode::Night),
                 Action::Player => self.set_mode(Mode::Player),
-                Action::Service => self.reopen_web(),
+                Action::Service => {
+                    // Saved at once, so the next start opens this one however NightRust is closed.
+                    self.cfg.save();
+                    self.reopen_web();
+                }
                 Action::CheckUpdate => update::check(&self.update),
                 Action::InstallUpdate => update::install(&self.update),
-                Action::BlockAds if self.cfg.service == Service::YouTubeMusic => self.reopen_web(),
+                Action::BlockAds if self.cfg.built_in() => self.reopen_web(),
                 Action::BlockAds => web::block_ads(self.cfg.block_ads, |n| push(Event::Web(n))),
                 Action::Autostart(on) => {
                     set_autostart(on);
@@ -1488,8 +1513,8 @@ fn main() {
                 app.tray(NIM_DELETE);
             }
             Err(e) => {
-                let text = wide(&format!("nightrust could not start.\n\n{e}"));
-                MessageBoxW(None, PCWSTR(text.as_ptr()), w!("nightrust"), MB_ICONERROR);
+                let text = wide(&format!("NightRust could not start.\n\n{e}"));
+                MessageBoxW(None, PCWSTR(text.as_ptr()), w!("NightRust"), MB_ICONERROR);
             }
         }
     }

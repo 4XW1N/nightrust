@@ -1,0 +1,615 @@
+//! The full-screen player: what is playing, its lyrics, and where everything goes.
+use crate::artwork;
+use crate::config::{Config, Palette, Rgb, Style};
+use crate::lyrics::{self, Song, Status, Track};
+use crate::media::Cover;
+use crate::painter::{Align, Fade, Icon, Measure, Painter, Rect, rect};
+use crate::styles::{self, View, smooth};
+#[path = "browse.rs"]
+mod browse;
+#[path = "night.rs"]
+mod night;
+#[path = "sheet.rs"]
+mod sheet;
+#[path = "shell.rs"]
+mod shell;
+use crate::media::Command;
+use crate::music;
+use crate::thumbs::{self, Thumbs};
+use browse::Browse;
+use night::Night;
+use shell::{Shell, Side};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+const UI: &str = "UI";
+const FADE: f32 = 0.7;
+
+/// What the phone lets NightRust see.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Access {
+    Denied,
+    Nothing,
+    /// Spotify's own app plays.
+    Spotify,
+    /// NightRust plays by itself, from either service.
+    Own,
+}
+
+/// What a touch asks Android to do. The numbers are used in MainActivity.java.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Tap {
+    Nothing,
+    Previous,
+    Toggle,
+    Next,
+    Seek(f32),
+    OpenSpotify,
+    OpenYouTubeMusic,
+    Allow,
+    AppInfo,
+    /// The back button found nothing to close.
+    Leave,
+    /// From the player back to its service.
+    Browse,
+    /// The back button, for the page.
+    PageBack,
+    ShowPlayer,
+    /// Show the keyboard for the search field.
+    Type,
+    StartSpotify,
+    SignIn,
+    /// The screen with the clock, lying on its side.
+    Full,
+    Unfull,
+}
+impl Tap {
+    pub fn code(self) -> [f32; 2] {
+        match self {
+            Tap::Nothing => [0.0, 0.0],
+            Tap::Previous => [1.0, 0.0],
+            Tap::Toggle => [2.0, 0.0],
+            Tap::Next => [3.0, 0.0],
+            Tap::Seek(t) => [4.0, t],
+            Tap::OpenSpotify => [5.0, 0.0],
+            Tap::OpenYouTubeMusic => [6.0, 0.0],
+            Tap::Allow => [7.0, 0.0],
+            Tap::AppInfo => [8.0, 0.0],
+            Tap::Leave => [9.0, 0.0],
+            Tap::Browse => [10.0, 0.0],
+            Tap::PageBack => [11.0, 0.0],
+            Tap::ShowPlayer => [12.0, 0.0],
+            Tap::Type => [13.0, 0.0],
+            Tap::StartSpotify => [14.0, 0.0],
+            Tap::SignIn => [15.0, 0.0],
+            Tap::Full => [16.0, 0.0],
+            Tap::Unfull => [17.0, 0.0],
+        }
+    }
+}
+
+enum News {
+    Lyrics(Result<Option<Song>, String>),
+    Cover(u32, Cover),
+}
+
+struct Art {
+    id: i32,
+    sharp: Cover,
+    soft: Cover,
+    palette: Palette,
+}
+
+pub struct Player {
+    pub p: Painter,
+    cfg: Config,
+    access: Access,
+    pub shell: Shell,
+    /// The built-in player; its hidden page is run by Engine.java.
+    pub music: music::Player,
+    thumbs: Thumbs,
+    browse: Browse,
+    night: Night,
+    /// A service's sign-in page is shown.
+    pub signing: bool,
+    track: Track,
+    /// Counts songs, so answers for an earlier one are dropped.
+    turn: u32,
+    /// The picture the music app gave, for recognizing the large one.
+    small: Option<Cover>,
+    cover_turn: u32,
+    song: Option<Song>,
+    status: Status,
+    retry: Option<Instant>,
+    art: Option<Art>,
+    old: Option<Art>,
+    art_since: Instant,
+    arts: i32,
+    palette: Palette,
+    size: (f32, f32),
+    send: Sender<(u32, News)>,
+    news: Receiver<(u32, News)>,
+}
+
+/// Where things go, for any screen shape.
+pub struct Layout {
+    pub cover: Rect,
+    fade: Fade,
+    pub lyrics: Rect,
+    title: f32,
+    /// Middle and width of the column with the title and buttons.
+    cx: f32,
+    u: f32,
+    pub bar: Rect,
+    pub previous: Rect,
+    pub toggle: Rect,
+    pub next: Rect,
+    pub style: Rect,
+    pub source: Rect,
+    /// Opens the screen with the clock.
+    pub full: Rect,
+}
+
+pub fn layout(w: f32, h: f32) -> Layout {
+    let tall = h >= w;
+    let (x0, pw) = if tall { (0.0, w) } else { (h, w - h) };
+    // A nearly square screen has no room beside the cover.
+    let (x0, pw) = if pw < w * 0.4 { (w * 0.5, w * 0.5) } else { (x0, pw) };
+    let u = pw.min(h * 0.9);
+    let cx = x0 + pw / 2.0;
+    // Stacked upwards from the buttons, so nothing meets on wide screens.
+    let row = h * 0.885;
+    let bar = row - u * 0.16;
+    let title = bar - u * 0.15;
+    let top = if tall { h * 0.36 } else { h * 0.06 };
+    let round = |x: f32, r: f32| rect(x - r, row - r, 2.0 * r, 2.0 * r);
+    let chip = |x: f32| rect(x - u * 0.115, row - u * 0.04, u * 0.23, u * 0.08);
+    let cover_h = (w * 1.1).min(h * 0.52);
+    Layout {
+        cover: if tall { rect(0.0, 0.0, w, cover_h) } else { rect(0.0, 0.0, h.min(w * 0.6), h) },
+        fade: if tall { Fade::Down } else { Fade::Right },
+        lyrics: rect(x0, top, pw, title - u * 0.02 - top),
+        title,
+        cx,
+        u,
+        bar: rect(cx - u * 0.42, bar, u * 0.84, u * 0.008),
+        previous: round(cx - u * 0.19, u * 0.06),
+        toggle: round(cx, u * 0.082),
+        next: round(cx + u * 0.19, u * 0.06),
+        style: chip(cx - u * 0.37),
+        source: chip(cx + u * 0.37),
+        full: rect(w - u * 0.05 - u * 0.25, h * 0.055, u * 0.25, u * 0.08),
+    }
+}
+
+fn clock(t: f32) -> String {
+    let t = t.max(0.0) as u32;
+    format!("{}:{:02}", t / 60, t % 60)
+}
+
+impl Player {
+    pub fn new(measure: Measure) -> Player {
+        let (send, news) = channel();
+        let cfg = Config::load();
+        Player {
+            p: Painter::new(measure),
+            palette: cfg.palette(),
+            cfg,
+            access: Access::Nothing,
+            shell: Shell::new(),
+            music: music::Player::new(1.0),
+            thumbs: Thumbs::new(),
+            browse: Browse::new(),
+            night: Night::new(),
+            signing: false,
+            track: Track::default(),
+            turn: 0,
+            small: None,
+            cover_turn: 0,
+            song: None,
+            status: Status::Idle,
+            retry: None,
+            art: None,
+            old: None,
+            art_since: Instant::now(),
+            arts: 0,
+            size: (1.0, 1.0),
+            send,
+            news,
+        }
+    }
+
+    pub fn set_access(&mut self, a: Access) {
+        self.access = a;
+        match a {
+            Access::Spotify => {
+                self.shell.stay(Side::Spotify);
+                self.shell.app = true;
+            }
+            Access::Own => {
+                self.shell.stay(Side::of(self.music.service));
+                self.shell.app = false;
+            }
+            _ => self.night.on = false,
+        }
+    }
+    /// No song is shown.
+    fn starting(&self) -> bool {
+        matches!(self.access, Access::Denied | Access::Nothing)
+    }
+
+    /// The music app reports its song, often several times as details arrive.
+    pub fn set_track(&mut self, t: Track, cover: Option<Cover>) {
+        let first_cover = cover.is_some() && self.small.is_none();
+        let same = t.title == self.track.title && t.artist == self.track.artist;
+        // The length is sometimes only known a moment later, and it matters for finding lyrics.
+        let better = same && (t.duration - self.track.duration).abs() > 1.5 && t.duration > 1.0;
+        if !same || better {
+            self.turn += 1;
+            self.track = t;
+            if !same || cover.is_some() {
+                self.small = cover.clone();
+            }
+            self.song = None;
+            self.retry = None;
+            self.status = Status::Idle;
+            if !self.track.title.is_empty() {
+                self.search();
+            }
+            if !same && cover.is_none() {
+                self.show(None);
+            }
+        } else if first_cover {
+            // Several covers can fit a song; now the right one can be recognized.
+            self.small = cover.clone();
+            self.look_up_cover();
+        }
+        if let Some(c) = cover {
+            // A large cover may already have been found.
+            let larger = |a: &Art| c.w.min(c.h) > a.sharp.w.min(a.sharp.h);
+            if !same || self.art.as_ref().is_none_or(larger) {
+                self.show(Some(c));
+            }
+        }
+    }
+
+    fn search(&mut self) {
+        self.status = Status::Searching;
+        self.look_up_lyrics();
+        self.look_up_cover();
+    }
+
+    fn look_up_cover(&mut self) {
+        self.cover_turn += 1;
+        let (turn, track, send) = (self.turn, self.track.clone(), self.send.clone());
+        let (asked, cover) = (self.cover_turn, self.small.clone());
+        std::thread::spawn(move || {
+            if let Ok(Some(c)) = artwork::fetch(&track, cover.as_ref()) {
+                let _ = send.send((turn, News::Cover(asked, c)));
+            }
+        });
+    }
+
+    fn look_up_lyrics(&self) {
+        let (turn, track, send) = (self.turn, self.track.clone(), self.send.clone());
+        std::thread::spawn(move || {
+            let _ = send.send((turn, News::Lyrics(lyrics::fetch(&track))));
+        });
+    }
+
+    fn show(&mut self, cover: Option<Cover>) {
+        self.arts += 1;
+        let id = self.arts;
+        let new = cover.map(|c| Art { id, soft: c.soft(), palette: Palette::from_cover(&c.bgra), sharp: c });
+        self.old = std::mem::replace(&mut self.art, new);
+        self.art_since = Instant::now();
+    }
+
+    fn catch_up(&mut self) {
+        while let Ok((turn, news)) = self.news.try_recv() {
+            if turn != self.turn {
+                continue;
+            }
+            match news {
+                News::Cover(asked, c) if asked == self.cover_turn => self.show(Some(c)),
+                News::Cover(..) => {}
+                News::Lyrics(Ok(Some(s))) => {
+                    self.status = Status::Found { word_sync: s.word_sync, loose: s.loose };
+                    self.song = Some(s);
+                }
+                News::Lyrics(Ok(None)) => self.status = Status::Missing,
+                News::Lyrics(Err(_)) => {
+                    self.status = Status::Offline;
+                    self.retry = Some(Instant::now() + Duration::from_secs(8));
+                }
+            }
+        }
+        if self.retry.is_some_and(|r| Instant::now() >= r) {
+            self.retry = None;
+            self.look_up_lyrics();
+        }
+    }
+
+    /// Pixels of a picture named in the drawing, with its width.
+    pub fn pixels(&self, id: i32) -> Option<(u32, Vec<i32>)> {
+        if id / 2 >= thumbs::FIRST {
+            return self.thumbs.by_id(id / 2).map(|c| (c.w, c.argb()));
+        }
+        let a = [&self.art, &self.old].into_iter().flatten().find(|a| a.id == id / 2)?;
+        let c = if id % 2 == 1 { &a.soft } else { &a.sharp };
+        Some((c.w, c.argb()))
+    }
+
+    /// Records a frame at song time `t`. Returns whether the next one will differ.
+    pub fn frame(&mut self, w: f32, h: f32, t: f32, playing: bool) -> bool {
+        self.thumbs.arrive();
+        self.follow_music();
+        self.catch_up();
+        let (t, playing) = if self.access == Access::Own { (self.music.position(), self.music.playing) } else { (t, playing) };
+        self.size = (w, h);
+        self.p.begin();
+        let l = layout(w, h);
+        let black = Rgb::BLACK;
+        let own = self.cfg.palette();
+        let want = self.art.as_ref().filter(|_| self.cfg.match_album).map_or(own, |a| a.palette);
+        self.palette = self.palette.mix(want, 0.08);
+        if self.starting() {
+            return self.draw_shell(w, h);
+        }
+        if self.night.on {
+            return self.draw_night(t, playing);
+        }
+        self.p.fill(rect(0.0, 0.0, w, h), 0.0, black, 1.0);
+
+        let k = smooth(self.art_since.elapsed().as_secs_f32() / FADE);
+        if k >= 1.0 {
+            self.old = None;
+        }
+        let old = self.old.as_ref().map(|a| (a.id, 1.0));
+        let new = self.art.as_ref().map(|a| (a.id, k));
+        for (id, a) in old.into_iter().chain(new) {
+            self.p.cover(id, true, rect(0.0, 0.0, w, h), Fade::No, a);
+        }
+        self.p.fill(rect(0.0, 0.0, w, h), 0.0, black, 0.5);
+        let leaving = old.map(|(id, _)| (id, 1.0 - if new.is_some() { 0.0 } else { k }));
+        for (id, a) in leaving.into_iter().chain(new) {
+            self.p.cover(id, false, l.cover, l.fade, a);
+        }
+        self.p.gradient(rect(0.0, h * 0.55, w, h * 0.45), (black, 0.0), (black, 0.75));
+        self.playing(&l, t, playing);
+        if playing && self.cfg.show_glow {
+            self.edge_light();
+        }
+        playing || k < 1.0 || self.status == Status::Searching
+    }
+
+    fn centred(&mut self, l: &Layout, s: &str, y: f32, size: f32, weight: i32, a: f32) {
+        // Long titles are drawn smaller, then cut.
+        let width = self.p.text_width(s, UI, size, weight).max(1.0);
+        let k = (l.u * 0.88 / width).min(1.0);
+        let mut s = s.to_string();
+        let size = size * k.max(0.62);
+        if k < 0.62 {
+            while s.chars().count() > 1 && self.p.text_width(&format!("{s}…"), UI, size, weight) > l.u * 0.88 {
+                s.pop();
+            }
+            s = format!("{}…", s.trim_end());
+        }
+        self.p.text(&s, UI, l.cx, y, size, weight, Align::Center, Rgb::WHITE, a);
+    }
+
+    fn button(&mut self, r: Rect, label: &str, primary: bool) {
+        let (back, a, front) = if primary { (Rgb::WHITE, 1.0, Rgb::BLACK) } else { (Rgb::WHITE, 0.14, Rgb::WHITE) };
+        self.p.fill(r, r.h / 2.0, back, a);
+        let size = r.h * 0.34;
+        let y = r.y + r.h / 2.0 - size * crate::painter::LINE_H / 2.0;
+        self.p.text(label, UI, r.x + r.w / 2.0, y, size, 600, Align::Center, front, 1.0);
+    }
+
+    /// Why there are no lyrics to show.
+    fn no_lyrics(&self) -> Option<&'static str> {
+        match self.status {
+            Status::Searching => Some("Looking for lyrics…"),
+            Status::Missing => Some("No timed lyrics for this song"),
+            Status::Offline => Some("No internet, trying again soon"),
+            _ => None,
+        }
+    }
+
+    fn playing(&mut self, l: &Layout, t: f32, playing: bool) {
+        let white = Rgb::WHITE;
+        let a = l.lyrics;
+        match &self.song {
+            Some(song) => {
+                let v = View {
+                    cx: a.x + a.w / 2.0,
+                    cy: a.y + a.h * 0.5,
+                    w: a.w * 0.96,
+                    h: a.h,
+                    size: l.u * 0.115 * self.cfg.size,
+                    alpha: 1.0,
+                    icons: self.cfg.icons,
+                    shadow: true,
+                };
+                self.p.clip(a);
+                styles::draw(self.cfg.style, &mut self.p, song, t + self.cfg.offset, v, self.palette);
+                self.p.unclip();
+            }
+            None => {
+                let s = self.no_lyrics().unwrap_or("");
+                self.centred(l, s, a.y + a.h * 0.6, l.u * 0.042, 500, 0.7);
+            }
+        }
+        let (title, artist) = (self.track.title.clone(), self.track.artist.clone());
+        self.centred(l, &title, l.title, l.u * 0.058, 700, 1.0);
+        self.centred(l, &artist, l.title + l.u * 0.08, l.u * 0.038, 500, 0.72);
+
+        let b = l.bar;
+        let long = self.track.duration;
+        let at = if long > 1.0 { (t / long).clamp(0.0, 1.0) } else { 0.0 };
+        self.p.fill(b, b.h / 2.0, white, 0.25);
+        self.p.fill(rect(b.x, b.y, (b.w * at).max(b.h), b.h), b.h / 2.0, white, 0.95);
+        self.p.circle(b.x + b.w * at, b.y + b.h / 2.0, b.h * 1.6, white, 1.0);
+        let (y, s) = (b.y + b.h * 2.6, l.u * 0.029);
+        self.p.text(&clock(t.min(long.max(0.0))), UI, b.x, y, s, 500, Align::Left, white, 0.7);
+        self.p.text(&clock(long), UI, b.x + b.w, y, s, 500, Align::Right, white, 0.7);
+
+        for (r, icon, main) in [
+            (l.previous, Icon::Previous, false),
+            (l.toggle, if playing { Icon::Pause } else { Icon::Play }, true),
+            (l.next, Icon::Next, false),
+        ] {
+            let (x, y, half) = (r.x + r.w / 2.0, r.y + r.h / 2.0, r.w / 2.0);
+            if main {
+                self.p.circle(x, y, half, white, 1.0);
+            }
+            self.p.icon(icon, x, y, half * if main { 0.4 } else { 0.48 }, if main { Rgb::BLACK } else { white }, 1.0);
+        }
+        let source = if self.access == Access::Spotify { "Spotify" } else { self.music.service.name() };
+        // This one lies on the cover, which can be white.
+        self.p.fill(l.full, l.full.h / 2.0, Rgb(0.09, 0.085, 0.08), 0.72);
+        for (r, label) in [(l.style, self.cfg.style.name()), (l.source, source), (l.full, "Full screen")] {
+            self.p.fill(r, r.h / 2.0, white, 0.13);
+            let s = l.u * 0.028;
+            self.p.text(label, UI, r.x + r.w / 2.0, r.y + r.h / 2.0 - s * crate::painter::LINE_H / 2.0, s, 600, Align::Center, white, 0.9);
+        }
+    }
+
+    pub fn tap(&mut self, x: f32, y: f32) -> Tap {
+        let l = layout(self.size.0, self.size.1);
+        if self.starting() {
+            return self.tap_shell(x, y);
+        }
+        if self.night.on {
+            return self.tap_night(x, y);
+        }
+        if l.full.has(x, y) {
+            self.set_night(true);
+            return Tap::Full;
+        }
+        let tap = match self.access {
+            _ if l.previous.has(x, y) => Tap::Previous,
+            _ if l.toggle.has(x, y) => Tap::Toggle,
+            _ if l.next.has(x, y) => Tap::Next,
+            _ if l.style.has(x, y) || l.lyrics.has(x, y) => {
+                let all = Style::ALL;
+                let i = all.iter().position(|s| *s == self.cfg.style).unwrap_or(0);
+                self.cfg.style = all[(i + 1) % all.len()];
+                self.cfg.save();
+                Tap::Nothing
+            }
+            Access::Spotify if l.source.has(x, y) => Tap::OpenSpotify,
+            Access::Own if l.source.has(x, y) => Tap::Browse,
+            // The bar is thin, so touches near it count.
+            _ if self.track.duration > 1.0 && (y - l.bar.y).abs() < l.u * 0.05 && x > l.bar.x - l.u * 0.04 && x < l.bar.x + l.bar.w + l.u * 0.04 => {
+                Tap::Seek(((x - l.bar.x) / l.bar.w).clamp(0.0, 1.0) * self.track.duration)
+            }
+            _ => Tap::Nothing,
+        };
+        self.transport(tap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub const SCREENS: [(f32, f32); 7] =
+        [(1080.0, 2400.0), (2400.0, 1080.0), (720.0, 1280.0), (1280.0, 720.0), (1600.0, 2560.0), (2560.0, 1600.0), (2000.0, 1800.0)];
+
+    pub fn player() -> Player {
+        let mut p = Player::new(Box::new(|s, _| {
+            let mut v = vec![s.chars().count() as f32 * 0.55];
+            s.chars().enumerate().for_each(|(i, c)| v.extend([c.len_utf16() as f32, i as f32 * 0.55]));
+            v
+        }));
+        // Not what another test has just saved.
+        p.cfg = Config::default();
+        p.access = Access::Spotify;
+        p.track = Track { title: "Song".into(), artist: "Someone".into(), duration: 200.0, ..Default::default() };
+        p
+    }
+
+    #[test]
+    fn everything_fits_on_every_screen() {
+        for (w, h) in SCREENS {
+            let l = layout(w, h);
+            let row = [l.style, l.previous, l.toggle, l.next, l.source];
+            for r in row.iter().chain([&l.bar, &l.lyrics, &l.full]) {
+                assert!(r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= w + 0.5 && r.y + r.h <= h, "{r:?} on {w}x{h}");
+            }
+            assert!(row.windows(2).all(|p| p[0].x + p[0].w <= p[1].x + 1.0), "buttons overlap on {w}x{h}");
+            assert!(l.lyrics.y + l.lyrics.h <= l.title);
+            assert!(l.title + l.u * 0.08 + l.u * 0.052 <= l.bar.y, "title meets the bar on {w}x{h}");
+            assert!(l.bar.y + l.u * 0.062 <= l.toggle.y, "times meet the buttons on {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn touches_reach_the_right_button() {
+        for (w, h) in SCREENS {
+            let mut p = player();
+            p.size = (w, h);
+            let l = layout(w, h);
+            let mid = |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
+            for (r, want) in [(l.previous, Tap::Previous), (l.toggle, Tap::Toggle), (l.next, Tap::Next), (l.source, Tap::OpenSpotify)] {
+                let (x, y) = mid(r);
+                assert_eq!(p.tap(x, y), want);
+            }
+            let (x, y) = mid(l.bar);
+            assert!(matches!(p.tap(x, y), Tap::Seek(t) if (t - 100.0).abs() < 0.5));
+        }
+    }
+
+    #[test]
+    fn every_style_draws_in_both_directions() {
+        for (w, h) in SCREENS {
+            for style in Style::ALL {
+                let mut p = player();
+                p.song = Some(Song::demo());
+                p.cfg.style = style;
+                p.frame(w, h, 4.5, true);
+                let glyphs = p.p.texts.len();
+                assert!(glyphs > 8 && p.p.out.len() > 100, "{style:?}: {glyphs} texts");
+            }
+        }
+    }
+
+    #[test]
+    fn answers_for_an_earlier_song_are_dropped() {
+        let mut p = player();
+        p.turn = 2;
+        p.send.send((1, News::Lyrics(Ok(Some(Song::demo()))))).unwrap();
+        p.catch_up();
+        assert!(p.song.is_none());
+        p.send.send((2, News::Lyrics(Ok(Some(Song::demo()))))).unwrap();
+        p.catch_up();
+        assert!(p.song.is_some());
+    }
+
+    #[test]
+    fn a_late_small_cover_replaces_the_first_search() {
+        let mut p = player();
+        let card = |n: u32| Cover { w: n, h: n, bgra: vec![90; (n * n * 4) as usize] };
+        // Titles without letters are answered without the network.
+        let t = Track { title: "!".into(), artist: "!".into(), album: String::new(), duration: 100.0 };
+        p.set_track(t.clone(), None);
+        let first = p.cover_turn;
+        p.set_track(t.clone(), Some(card(8)));
+        assert_eq!(p.cover_turn, first + 1);
+        p.send.send((p.turn, News::Cover(first, card(64)))).unwrap();
+        p.catch_up();
+        assert_eq!(p.art.as_ref().unwrap().sharp.w, 8);
+        p.send.send((p.turn, News::Cover(first + 1, card(32)))).unwrap();
+        p.catch_up();
+        assert_eq!(p.art.as_ref().unwrap().sharp.w, 32);
+        p.set_track(t, Some(card(8)));
+        assert_eq!(p.cover_turn, first + 1);
+    }
+
+    #[test]
+    fn connected_scripts_stay_whole() {
+        assert!(styles::joined("\u{627}\u{644}\u{62d}\u{628}") && styles::joined("\u{926}\u{93f}\u{932}"));
+        assert!(!styles::joined("don't") && !styles::joined("\u{4f60}\u{597d}"));
+    }
+}

@@ -31,7 +31,7 @@ pub enum State {
     Available(Release),
     /// Share downloaded, 0..1.
     Downloading(f32),
-    /// The setup is running; nightrust has to make way for it.
+    /// The setup is running; NightRust has to make way for it.
     Installing,
     Failed(String),
 }
@@ -117,7 +117,7 @@ pub fn install(state: &Shared) {
     let state = state.clone();
     std::thread::spawn(move || {
         let done = download(&release, |k| *state.lock().unwrap() = State::Downloading(k)).and_then(|setup| {
-            // It closes the installed nightrust, replaces it and opens it again.
+            // It closes the installed NightRust, replaces it and opens it again.
             Command::new(setup)
                 .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/REOPEN=1"])
                 .spawn()

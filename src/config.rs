@@ -170,6 +170,12 @@ pub enum Service {
 pub const SERVICES: [(&str, Service); 2] = [("Spotify", Service::Spotify), ("YouTube Music", Service::YouTubeMusic)];
 
 impl Service {
+    pub fn name(self) -> &'static str {
+        match self {
+            Service::Spotify => "Spotify",
+            Service::YouTubeMusic => "YouTube Music",
+        }
+    }
     pub fn home(self) -> &'static str {
         match self {
             Service::Spotify => "https://open.spotify.com/",
@@ -182,7 +188,9 @@ impl Service {
 #[serde(default)]
 pub struct Config {
     pub service: Service,
-    /// Also show lyrics for music playing outside nightrust, such as in a browser.
+    /// Play Spotify through NightRust's own interface instead of showing Spotify's page.
+    pub spotify_built_in: bool,
+    /// Also show lyrics for music playing outside NightRust, such as in a browser.
     pub follow_others: bool,
     /// Run the bundled ad blocker in the built-in player.
     pub block_ads: bool,
@@ -190,6 +198,8 @@ pub struct Config {
     pub volume: f32,
     /// Look for a new version once a day.
     pub check_updates: bool,
+    /// Movement in the interface. Until chosen here, as set in Windows.
+    pub animations: bool,
     pub style: Style,
     pub show_lyrics: bool,
     pub show_glow: bool,
@@ -219,10 +229,15 @@ impl Default for Config {
         let p = PRESETS[0].1;
         Config {
             service: Service::YouTubeMusic,
+            spotify_built_in: false,
             follow_others: true,
             block_ads: true,
             volume: 1.0,
             check_updates: true,
+            #[cfg(windows)]
+            animations: crate::motion::wanted_by_windows(),
+            #[cfg(not(windows))]
+            animations: true,
             style: Style::Butter,
             show_lyrics: true,
             show_glow: true,
@@ -278,6 +293,10 @@ impl Config {
         if let Ok(s) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(data_dir().join("config.json"), s);
         }
+    }
+    /// Whether NightRust draws the player itself and keeps the service's page hidden.
+    pub fn built_in(&self) -> bool {
+        self.service == Service::YouTubeMusic || self.spotify_built_in
     }
     pub fn palette(&self) -> Palette {
         let d = PRESETS[0].1;

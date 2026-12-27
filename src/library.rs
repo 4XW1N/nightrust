@@ -3,9 +3,10 @@
 use crate::config::{Palette, Rgb};
 use crate::lyrics;
 use crate::media::{self, Command, Cover};
+use crate::motion::{Feel, Motion, ease_out, key};
 use crate::music::{Item, Kind, Load, Player, Shelf};
 use crate::painter::{Align, Painter, rect};
-use crate::panel::{BG, CARD, Input, LINE, MUTED, TEXT, UI, Ui};
+use crate::panel::{BG, CARD, INK, Input, LINE, MUTED, RAISED, TEXT, UI, Ui};
 use crate::scene::ICONS;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, mpsc};
@@ -21,8 +22,10 @@ pub const STRIP: f32 = 48.0;
 const EDGE: f32 = 24.0;
 const ROW: f32 = 54.0;
 const CARD_W: f32 = 148.0;
-const CARD_H: f32 = CARD_W + 56.0;
+/// Height of the text below a card's cover.
+const CARD_TEXT: f32 = 52.0;
 const GAP: f32 = 16.0;
+const BEST_SONGS: usize = 5;
 
 /// Something only the window itself can do.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -43,12 +46,20 @@ enum Todo {
 
 // ---- cover thumbnails ----
 
-const THUMB: u32 = 160;
-/// About 100 KB each.
+const THUMB: u32 = 192;
+/// About 150 KB each.
 const THUMBS: usize = 90;
 
 /// An address for the picture at another size, where the server offers that.
 pub fn sized(url: &str, n: u32) -> String {
+    // Spotify's album covers come in three sizes, told apart by this part of the address.
+    const ALBUM: &str = "/image/ab67616d0000";
+    if let Some(i) = url.find(ALBUM).map(|i| i + ALBUM.len())
+        && url.contains(".scdn.co/")
+        && url.is_char_boundary(i + 4)
+    {
+        return format!("{}{}{}", &url[..i], if n > 300 { "b273" } else { "1e02" }, &url[i + 4..]);
+    }
     match url.rfind("=w") {
         Some(i) if url.contains("googleusercontent.com") => format!("{}=w{n}-h{n}-l90-rj", &url[..i]),
         _ => url.to_string(),
@@ -140,6 +151,11 @@ fn square(c: Cover) -> Cover {
 #[derive(Default)]
 pub struct Library {
     pub input: Input,
+    pub motion: Motion,
+    /// When the current song has sung lines, in seconds. The rest of its progress bar is quieter.
+    pub sung: Vec<(f32, f32)>,
+    /// The place last shown as chosen at the top.
+    tab: usize,
     drag: Option<&'static str>,
     /// Whether typing goes to the search box.
     typing: bool,
@@ -155,6 +171,18 @@ pub struct Library {
     full: f32,
 }
 
+/// The sung parts of a song, short pauses included.
+pub fn sung(lines: &[lyrics::Line]) -> Vec<(f32, f32)> {
+    let mut out: Vec<(f32, f32)> = Vec::new();
+    for l in lines {
+        match out.last_mut() {
+            Some(last) if l.start - last.1 < 5.0 => last.1 = last.1.max(l.end),
+            _ => out.push((l.start, l.end)),
+        }
+    }
+    out
+}
+
 fn clock(s: f32) -> String {
     let s = s.max(0.0) as u32;
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
@@ -163,11 +191,11 @@ fn clock(s: f32) -> String {
 impl Ui<'_> {
     fn icon(&mut self, s: &str, x: f32, y: f32, size: f32, c: Rgb) {
         let k = self.k;
-        self.p.text(s, ICONS, x * k, (y - size * 0.52) * k, size * k, 400, Align::Center, c, 1.0);
+        self.p.text(s, ICONS, x * k, (y - size * 0.52) * k, size * k, 400, Align::Center, c, self.a);
     }
     /// Text that ends in … where it would not fit.
     #[allow(clippy::too_many_arguments)]
-    fn short(&mut self, s: &str, x: f32, y: f32, w: f32, size: f32, weight: i32, c: Rgb) {
+    pub fn short(&mut self, s: &str, x: f32, y: f32, w: f32, size: f32, weight: i32, c: Rgb) {
         let k = self.k;
         if self.p.text_width(s, UI, size * k, weight) <= w * k {
             return self.text(s, x, y, size, weight, Align::Left, c);
@@ -181,22 +209,31 @@ impl Ui<'_> {
         }
         self.text(&cut(lo), x, y, size, weight, Align::Left, c);
     }
-    fn cover(&mut self, thumbs: &mut Thumbs, url: &str, x: f32, y: f32, size: f32) {
+    #[allow(clippy::too_many_arguments)]
+    fn cover(&mut self, thumbs: &mut Thumbs, url: &str, x: f32, y: f32, size: f32, radius: f32) {
         let k = self.k;
         match thumbs.get(url) {
-            Some(b) => self.p.draw_bitmap(&b, rect(x * k, y * k, size * k, size * k), 1.0),
-            None => self.fill(x, y, size, size, 0.0, LINE),
+            Some(b) => self.p.draw_rounded(&b, rect(x * k, y * k, size * k, size * k), radius * k, self.a),
+            None => self.fill(x, y, size, size, radius, LINE),
         }
     }
     /// A round button with an icon.
     fn round(&mut self, icon: &str, x: f32, y: f32, r: f32, size: f32, on: bool) -> bool {
-        let (px, py) = (self.input.x, self.input.y);
-        let hover = (px - x).hypot(py - y) < r;
-        if hover && on {
-            self.fill(x - r, y - r, r * 2.0, r * 2.0, r, LINE);
-        }
+        let over = on && (self.input.x - x).hypot(self.input.y - y) < r;
+        let id = key(("round", icon));
+        let hover = self.hover(id, over);
+        let s = self.press(id, over, 0.1);
+        self.grow(x - r, y - r, r * 2.0, r * 2.0, s);
+        self.faded(hover, |ui| ui.circle(x, y, r, LINE));
         self.icon(icon, x, y, size, if on { TEXT } else { MUTED.mix(BG, 0.5) });
-        hover && on && self.input.press
+        self.p.reset();
+        over && self.input.press
+    }
+    /// Part number `n` of a page that is coming in: its opacity and how far below its place it still is.
+    fn entering(&mut self, page: u64, n: usize) -> (f32, f32) {
+        let t = self.mo.age(key((page, "in"))) - n.min(10) as f32 * 0.028;
+        let a = ease_out(t / 0.28);
+        (a, 10.0 * (1.0 - a))
     }
 }
 
@@ -208,6 +245,7 @@ impl Library {
     ) -> Option<Ask> {
         let mut ask = None;
         thumbs.now += 1;
+        self.motion.begin();
         p.fill(rect(0.0, 0.0, w * k, h * k), 0.0, BG, 1.0);
         if !self.input.down {
             if self.drag.take() == Some("progress")
@@ -218,8 +256,8 @@ impl Library {
             self.seek = None;
         }
         if signing {
-            let mut ui = Ui { p, k, pal, input: &self.input, drag: &mut self.drag };
-            ui.short("Sign in to see your playlists and library. Music is paused meanwhile.", EDGE, 15.0, w - 190.0, 13.5, 400, MUTED);
+            let mut ui = Ui { p, k, pal, input: &self.input, drag: &mut self.drag, mo: &mut self.motion, a: 1.0 };
+            ui.short("Sign in to see your libraries. Music is paused meanwhile.", EDGE, 15.0, w - 190.0, 13.5, 400, MUTED);
             return ui.button(w - 142.0, 7.0, 124.0, "Back to music", false).then_some(Ask::CancelSignIn);
         }
 
@@ -239,21 +277,25 @@ impl Library {
         if self.full > 0.0 {
             page.scroll = page.scroll.clamp(0.0, hidden);
         }
-        let scroll = page.scroll;
+        let depth = m.pages.len();
+        let page = m.page();
+        let id = key((depth, format!("{:?}", page.kind), page.load == Load::Done));
+        let scroll = self.motion.to(key((id, "scroll")), page.scroll, Feel::Glide);
 
         // Only what is inside the page area can be pointed at there.
         let inside = (TOP..h - BOTTOM).contains(&self.input.y) && self.input.x < w - 14.0 && self.drag.is_none();
-        let input = Input { x: if inside { self.input.x } else { -1.0 }, y: self.input.y, press: self.input.press, ..Input::default() };
-        let mut ui = Ui { p, k, pal, input: &input, drag: &mut self.drag };
+        let input = Input { x: if inside { self.input.x } else { -1.0 }, y: self.input.y, press: self.input.press, down: self.input.down, ..Input::default() };
+        let mut ui = Ui { p, k, pal, input: &input, drag: &mut self.drag, mo: &mut self.motion, a: 1.0 };
         ui.p.clip(rect(0.0, TOP * k, w * k, view * k));
-        let (end, mut todo) = content(&mut ui, m, thumbs, w, h, TOP - scroll + 4.0);
+        let (end, mut todo) = content(&mut ui, m, thumbs, id, w, h, TOP - scroll + 4.0);
         ui.p.unclip();
         self.full = end + scroll - TOP + 20.0;
 
-        let mut ui = Ui { p, k, pal, input: &self.input, drag: &mut self.drag };
+        let mut ui = Ui { p, k, pal, input: &self.input, drag: &mut self.drag, mo: &mut self.motion, a: 1.0 };
         if hidden > 0.0 {
             let near = *ui.drag == Some("scroll") || ui.over(w - 14.0, TOP, 14.0, view);
-            ui.fill(w - 9.0, TOP + scroll / hidden * (view - bar) + 3.0, 5.0, bar - 6.0, 2.5, if near { MUTED } else { LINE });
+            let lit = ui.hover(key("scrollbar"), near);
+            ui.fill(w - 9.0, TOP + scroll / hidden * (view - bar) + 3.0, 5.0, bar - 6.0, 2.5, LINE.mix(MUTED, lit));
         }
 
         // ---- top: places, search, account ----
@@ -263,24 +305,32 @@ impl Library {
             m.back();
         }
         x += 34.0;
-        for (name, kind) in [("Home", Kind::Home), ("Library", Kind::Library), ("Queue", Kind::Queue)] {
-            let tw = ui.p.text_width(name, UI, 14.0 * k, 600) / k;
-            let on = m.page().kind == kind;
-            let hover = ui.over(x - 8.0, 12.0, tw + 16.0, 36.0);
-            ui.text(name, x, 20.0, 14.0, 600, Align::Left, if on || hover { TEXT } else { MUTED });
-            if on {
-                ui.fill(x, 43.0, tw, 2.0, 1.0, pal.lyric);
-            }
-            if ui.clicked(x - 8.0, 12.0, tw + 16.0, 36.0) && (!on || m.page().load != Load::Waiting) {
+        const TABS: [&str; 3] = ["Home", "Library", "Queue"];
+        let kinds = [Kind::Home, Kind::Library, Kind::Queue];
+        let widths = TABS.map(|name| ui.p.text_width(name, UI, 14.0 * k, 600) / k + 24.0);
+        let on = kinds.iter().position(|kind| m.page().kind == *kind);
+        self.tab = on.unwrap_or(self.tab);
+        // One marker slides from place to place, and fades on pages that are none of them.
+        let left = x + widths[..self.tab].iter().map(|w| w + 4.0).sum::<f32>();
+        let left = ui.mo.to(key("tab"), left, Feel::Glide);
+        let wide = ui.mo.to(key("tab width"), widths[self.tab], Feel::Glide);
+        let shown = ui.mo.to(key("tab shown"), on.is_some() as u8 as f32, Feel::Fade);
+        ui.faded(shown, |ui| ui.fill(left, 13.0, wide, 34.0, 8.0, LINE));
+        for (n, kind) in kinds.into_iter().enumerate() {
+            let tw = widths[n];
+            let over = ui.over(x, 12.0, tw, 36.0);
+            let lit = ui.hover(key(("tab", n)), over || on == Some(n));
+            ui.text(TABS[n], x + tw / 2.0, 20.5, 14.0, 600, Align::Center, MUTED.mix(TEXT, lit));
+            if ui.clicked(x, 12.0, tw, 36.0) && (on != Some(n) || m.page().load != Load::Waiting) {
                 todo = Some(Todo::Open(kind));
             }
-            x += tw + 22.0;
+            x += tw + 4.0;
         }
         let account = if m.signed_in { "Sign out" } else { "Sign in" };
         if ui.button(w - EDGE - 84.0, 13.0, 84.0, account, false) && m.ready {
             ask = Some(if m.signed_in { Ask::SignOut } else { Ask::SignIn });
         }
-        let (bx, bw) = (x + 6.0, (w - EDGE - 84.0 - 16.0 - x - 6.0).max(80.0));
+        let (bx, bw) = (x + 8.0, (w - EDGE - 84.0 - 12.0 - x - 8.0).max(80.0));
         if ui.input.press {
             let inside = ui.over(bx, 13.0, bw, 34.0);
             // The first click selects the old search, so typing replaces it.
@@ -290,13 +340,16 @@ impl Library {
                 self.caret = self.query.len();
             }
         }
-        ui.fill(bx, 13.0, bw, 34.0, 7.0, CARD);
-        ui.stroke(bx, 13.0, bw, 34.0, 7.0, 1.0, if self.typing { pal.lyric } else { LINE });
+        let over = ui.over(bx, 13.0, bw, 34.0);
+        let hover = ui.hover(key("search"), over);
+        let lit = ui.mo.to(key("typing"), self.typing as u8 as f32, Feel::Fade);
+        ui.fill(bx, 13.0, bw, 34.0, 8.0, CARD);
+        ui.stroke(bx, 13.0, bw, 34.0, 8.0, 1.0, LINE.mix(MUTED, hover * 0.5).mix(pal.lyric, lit));
         ui.icon("\u{E721}", bx + 18.0, 30.0, 13.0, MUTED);
         let (tx, tw) = (bx + 34.0, bw - 44.0);
         ui.p.clip(rect(tx * k, 13.0 * k, tw * k, 34.0 * k));
         if self.query.is_empty() && !self.typing {
-            ui.short("Search YouTube Music", tx, 21.0, tw, 13.5, 400, MUTED);
+            ui.short(&format!("Search {}", m.service.name()), tx, 21.0, tw, 13.5, 400, MUTED);
         } else {
             let text: String = self.query.iter().collect();
             let before: String = self.query[..self.caret].iter().collect();
@@ -317,29 +370,42 @@ impl Library {
 
         // ---- bottom: what is playing ----
         let y = h - BOTTOM;
-        ui.fill(0.0, y, w, BOTTOM, 0.0, CARD);
+        ui.fill(0.0, y, w, BOTTOM, 0.0, RAISED);
         ui.fill(0.0, y, w, 1.0, 0.0, LINE);
         let side = ((w - 300.0) / 2.0).clamp(120.0, 300.0);
         let song = m.song().cloned();
         if let Some(s) = &song {
-            ui.cover(thumbs, &s.art, EDGE - 8.0, y + 16.0, 56.0);
-            let tx = EDGE + 60.0;
-            let note = if m.note.is_empty() { &s.artist } else { &m.note };
-            ui.short(&s.title, tx, y + 24.0, side - tx, 14.0, 600, TEXT);
-            ui.short(note, tx, y + 45.0, side - tx, 12.5, 400, if m.note.is_empty() { MUTED } else { pal.lyric });
+            let a = ease_out(ui.mo.age(key(("song", &s.id))) / 0.28);
+            let rise = 6.0 * (1.0 - a);
+            ui.faded(a, |ui| {
+                ui.cover(thumbs, &s.art, EDGE - 8.0, y + 16.0, 56.0, 8.0);
+                let tx = EDGE + 60.0;
+                let note = if m.note.is_empty() { &s.artist } else { &m.note };
+                ui.short(&s.title, tx, y + 24.0 + rise, side - tx, 14.0, 600, TEXT);
+                ui.short(note, tx, y + 45.0 + rise, side - tx, 12.5, 400, if m.note.is_empty() { MUTED } else { pal.lyric });
+            });
         } else if !m.note.is_empty() {
             ui.short(&m.note, EDGE, y + 34.0, side - EDGE, 12.5, 400, pal.lyric);
         }
         let on = song.is_some();
         let mid = w / 2.0;
         for (icon, dx, c) in [("\u{E892}", -48.0, Command::Previous), ("\u{E893}", 48.0, Command::Next)] {
-            if ui.round(icon, mid + dx, y + 30.0, 17.0, 15.0, on) {
+            if ui.round(icon, mid + dx, y + 32.0, 17.0, 15.0, on) {
                 m.command(c);
             }
         }
-        if ui.round(if m.playing { "\u{E769}" } else { "\u{E768}" }, mid, y + 30.0, 21.0, 21.0, on) {
+        let over = on && (ui.input.x - mid).hypot(ui.input.y - y - 32.0) < 20.0;
+        if over && ui.input.press {
             m.command(Command::Toggle);
         }
+        let hover = ui.hover(key("play"), over);
+        let s = ui.press(key("play"), over, 0.08);
+        ui.grow(mid - 20.0, y + 12.0, 40.0, 40.0, s);
+        ui.circle(mid, y + 32.0, 20.0, if on { TEXT.mix(Rgb::WHITE, hover) } else { LINE });
+        let new = ease_out(ui.mo.age(key(("play", m.playing))) / 0.22);
+        ui.grow(mid - 20.0, y + 12.0, 40.0, 40.0, s * (0.7 + 0.3 * new));
+        ui.faded(new, |ui| ui.icon(if m.playing { "\u{E769}" } else { "\u{E768}" }, mid, y + 32.0, 17.0, if on { INK } else { MUTED }));
+        ui.p.reset();
         let (px, pw) = (side + 48.0, (w - side * 2.0 - 96.0).max(40.0));
         let length = m.length();
         if on && length > 0.0 && ui.clicked(px - 6.0, y + 54.0, pw + 12.0, 24.0) {
@@ -350,12 +416,23 @@ impl Library {
         }
         let at = self.seek.unwrap_or_else(|| m.position());
         let u = if length > 0.0 { (at / length).clamp(0.0, 1.0) } else { 0.0 };
-        ui.fill(px, y + 64.5, pw, 3.0, 1.5, LINE);
+        let near = on && (self.seek.is_some() || (ui.drag.is_none() && ui.over(px - 6.0, y + 54.0, pw + 12.0, 24.0)));
+        let grown = ui.mo.to(key("progress"), near as u8 as f32, Feel::Snappy);
+        let thick = 4.0 + 2.0 * grown;
+        let (top, r) = (y + 66.0 - thick / 2.0, thick / 2.0);
+        ui.fill(px, top, pw, thick, r, LINE);
         if on {
-            ui.fill(px, y + 64.5, pw * u, 3.0, 1.5, pal.lyric);
-            if self.seek.is_some() || ui.over(px - 6.0, y + 54.0, pw + 12.0, 24.0) {
-                ui.p.circle((px + pw * u) * k, (y + 66.0) * k, 6.0 * k, TEXT, 1.0);
+            // Where nobody sings, the bar is quieter.
+            let sung = if length > 0.0 { self.sung.as_slice() } else { &[] };
+            let to = |t: f32| px + pw * (t / length).clamp(0.0, 1.0);
+            for &(from, end) in sung {
+                ui.fill(to(from), top, to(end) - to(from), thick, r, LINE.mix(TEXT, 0.22));
             }
+            ui.faded(if sung.is_empty() { 1.0 } else { 0.5 }, |ui| ui.fill(px, top, pw * u, thick, r, pal.lyric));
+            for &(from, end) in sung.iter().filter(|s| s.0 < at) {
+                ui.fill(to(from), top, to(end.min(at)) - to(from), thick, r, pal.lyric);
+            }
+            ui.faded(grown.clamp(0.0, 1.0), |ui| ui.circle(px + pw * u, y + 66.0, 4.0 + 3.0 * grown, TEXT));
             ui.text(&clock(at), px - 10.0, y + 58.0, 12.0, 400, Align::Right, MUTED);
             ui.text(&clock(length), px + pw + 10.0, y + 58.0, 12.0, 400, Align::Left, MUTED);
         }
@@ -371,9 +448,12 @@ impl Library {
                 m.set_volume(to);
             }
         }
-        ui.fill(vx, y + 42.5, vw, 3.0, 1.5, LINE);
-        ui.fill(vx, y + 42.5, vw * m.volume, 3.0, 1.5, TEXT);
-        ui.p.circle((vx + vw * m.volume) * k, (y + 44.0) * k, 5.0 * k, TEXT, 1.0);
+        let held = *ui.drag == Some("volume");
+        let near = held || (ui.drag.is_none() && ui.over(vx - 6.0, y + 32.0, vw + 12.0, 24.0));
+        let grown = ui.mo.to(key("volume"), near as u8 as f32, Feel::Snappy);
+        ui.fill(vx, y + 42.0, vw, 4.0, 2.0, LINE);
+        ui.fill(vx, y + 42.0, vw * m.volume, 4.0, 2.0, MUTED.mix(TEXT, grown.clamp(0.0, 1.0)));
+        ui.circle(vx + vw * m.volume, y + 44.0, 5.0 + 2.0 * grown, TEXT);
 
         match todo {
             Some(Todo::Song(i)) => m.play_song(i),
@@ -495,10 +575,13 @@ fn clipboard() -> Option<String> {
 }
 
 /// Draws the current page from `y` down. Returns where it ends and what was clicked.
-fn content(ui: &mut Ui, m: &Player, thumbs: &mut Thumbs, w: f32, h: f32, mut y: f32) -> (f32, Option<Todo>) {
+#[allow(clippy::too_many_arguments)]
+fn content(ui: &mut Ui, m: &Player, thumbs: &mut Thumbs, id: u64, w: f32, h: f32, mut y: f32) -> (f32, Option<Todo>) {
     let page = m.page();
     let inner = w - EDGE * 2.0;
     let mut todo = None;
+    // Parts come in one after another, counted as they are drawn.
+    let mut nth = 0;
     let playing = m.song().map_or("", |s| &s.id);
     let visible = |y: f32, height: f32| y < h - BOTTOM && y + height > TOP;
 
@@ -506,10 +589,10 @@ fn content(ui: &mut Ui, m: &Player, thumbs: &mut Thumbs, w: f32, h: f32, mut y: 
         ui.text("Queue", EDGE, y, 22.0, 600, Align::Left, TEXT);
         y += 42.0;
         if m.queue.is_empty() {
-            ui.text("Songs you play line up here.", EDGE, y, 13.5, 400, Align::Left, MUTED);
+            ui.text("Songs you play line up here", EDGE, y, 13.5, 400, Align::Left, MUTED);
         }
         for (n, i) in m.queue.iter().enumerate() {
-            if visible(y, ROW) && song_row(ui, thumbs, i, y, w, n == m.at) {
+            if visible(y, ROW) && { nth += 1; song_row(ui, thumbs, i, y, w, n == m.at, (id, n, nth)) } {
                 todo = Some(Todo::Queued(n));
             }
             y += ROW;
@@ -518,8 +601,21 @@ fn content(ui: &mut Ui, m: &Player, thumbs: &mut Thumbs, w: f32, h: f32, mut y: 
     }
     match &page.load {
         Load::Waiting => {
-            let what = if m.ready { "Loading…" } else { "Starting YouTube Music…" };
-            ui.text(what, w / 2.0, TOP + 80.0, 14.0, 400, Align::Center, MUTED);
+            if !m.ready {
+                let what = format!("Starting {}…", m.service.name());
+                ui.text(&what, w / 2.0, TOP + 80.0, 14.0, 400, Align::Center, MUTED);
+                return (y, None);
+            }
+            // The shape of what is coming, not shown for pages that arrive at once.
+            let a = ease_out((ui.mo.age(key((id, "wait"))) - 0.2) / 0.3);
+            for n in 0..6 {
+                ui.faded(a * (1.0 - n as f32 * 0.15), |ui| {
+                    let y = y + n as f32 * ROW;
+                    ui.fill(EDGE, y + 6.0, 40.0, 40.0, 6.0, RAISED);
+                    ui.fill(EDGE + 52.0, y + 11.0, inner * [0.34, 0.27, 0.4][n % 3], 12.0, 4.0, RAISED);
+                    ui.fill(EDGE + 52.0, y + 31.0, inner * [0.18, 0.22, 0.15][n % 3], 10.0, 4.0, RAISED);
+                });
+            }
             return (y, None);
         }
         Load::Failed(why) => {
@@ -535,38 +631,58 @@ fn content(ui: &mut Ui, m: &Player, thumbs: &mut Thumbs, w: f32, h: f32, mut y: 
 
     if !page.title.is_empty() {
         let mut x = EDGE;
-        if !page.art.is_empty() {
-            ui.cover(thumbs, &page.art, EDGE, y, 112.0);
-            x += 130.0;
-        }
-        ui.short(&page.title, x, y + 4.0, w - EDGE - x, 24.0, 600, TEXT);
-        ui.short(&page.artist, x, y + 40.0, w - EDGE - x, 13.5, 400, MUTED);
+        let (a, dy) = ui.entering(id, 0);
+        let art = !page.art.is_empty();
+        let ty = y + if art { 20.0 } else { 0.0 };
+        ui.faded(a, |ui| {
+            if art {
+                ui.cover(thumbs, &page.art, EDGE, y + dy, 144.0, 14.0);
+                x += 168.0;
+            }
+            ui.short(&page.title, x, ty + dy, w - EDGE - x, 26.0, 600, TEXT);
+            ui.short(&page.artist, x, ty + 38.0 + dy, w - EDGE - x, 13.5, 400, MUTED);
+        });
+        nth += 1;
         let first = page.shelves.iter().find(|s| songs(s) && !s.items.is_empty());
-        if let Some(s) = first
-            && ui.button(x, y + 70.0, 96.0, "Play", true)
-        {
-            todo = Some(Todo::List(s.items.clone(), s.items[0].id.clone()));
+        if let Some(s) = first {
+            let mut hit = false;
+            ui.faded(a, |ui| hit = ui.button(x, ty + 68.0, 96.0, "Play", true));
+            if hit {
+                todo = Some(Todo::List(s.items.clone(), s.items[0].id.clone()));
+            }
         }
-        y += if page.art.is_empty() && first.is_none() { 48.0 } else { 132.0 };
+        y += if art { 168.0 } else if first.is_some() { 124.0 } else { 48.0 };
     }
     if page.shelves.is_empty() {
         let text = match page.kind {
-            Kind::Search(_) => "Nothing found.",
-            Kind::Library if !m.signed_in => "Sign in to see your playlists here.",
-            _ => "Nothing here.",
+            Kind::Search(_) => "Nothing found",
+            Kind::Library if !m.signed_in => "Sign in to see your libraries here",
+            _ => "Nothing here",
         };
         ui.text(text, w / 2.0, TOP + 80.0, 14.0, 400, Align::Center, MUTED);
     }
+    // Found songs are followed by similar ones, not by the other results.
+    let from = m.pages.iter().rev().find(|p| p.kind != Kind::Shelf);
+    let found = from.is_some_and(|p| matches!(p.kind, Kind::Search(_)));
     let fits = (((inner + GAP) / (CARD_W + GAP)) as usize).max(1);
+    // Cards share the whole width, so the last one ends where the rows do.
+    let cw = (inner - GAP * (fits - 1) as f32) / fits as f32;
+    let ch = cw + CARD_TEXT;
     for (n, shelf) in page.shelves.iter().enumerate() {
         let rows = songs(shelf) && page.kind != Kind::Home;
         // Pages of many shelves show one line of each.
         let line = !rows && (page.shelves.len() > 1 || page.kind == Kind::Home);
+        // A search shows its best songs, so the playlists below them are in sight.
+        let short = rows && page.shelves.len() > 1 && matches!(page.kind, Kind::Search(_));
+        let most = if short { BEST_SONGS } else if line { fits } else { usize::MAX };
+        let shown = most.min(shelf.items.len());
         if !shelf.title.is_empty() {
-            ui.short(&shelf.title, EDGE, y + 6.0, inner - 90.0, 17.0, 600, TEXT);
-            if line && shelf.items.len() > fits {
-                let hover = ui.over(w - EDGE - 70.0, y, 70.0, 30.0);
-                ui.text("Show all", w - EDGE, y + 9.0, 13.0, 600, Align::Right, if hover { TEXT } else { MUTED });
+            let (a, dy) = ui.entering(id, nth);
+            ui.faded(a, |ui| ui.short(&shelf.title, EDGE, y + 6.0 + dy, inner - 90.0, 17.0, 600, TEXT));
+            if shelf.items.len() > shown {
+                let over = ui.over(w - EDGE - 70.0, y, 70.0, 30.0);
+                let hover = ui.hover(key((id, n, "all")), over);
+                ui.faded(a, |ui| ui.text("Show all", w - EDGE, y + 9.0 + dy, 13.0, 600, Align::Right, MUTED.mix(TEXT, hover)));
                 if ui.clicked(w - EDGE - 70.0, y, 70.0, 30.0) {
                     todo = Some(Todo::Shelf(n));
                 }
@@ -574,62 +690,91 @@ fn content(ui: &mut Ui, m: &Player, thumbs: &mut Thumbs, w: f32, h: f32, mut y: 
             y += 40.0;
         }
         if rows {
-            for i in &shelf.items {
-                if visible(y, ROW) && song_row(ui, thumbs, i, y, w, i.id == playing) {
-                    todo = Some(match page.kind {
-                        Kind::Search(_) => Todo::Song(i.clone()),
-                        _ => Todo::List(shelf.items.clone(), i.id.clone()),
-                    });
+            for (c, i) in shelf.items[..shown].iter().enumerate() {
+                if visible(y, ROW) && { nth += 1; song_row(ui, thumbs, i, y, w, i.id == playing, (id, n * 10_000 + c, nth)) } {
+                    todo = Some(if found { Todo::Song(i.clone()) } else { Todo::List(shelf.items.clone(), i.id.clone()) });
                 }
                 y += ROW;
             }
             y += 18.0;
             continue;
         }
-        let shown = if line { fits.min(shelf.items.len()) } else { shelf.items.len() };
         for (c, i) in shelf.items[..shown].iter().enumerate() {
-            let (x, y) = (EDGE + (c % fits) as f32 * (CARD_W + GAP), y + (c / fits) as f32 * (CARD_H + GAP));
-            if visible(y, CARD_H) && card(ui, thumbs, i, x, y, !i.id.is_empty() && i.id == playing) {
+            let (x, y) = (EDGE + (c % fits) as f32 * (cw + GAP), y + (c / fits) as f32 * (ch + GAP));
+            let now = !i.id.is_empty() && i.id == playing;
+            if visible(y, ch) && { nth += 1; card(ui, thumbs, i, (x, y, cw), now, (id, n * 10_000 + c, nth)) } {
                 todo = Some(if i.id.is_empty() { Todo::Open(Kind::List(i.list.clone())) } else { Todo::Song(i.clone()) });
             }
         }
-        y += shown.div_ceil(fits) as f32 * (CARD_H + GAP) + 6.0;
+        y += shown.div_ceil(fits) as f32 * (ch + GAP) + 6.0;
     }
     (y, todo)
 }
 
-fn song_row(ui: &mut Ui, thumbs: &mut Thumbs, i: &Item, y: f32, w: f32, now: bool) -> bool {
+/// `at` is the page, the place in it, and the turn in which it comes in.
+fn song_row(ui: &mut Ui, thumbs: &mut Thumbs, i: &Item, y: f32, w: f32, now: bool, at: (u64, usize, usize)) -> bool {
     let (x, inner) = (EDGE - 8.0, w - EDGE * 2.0 + 16.0);
-    let hover = ui.over(x, y, inner, ROW - 2.0);
-    if hover || now {
-        ui.fill(x, y, inner, ROW - 2.0, 7.0, if now { LINE } else { LINE.mix(BG, 0.5) });
-    }
-    ui.cover(thumbs, &i.art, x + 6.0, y + 6.0, 40.0);
-    let tx = x + 58.0;
-    let time = if i.duration > 0.0 { clock(i.duration) } else { String::new() };
-    ui.text(&time, w - EDGE - 2.0, y + 17.0, 12.5, 400, Align::Right, MUTED);
-    let room = w - EDGE - 60.0 - tx;
-    // The album gets a column of its own where there is room.
-    let wide = room > 460.0 && !i.album.is_empty();
-    let tw = if wide { room * 0.6 } else { room };
-    let c = if now { ui.pal.lyric } else { TEXT };
-    ui.short(&i.title, tx, y + 8.0, tw, 14.0, 600, c);
-    ui.short(&i.artist, tx, y + 28.0, tw, 12.5, 400, MUTED);
-    if wide {
-        ui.short(&i.album, tx + room * 0.6 + 16.0, y + 17.0, room * 0.4 - 16.0, 12.5, 400, MUTED);
-    }
-    ui.clicked(x, y, inner, ROW - 2.0)
+    let id = key((at.0, at.1, &i.id));
+    let over = ui.over(x, y, inner, ROW - 2.0);
+    let hover = ui.hover(id, over);
+    let s = ui.press(id, over, 0.01);
+    let lit = ui.mo.to(key((id, "now")), now as u8 as f32, Feel::Fade);
+    let (a, dy) = ui.entering(at.0, at.2);
+    let hit = ui.clicked(x, y, inner, ROW - 2.0);
+    ui.grow(x, y, inner, ROW - 2.0, s);
+    let y = y + dy;
+    ui.faded(a, |ui| {
+        ui.faded(lit.max(hover * 0.6), |ui| ui.fill(x, y, inner, ROW - 2.0, 10.0, LINE));
+        let nudge = 3.0 * hover;
+        ui.cover(thumbs, &i.art, x + 6.0 + nudge, y + 6.0, 40.0, 6.0);
+        ui.faded(hover, |ui| {
+            ui.faded(0.55, |ui| ui.fill(x + 6.0 + nudge, y + 6.0, 40.0, 40.0, 6.0, CARD));
+            ui.icon("\u{E768}", x + 26.0 + nudge, y + 26.0, 15.0, Rgb::WHITE);
+        });
+        let tx = x + 58.0 + nudge;
+        let time = if i.duration > 0.0 { clock(i.duration) } else { String::new() };
+        ui.text(&time, w - EDGE - 4.0, y + 17.0, 12.5, 400, Align::Right, MUTED);
+        let room = w - EDGE - 60.0 - x - 58.0;
+        // The album gets a column of its own where there is room.
+        let wide = room > 460.0 && !i.album.is_empty();
+        let tw = if wide { room * 0.6 } else { room };
+        ui.short(&i.title, tx, y + 7.0, tw, 14.0, 600, TEXT.mix(ui.pal.lyric, lit));
+        ui.short(&i.artist, tx, y + 27.0, tw, 12.5, 400, MUTED);
+        if wide {
+            ui.short(&i.album, x + 58.0 + room * 0.6 + 16.0, y + 17.0, room * 0.4 - 16.0, 12.5, 400, MUTED);
+        }
+    });
+    ui.p.reset();
+    hit
 }
 
-fn card(ui: &mut Ui, thumbs: &mut Thumbs, i: &Item, x: f32, y: f32, now: bool) -> bool {
-    ui.cover(thumbs, &i.art, x, y, CARD_W);
-    if ui.over(x, y, CARD_W, CARD_H) {
-        ui.stroke(x, y, CARD_W, CARD_W, 0.0, 2.0, ui.pal.lyric);
-    }
-    let c = if now { ui.pal.lyric } else { TEXT };
-    ui.short(&i.title, x, y + CARD_W + 8.0, CARD_W, 13.5, 600, c);
-    ui.short(&i.artist, x, y + CARD_W + 28.0, CARD_W, 12.5, 400, MUTED);
-    ui.clicked(x, y, CARD_W, CARD_H)
+fn card(ui: &mut Ui, thumbs: &mut Thumbs, i: &Item, (x, y, size): (f32, f32, f32), now: bool, at: (u64, usize, usize)) -> bool {
+    let id = key((at.0, at.1, &i.id, &i.list));
+    let over = ui.over(x, y, size, size + CARD_TEXT);
+    let hover = ui.hover(id, over);
+    let lift = ui.mo.to(key((id, "lift")), over as u8 as f32, Feel::Snappy);
+    let s = ui.press(id, over, 0.03);
+    let (a, dy) = ui.entering(at.0, at.2);
+    let hit = ui.clicked(x, y, size, size + CARD_TEXT);
+    ui.grow(x, y, size, size, s);
+    let y = y + dy;
+    ui.faded(a, |ui| {
+        let top = y - 4.0 * lift;
+        ui.cover(thumbs, &i.art, x, top, size, 12.0);
+        ui.faded(hover, |ui| {
+            ui.faded(0.25, |ui| ui.fill(x, top, size, size, 12.0, CARD));
+            // Only songs start at once. The others open a page.
+            if !i.id.is_empty() {
+                let (cx, cy) = (x + size - 28.0, top + size - 28.0);
+                ui.circle(cx, cy, 13.0 + 5.0 * lift, TEXT);
+                ui.icon("\u{E768}", cx, cy, 15.0, INK);
+            }
+        });
+        ui.short(&i.title, x, y + size + 8.0, size, 13.5, 600, if now { ui.pal.lyric } else { TEXT });
+        ui.short(&i.artist, x, y + size + 28.0, size, 12.5, 400, MUTED);
+    });
+    ui.p.reset();
+    hit
 }
 
 #[cfg(test)]
@@ -689,7 +834,78 @@ mod tests {
     }
 
     #[test]
+    fn a_search_shows_playlists_below_the_best_songs() {
+        let mut p = Painter::new().unwrap();
+        let target = p.offscreen(900, 700).unwrap();
+        let mut m = Player::new(1.0);
+        let song = |n: usize| Item { id: format!("s{n}"), title: "Song".into(), ..Item::default() };
+        let list = |n: usize| Item { list: format!("VL{n}"), title: "Mix".into(), ..Item::default() };
+        let page = m.page_mut();
+        page.kind = Kind::Search("x".into());
+        page.load = Load::Done;
+        page.shelves = vec![
+            Shelf { title: "Songs".into(), items: (0..20).map(song).collect() },
+            Shelf { title: "Libraries".into(), items: (0..20).map(list).collect() },
+        ];
+        let (mut l, mut t) = (Library::default(), Thumbs::new());
+        let mut click = |x: f32, y: f32, m: &mut Player| {
+            (l.input.x, l.input.y, l.input.press, l.input.down) = (x, y, true, true);
+            p.begin(&target);
+            l.draw(&mut p, 1.0, 900.0, 700.0, Config::default().palette(), m, &mut t, false);
+            p.end().unwrap();
+            (l.input.press, l.input.down) = (false, false);
+        };
+        let lists = TOP + 4.0 + 40.0 + ROW * BEST_SONGS as f32 + 18.0;
+        click(EDGE + CARD_W + GAP + 20.0, lists + 40.0 + 60.0, &mut m);
+        assert_eq!(m.page().kind, Kind::List("VL1".into()));
+        m.back();
+        // All songs, and one of them still brings similar songs instead of the other results.
+        click(900.0 - EDGE - 20.0, TOP + 4.0 + 12.0, &mut m);
+        assert_eq!((m.page().kind.clone(), m.page().shelves[0].items.len()), (Kind::Shelf, 20));
+        m.pages.last_mut().unwrap().title.clear();
+        click(300.0, TOP + 4.0 + ROW * 6.5, &mut m);
+        assert_eq!((m.song().unwrap().id.as_str(), m.queue.len()), ("s6", 1));
+    }
+
+    #[test]
+    fn instrumental_parts_are_gaps() {
+        let line = |start, end| lyrics::Line { words: Default::default(), start, end, rtl: false };
+        assert_eq!(sung(&[line(10.0, 12.0), line(14.0, 20.0), line(40.0, 44.0)]), [(10.0, 20.0), (40.0, 44.0)]);
+        assert!(sung(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_page_comes_in_and_rests() {
+        let mut p = Painter::new().unwrap();
+        let target = p.offscreen(900, 700).unwrap();
+        let mut m = Player::new(1.0);
+        let song = |n: usize| Item { id: format!("s{n}"), title: "Song".into(), ..Item::default() };
+        let page = m.page_mut();
+        (page.kind, page.load) = (Kind::List("x".into()), Load::Done);
+        page.shelves = vec![Shelf { title: String::new(), items: (0..30).map(song).collect() }];
+        let (mut l, mut t) = (Library::default(), Thumbs::new());
+        l.motion.on = true;
+        let mut frame = |l: &mut Library| {
+            p.begin(&target);
+            l.draw(&mut p, 1.0, 900.0, 700.0, Config::default().palette(), &mut m, &mut t, false);
+            p.end().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            l.motion.busy
+        };
+        assert!(frame(&mut l));
+        assert!((0..150).any(|_| !frame(&mut l)));
+        // Pointing at a song moves again, and settles again.
+        (l.input.x, l.input.y) = (300.0, 200.0);
+        frame(&mut l);
+        assert!(frame(&mut l));
+        assert!((0..150).any(|_| !frame(&mut l)));
+    }
+
+    #[test]
     fn pictures() {
+        assert_eq!(sized("https://i.scdn.co/image/ab67616d0000485174c7", 160), "https://i.scdn.co/image/ab67616d00001e0274c7");
+        assert_eq!(sized("https://i.scdn.co/image/ab67616d00001e0274c7", 1000), "https://i.scdn.co/image/ab67616d0000b27374c7");
+        assert_eq!(sized("https://i.scdn.co/image/ab67616d0000", 160), "https://i.scdn.co/image/ab67616d0000");
         assert_eq!(sized("https://lh3.googleusercontent.com/ab=w60-h60-l90-rj", 160), "https://lh3.googleusercontent.com/ab=w160-h160-l90-rj");
         assert_eq!(sized("https://i.ytimg.com/vi/x/sd.jpg", 160), "https://i.ytimg.com/vi/x/sd.jpg");
         let c = square(Cover { w: 4, h: 2, bgra: (0..32).collect() });

@@ -1,0 +1,26 @@
+[package]
+name = "nightrust-mobile"
+version = "1.1.0"
+edition = "2024"
+description = "Full-screen lyrics player for Android"
+
+[lib]
+name = "nightrust"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+icu_segmenter = { version = "2", default-features = false, features = ["compiled_data"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+jni = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

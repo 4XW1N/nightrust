@@ -53,7 +53,7 @@ impl Keys {
         Ok(Keys { controls, told: None })
     }
 
-    /// Passes on the song, but only when something changed. `None` takes nightrust off the list.
+    /// Passes on the song, but only when something changed. `None` takes NightRust off the list.
     pub fn tell(&mut self, song: Option<(&str, &str, &str)>, playing: bool) -> Result<()> {
         let now = song.map(|(title, artist, _)| (title.to_string(), artist.to_string(), playing));
         if now == self.told {

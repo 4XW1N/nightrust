@@ -7,7 +7,7 @@
 
 [Setup]
 AppId={{6B0C7C52-3C0B-4E0E-9C39-5B0D1B7A7E11}
-AppName=nightrust
+AppName=NightRust
 AppVersion={#Version}
 AppPublisher=4XW1N
 AppPublisherURL=https://github.com/4XW1N/nightrust
@@ -44,13 +44,16 @@ Source: "nightrust.ico"; DestDir: "{app}"; Flags: ignoreversion
 Type: filesandordirs; Name: "{app}\adblock"
 Type: files; Name: "{app}\nightrust-music.exe"
 Type: files; Name: "{autoprograms}\nightrust YouTube Music.lnk"
+; Shortcuts made before the name was written NightRust; made again with the new spelling.
+Type: files; Name: "{autoprograms}\nightrust.lnk"
+Type: files; Name: "{autodesktop}\nightrust.lnk"; Tasks: desktopicon
 
 [Icons]
-Name: "{autoprograms}\nightrust"; Filename: "{app}\nightrust.exe"; IconFilename: "{app}\nightrust.ico"
-Name: "{autodesktop}\nightrust"; Filename: "{app}\nightrust.exe"; IconFilename: "{app}\nightrust.ico"; Tasks: desktopicon
+Name: "{autoprograms}\NightRust"; Filename: "{app}\nightrust.exe"; IconFilename: "{app}\nightrust.ico"
+Name: "{autodesktop}\NightRust"; Filename: "{app}\nightrust.exe"; IconFilename: "{app}\nightrust.ico"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\nightrust.exe"; Description: "Open nightrust"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\nightrust.exe"; Description: "Open NightRust"; Flags: nowait postinstall skipifsilent
 ; An update started from nightrust itself opens it again.
 Filename: "{app}\nightrust.exe"; Flags: nowait; Check: Reopen
 
@@ -104,7 +107,7 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if (CurStep = ssPostInstall) and not HasWebView2 then
-    SuppressibleMsgBox('nightrust is installed, but its built-in music player also needs the Microsoft Edge WebView2 Runtime, ' +
+    SuppressibleMsgBox('NightRust is installed, but its built-in music player also needs the Microsoft Edge WebView2 Runtime, ' +
       'a free download from Microsoft. Lyrics for music playing in other apps work without it.', mbInformation, MB_OK, IDOK);
 end;
 

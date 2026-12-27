@@ -1,6 +1,6 @@
-# nightrust
+# NightRust
 
-**Your music, with words that move.** nightrust is a music player for Windows that draws animated, word-by-word lyrics over your desktop, in the colours of the album cover. It is written in Rust.
+**Your music, with words that move.** NightRust is a music player for Windows that draws animated, word-by-word lyrics over your desktop, in the colours of the album cover. It is written in Rust.
 
 [Website](https://4xw1n.github.io/nightrust/) · [Download](https://github.com/4XW1N/nightrust/releases/latest) · [Privacy policy](https://4xw1n.github.io/nightrust/privacy.html) · [Terms of service](https://4xw1n.github.io/nightrust/terms.html)
 
@@ -56,7 +56,7 @@ You need 64-bit Windows 10 (1809 or later) or Windows 11. The player uses Micros
 You need [Rust](https://rustup.rs). The project is built with the `x86_64-pc-windows-gnu` toolchain and MinGW-w64.
 
 ```powershell
-cargo run --release     # build and start nightrust
+cargo run --release     # build and start NightRust
 cargo test --release    # run the tests
 ```
 
@@ -74,4 +74,4 @@ It ends up in `target\installer`.
 - Large album covers: Apple's iTunes Search
 - Ad blocking: [uBlock Origin Lite](https://github.com/uBlockOrigin/uBOL-home), included unmodified under the GPL-3.0
 
-nightrust is not affiliated with YouTube, Google, Spotify or Apple.
+NightRust is not affiliated with YouTube, Google, Spotify or Apple.

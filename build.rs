@@ -1,4 +1,4 @@
-//! nightrust needs Microsoft's WebView2Loader.dll and the ad blocker (uBlock Origin Lite, unmodified, GPL-3.0)
+//! NightRust needs Microsoft's WebView2Loader.dll and the ad blocker (uBlock Origin Lite, unmodified, GPL-3.0)
 //! beside it; put them where cargo puts the exe.
 use std::path::{Path, PathBuf};
 

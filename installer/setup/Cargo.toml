@@ -2,7 +2,7 @@
 name = "nightrust-setup"
 version = "1.1.0"
 edition = "2024"
-description = "Animated setup for nightrust"
+description = "Animated setup for NightRust"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

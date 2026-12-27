@@ -12,6 +12,8 @@ use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SW_SHOWNORMAL, SetTimer
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, Result, w};
 
 pub enum Notice {
+    /// Spotify's sound got stuck, or moves again.
+    Still(bool),
     Ready,
     Failed(String),
     /// A video went full screen, or came back.
@@ -29,6 +31,8 @@ pub enum Notice {
 }
 type Notify = fn(Notice);
 
+/// Tells us when the sound of Spotify's own page is stuck.
+const SOUND: &str = include_str!("sound.js");
 /// Our own page, at an address on YouTube Music so it may use the service and its sign-in.
 const PAGE: &str = "https://music.youtube.com/nightrust";
 const PAGE_HTML: &str = include_str!("player.html");
@@ -54,6 +58,9 @@ const NO_ADS: &str = r#"if (/(^|\.)youtube\.com$/.test(location.hostname)) {
     JSON.parse = function (...a) { return clean(parse.apply(this, a)); };
     Response.prototype.json = async function () { return clean(await json.call(this)); };
 }"#;
+/// Plays songs and reads lists through Spotify's hidden page.
+const SPOTIFY: &str = include_str!("spotify.js");
+const SPOTIFY_SIGN_IN: &str = "https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F";
 /// What Windows answers while an engine with other options still holds the profile.
 const BUSY: i32 = 0x8007139Fu32 as i32;
 
@@ -66,6 +73,8 @@ thread_local! {
     static VIEW: RefCell<Option<View>> = const { RefCell::new(None) };
     static OPENING: Cell<bool> = const { Cell::new(false) };
     static CHOSEN: Cell<Service> = const { Cell::new(Service::YouTubeMusic) };
+    /// Whether NightRust draws the player and the page stays hidden.
+    static BUILT_IN: Cell<bool> = const { Cell::new(true) };
     static SHOWN: Cell<bool> = const { Cell::new(false) };
     /// Whether the YouTube Music page has played something since it was loaded.
     static PLAYED: Cell<bool> = const { Cell::new(false) };
@@ -80,12 +89,13 @@ fn view<R>(f: impl FnOnce(&ICoreWebView2Controller, &ICoreWebView2) -> Result<R>
 }
 
 /// Starts loading the player unless it is already there. Ends in `Ready` or `Failed`.
-pub fn open(hwnd: HWND, service: Service, block: bool, notify: Notify) {
+pub fn open(hwnd: HWND, service: Service, built_in: bool, block: bool, notify: Notify) {
     if OPENING.get() || VIEW.with_borrow(|v| v.is_some()) {
         return;
     }
     OPENING.set(true);
     CHOSEN.set(service);
+    BUILT_IN.set(built_in);
     SIGNING_IN.set(false);
     start(hwnd, service, block, notify, 40);
 }
@@ -105,8 +115,19 @@ fn start(hwnd: HWND, service: Service, block: bool, notify: Notify, tries: u32) 
     // Opening a song plays it, without a second click on Play. Videos are drawn as part of the page: in a
     // display plane of their own they can flash through the lyrics and glow drawn on top.
     let flags = match service {
-        Service::Spotify => "--autoplay-policy=no-user-gesture-required --disable-direct-composition-video-overlays",
-        // One small page needs few processes. Media keys are answered by nightrust itself.
+        // Media keys are answered by NightRust itself.
+        Service::Spotify if BUILT_IN.get() => {
+            "--autoplay-policy=no-user-gesture-required --disable-background-timer-throttling \
+             --disable-renderer-backgrounding --disable-backgrounding-occluded-windows \
+             --disable-features=BackForwardCache,SpareRendererForSitePerProcess,HardwareMediaKeyHandling"
+        }
+        Service::Spotify => {
+            // Its own page must keep feeding the sound while the window is hidden or covered.
+            "--autoplay-policy=no-user-gesture-required --disable-direct-composition-video-overlays \
+             --disable-background-timer-throttling --disable-renderer-backgrounding \
+             --disable-backgrounding-occluded-windows"
+        }
+        // One small page needs few processes. Media keys are answered by NightRust itself.
         Service::YouTubeMusic => {
             "--autoplay-policy=no-user-gesture-required --renderer-process-limit=1 --in-process-gpu \
              --js-flags=--max-old-space-size=96 \
@@ -115,7 +136,7 @@ fn start(hwnd: HWND, service: Service, block: bool, notify: Notify, tries: u32) 
     };
     unsafe {
         options.set_additional_browser_arguments(flags.into());
-        options.set_are_browser_extensions_enabled(service == Service::Spotify);
+        options.set_are_browser_extensions_enabled(!BUILT_IN.get());
     }
     let options: ICoreWebView2EnvironmentOptions = options.into();
 
@@ -189,7 +210,7 @@ fn set_up(controller: ICoreWebView2Controller, service: Service, block: bool, no
                 let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
                 args.ProcessFailedKind(&mut kind)?;
                 if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
-                    if service == Service::YouTubeMusic {
+                    if BUILT_IN.get() {
                         notify(Notice::Crashed);
                     } else {
                         web.Reload()?;
@@ -207,6 +228,30 @@ fn set_up(controller: ICoreWebView2Controller, service: Service, block: bool, no
             load_page();
             return Ok(());
         }
+        if BUILT_IN.get() {
+            web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(SPOTIFY), None)?;
+            listen(&web, |from| host(from).as_deref() == Some("open.spotify.com"), notify)?;
+            VIEW.set(Some(View { controller, web }));
+            load_page();
+            return Ok(());
+        }
+        web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(SOUND), None)?;
+        web.add_WebMessageReceived(
+            &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let (mut from, mut json) = (PWSTR::null(), PWSTR::null());
+                args.Source(&mut from)?;
+                if host(&take_pwstr(from)).as_deref() == Some("open.spotify.com") {
+                    args.WebMessageAsJson(&mut json)?;
+                    let said: serde_json::Value = serde_json::from_str(&take_pwstr(json)).unwrap_or_default();
+                    if let Some(still) = said["still"].as_bool() {
+                        notify(Notice::Still(still));
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
         VIEW.set(Some(View { controller, web: web.clone() }));
         // The blocker has to be ready before the page, or the first ads get through.
         blocker(&web, block, move |state| {
@@ -256,12 +301,21 @@ fn set_up_page(web: &ICoreWebView2, block: bool, notify: Notify) -> Result<()> {
         if block {
             web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(NO_ADS), None)?;
         }
+        listen(web, |from| from.starts_with(PAGE), notify)?;
+    }
+    Ok(())
+}
+
+/// Passes on what the hidden page says, and notices when signing in is done.
+fn listen(web: &ICoreWebView2, trusted: fn(&str) -> bool, notify: Notify) -> Result<()> {
+    unsafe {
+        let mut token = 0;
         web.add_WebMessageReceived(
             &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
                 let (mut from, mut json) = (PWSTR::null(), PWSTR::null());
                 args.Source(&mut from)?;
-                if take_pwstr(from).starts_with(PAGE) {
+                if trusted(&take_pwstr(from)) {
                     args.WebMessageAsJson(&mut json)?;
                     notify(Notice::Message(take_pwstr(json)));
                 }
@@ -274,16 +328,21 @@ fn set_up_page(web: &ICoreWebView2, block: bool, notify: Notify) -> Result<()> {
                 let Some(args) = args else { return Ok(()) };
                 let mut url = PWSTR::null();
                 args.Uri(&mut url)?;
-                if leads_home(&take_pwstr(url)) {
+                let url = take_pwstr(url);
+                // Spotify's own site is also the hidden page, so there it only counts while signing in.
+                let done = match CHOSEN.get() {
+                    Service::YouTubeMusic => leads_home(&url),
+                    Service::Spotify => SIGNING_IN.get() && host(&url).as_deref() == Some("open.spotify.com"),
+                };
+                if done {
                     args.SetCancel(true)?;
                     notify(Notice::SignedIn);
                 }
                 Ok(())
             })),
             &mut token,
-        )?;
+        )
     }
-    Ok(())
 }
 
 /// Whether an address is YouTube's own site, where Google's sign-in ends.
@@ -301,6 +360,10 @@ pub fn load_page() {
     SIGNING_IN.set(false);
     PLAYED.set(false);
     apply_visible();
+    if CHOSEN.get() == Service::Spotify {
+        view(|_, w| unsafe { w.Navigate(&HSTRING::from(Service::Spotify.home())) });
+        return;
+    }
     view(|_, w| unsafe {
         w.CallDevToolsProtocolMethod(w!("Network.enable"), w!("{}"), None)?;
         let ready = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| {
@@ -315,19 +378,19 @@ pub fn send(message: &serde_json::Value) {
     view(|_, w| unsafe { w.PostWebMessageAsJson(&HSTRING::from(message.to_string())) });
 }
 
-/// Opens Google's sign-in, which ends in `SignedIn`.
+/// Opens the service's sign-in, which ends in `SignedIn`.
 pub fn sign_in() {
-    if view(|_, w| unsafe { w.Navigate(&HSTRING::from(SIGN_IN)) }).is_some() {
-        SIGNING_IN.set(true);
-    }
+    let to = if CHOSEN.get() == Service::Spotify { SPOTIFY_SIGN_IN } else { SIGN_IN };
+    SIGNING_IN.set(view(|_, w| unsafe { w.Navigate(&HSTRING::from(to)) }).is_some());
 }
 
 pub fn signing_in() -> bool {
     SIGNING_IN.get()
 }
 
-/// Forgets the Google account and starts the page again. Spotify's sign-in stays.
+/// Forgets this service's account and starts the page again. The other service's sign-in stays.
 pub fn sign_out() {
+    let sites: &[&str] = if CHOSEN.get() == Service::Spotify { &["spotify.com"] } else { &["youtube.com", "google.com"] };
     view(|_, w| unsafe {
         let jar = w.cast::<ICoreWebView2_2>()?.CookieManager()?;
         let from = jar.clone();
@@ -342,7 +405,7 @@ pub fn sign_out() {
                 c.Domain(&mut domain)?;
                 let domain = take_pwstr(domain);
                 let domain = domain.trim_start_matches('.');
-                if ["youtube.com", "google.com"].iter().any(|d| domain == *d || domain.ends_with(&format!(".{d}"))) {
+                if sites.iter().any(|d| domain == *d || domain.ends_with(&format!(".{d}"))) {
                     jar.DeleteCookie(&c)?;
                 }
             }
@@ -351,6 +414,11 @@ pub fn sign_out() {
         }));
         from.GetCookies(PCWSTR::null(), &on_list)
     });
+}
+
+/// Whether NightRust draws the player for the page the engine was opened for.
+pub fn built_in() -> bool {
+    BUILT_IN.get()
 }
 
 /// The service the engine was opened for.
@@ -461,7 +529,13 @@ fn later(ms: u32, f: impl FnOnce() + 'static) {
 }
 
 pub fn fit(r: RECT) {
-    view(|c, _| unsafe { c.SetBounds(r) });
+    let hidden_spotify = BUILT_IN.get() && CHOSEN.get() == Service::Spotify && !SIGNING_IN.get();
+    view(|c, _| unsafe {
+        // In a narrow window Spotify leaves out what we read, so its page is made smaller instead.
+        let zoom = if hidden_spotify { ((r.right - r.left) as f64 / 1300.0).clamp(0.3, 1.0) } else { 1.0 };
+        c.SetZoomFactor(zoom)?;
+        c.SetBounds(r)
+    });
 }
 
 /// While hidden nothing is drawn and the engine gives memory back; the music keeps playing.
@@ -480,10 +554,12 @@ pub fn played() {
 fn apply_visible() {
     // The engine loads no sound in a page that was hidden all along. Until the first song plays the
     // page counts as visible, though the library covers it.
-    let on = SHOWN.get() || (CHOSEN.get() == Service::YouTubeMusic && !PLAYED.get());
+    // Spotify's songs are read from its page, which only fills in its lists while it is visible.
+    let on = SHOWN.get() || (BUILT_IN.get() && (CHOSEN.get() == Service::Spotify || !PLAYED.get()));
     view(|c, w| unsafe {
         c.SetIsVisible(on)?;
-        let level = if on { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW };
+        // Spotify's page can stop feeding the sound when its memory is taken away.
+        let level = if on || CHOSEN.get() == Service::Spotify { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW };
         w.cast::<ICoreWebView2_19>()?.SetMemoryUsageTargetLevel(level)
     });
 }

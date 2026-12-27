@@ -12,6 +12,8 @@ pub struct Word {
     pub icon: Option<&'static str>,
     /// The original word ended in punctuation, a natural place to break a phrase.
     pause: bool,
+    /// Follows the word before it without a space, as in Chinese, Japanese and Thai.
+    pub glued: bool,
 }
 
 /// A run of words shown together: a full line, or a short phrase of one.
@@ -20,6 +22,8 @@ pub struct Line {
     pub words: Vec<Word>,
     pub start: f32,
     pub end: f32,
+    /// Reads from right to left, as in Arabic and Hebrew.
+    pub rtl: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -85,31 +89,120 @@ struct FileWord {
 
 fn word(raw: &str, start: f32, end: f32) -> Option<Word> {
     let raw = raw.trim();
-    let text = raw.trim_matches(|c: char| ",.;:\"“”()[]♪—–-".contains(c));
+    let text = raw.trim_matches(|c: char| ",.;:\"“”„«»()[]♪—–-،؛۔。、，．；：（）「」『』【】《》〈〉・…।॥".contains(c));
+    let text = text.trim_matches(is_mark);
     if text.is_empty() {
         return None;
     }
+    // A "?" or "!" at the edge would jump to the wrong side without these marks.
+    let edge = |c: Option<char>| c.is_some_and(|c| c.is_ascii_punctuation());
+    let shown = if direction(text) == Some(true) && (edge(text.chars().next()) || edge(text.chars().last())) {
+        format!("\u{200F}{text}\u{200F}")
+    } else {
+        text.to_string()
+    };
     Some(Word {
-        text: text.to_string(),
+        text: shown,
         start,
         end: end.max(start + 0.05),
         icon: icons::for_word(text),
-        pause: raw.ends_with([',', '.', ';', ':', '?', '!', ')']),
+        pause: raw.trim_end_matches(is_mark).ends_with(PAUSES),
+        glued: false,
     })
+}
+
+const PAUSES: [char; 24] = [
+    ',', '.', ';', ':', '?', '!', ')', '،', '؛', '؟', '۔', '。', '、', '，', '．', '；', '：', '？', '！', '）', '」', '』', '…', '।',
+];
+
+/// Invisible marks that only steer the direction of text.
+fn is_mark(c: char) -> bool {
+    matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+}
+
+/// Whether a text runs right to left, by its first letter; None when it has no letters.
+pub fn direction(s: &str) -> Option<bool> {
+    s.chars().find(|c| c.is_alphabetic()).map(|c| {
+        matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF)
+    })
+}
+
+/// Chinese and Japanese characters, which are about twice as wide as Latin letters.
+fn wide(c: char) -> bool {
+    matches!(c as u32, 0x3005..=0x3007 | 0x3040..=0x30FF | 0x31F0..=0x31FF | 0x3400..=0x9FFF | 0xF900..=0xFAFF
+        | 0xFF66..=0xFF9F | 0x20000..=0x3FFFF)
+}
+
+/// Scripts written without spaces between words.
+fn unspaced(c: char) -> bool {
+    // Thai and Lao; Burmese; Khmer.
+    wide(c) || matches!(c as u32, 0x0E00..=0x0EFF | 0x1000..=0x109F | 0xA9E0..=0xA9FF | 0xAA60..=0xAA7F | 0x1780..=0x17FF)
+}
+
+fn width(s: &str) -> usize {
+    s.chars().map(|c| if wide(c) { 2 } else { 1 }).sum()
+}
+
+/// The words of a text sung from `start` to `end`. Only scripts without spaces give more than one.
+fn words_of(raw: &str, start: f32, end: f32, glued: bool) -> Vec<Word> {
+    if !raw.chars().any(unspaced) {
+        return word(raw, start, end).map(|w| Word { glued, ..w }).into_iter().collect();
+    }
+    let cuts: Vec<usize> = icu_segmenter::WordSegmenter::new_dictionary(Default::default()).segment_str(raw).collect();
+    let total = raw.chars().count().max(1) as f32;
+    let (mut out, mut at, mut glued) = (Vec::<Word>::new(), start, glued);
+    for c in cuts.windows(2) {
+        let piece = &raw[c[0]..c[1]];
+        let to = at + (end - at.min(end)).min((end - start) * piece.chars().count() as f32 / total);
+        if piece.trim().is_empty() {
+            glued = false;
+        } else if let Some(w) = word(piece, at, to).filter(|w| w.text.chars().any(char::is_alphanumeric)) {
+            out.push(Word { glued, ..w });
+            glued = true;
+        } else if let Some(last) = out.last_mut() {
+            // Punctuation of its own: "?" and "!" stay with the word before.
+            last.pause |= piece.ends_with(PAUSES);
+            if piece.chars().all(|c| "?!？！~～".contains(c)) {
+                last.text.push_str(piece);
+            }
+        }
+        at = to;
+    }
+    out
+}
+
+/// The order words stand in from left to right. In a line of one direction, runs of the other
+/// keep their own order, as in an Arabic line quoting English.
+pub fn visual_order(words: &[Word], rtl: bool) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..words.len()).collect();
+    let other = |i: usize| direction(&words[i].text).is_some_and(|d| d != rtl);
+    let mut i = 0;
+    while i < words.len() {
+        let from = i;
+        while i < words.len() && other(i) {
+            i += 1;
+        }
+        order[from..i].reverse();
+        i += (i == from) as usize;
+    }
+    if rtl {
+        order.reverse();
+    }
+    order
 }
 
 /// Spreads a line's words over its duration, longer words getting more time.
 fn spread(text: &str, start: f32, next: f32) -> Vec<Word> {
-    let weight = |w: &str| w.chars().count() as f32 + 2.0;
+    let weight = |w: &str| width(w) as f32 + 2.0;
     let total: f32 = text.split_whitespace().map(weight).sum();
     // Sung lines rarely run slower than this; without the cap, words before a solo would crawl.
     let span = (next - start).min(total * 0.13 + 0.4).max(0.2);
     let mut at = start;
     text.split_whitespace()
-        .filter_map(|w| {
+        .flat_map(|w| {
             let s = at;
             at += span * weight(w) / total;
-            word(w, s, at)
+            words_of(w, s, at, false)
         })
         .collect()
 }
@@ -179,15 +272,22 @@ impl Song {
             let mut words = Vec::new();
             let mut acc = String::new();
             let mut from = start;
+            let mut glued = false;
             for (j, w) in l.words.iter().enumerate() {
                 if acc.is_empty() {
                     from = w.start_ms;
                 }
                 acc.push_str(&w.text);
                 let following = l.words.get(j + 1);
-                if following.is_none_or(|n| w.text.ends_with(' ') || n.text.starts_with(' ')) {
+                let space = following.is_none_or(|n| w.text.ends_with(char::is_whitespace) || n.text.starts_with(char::is_whitespace));
+                // Without spaces every entry is a word, so its timing is kept.
+                let cut = following.is_some_and(|n| {
+                    w.text.chars().last().is_some_and(unspaced) && n.text.chars().next().is_some_and(unspaced)
+                });
+                if space || cut {
                     let to = w.end_ms.or(following.map(|n| n.start_ms)).unwrap_or(end);
-                    words.extend(word(&acc, from / 1000.0, to / 1000.0));
+                    words.extend(words_of(&acc, from / 1000.0, to / 1000.0, glued));
+                    glued = !space;
                     acc.clear();
                 }
             }
@@ -233,7 +333,8 @@ pub const DEMO_LEN: f32 = 20.5;
 
 impl Line {
     fn new(words: Vec<Word>) -> Line {
-        Line { start: words[0].start, end: words[words.len() - 1].end, words }
+        let rtl = words.iter().find_map(|w| direction(&w.text)).unwrap_or(false);
+        Line { start: words[0].start, end: words[words.len() - 1].end, rtl, words }
     }
 }
 
@@ -243,9 +344,9 @@ fn split_phrases(line: &Line) -> Vec<Line> {
     let mut len = 0;
     for w in &line.words {
         let cur = out.last().unwrap();
-        let n = w.text.chars().count();
+        let n = width(&w.text);
         if let Some(prev) = cur.last()
-            && (cur.len() >= 3 || len + n > 15 || w.start - prev.end > 0.6 || (prev.pause && cur.len() > 1))
+            && ((cur.len() >= 3 && !w.glued) || len + n > 15 || w.start - prev.end > 0.6 || (prev.pause && cur.len() > 1))
         {
             out.push(vec![]);
             len = 0;
@@ -253,7 +354,7 @@ fn split_phrases(line: &Line) -> Vec<Line> {
         len += n + 1;
         out.last_mut().unwrap().push(w.clone());
     }
-    out.into_iter().filter(|w| !w.is_empty()).map(Line::new).collect()
+    out.into_iter().filter(|w| !w.is_empty()).map(|w| Line { rtl: line.rtl, ..Line::new(w) }).collect()
 }
 
 /// Strips what players and video titles add: "(Official Video)", "- Remastered 2011", "feat. X".
@@ -310,10 +411,16 @@ pub fn simplify(s: &str) -> String {
 
 pub fn agent() -> ureq::Agent {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    // Android's certificates cannot be reached from Rust, so the phone app brings its own list.
+    let (provider, roots) = if cfg!(windows) {
+        (TlsProvider::NativeTls, RootCerts::PlatformVerifier)
+    } else {
+        (TlsProvider::Rustls, RootCerts::WebPki)
+    };
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(12)))
         .user_agent(concat!("nightrust/", env!("CARGO_PKG_VERSION")))
-        .tls_config(TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build())
+        .tls_config(TlsConfig::builder().provider(provider).root_certs(roots).build())
         .build()
         .into()
 }
@@ -431,6 +538,21 @@ pub fn fetch(raw: &Track) -> Result<Option<Song>, String> {
     }
     found.sort_by(|a, b| off(a).total_cmp(&off(b)));
 
+    // Artists are often listed in another script ("宇多田ヒカル"), so the title and length must do.
+    if exact.is_none() && found.is_empty() && t.duration > 1.0 {
+        let body = get("search", &[("track_name", &t.title)]).ok().flatten().unwrap_or_default();
+        found = serde_json::from_str::<Vec<Record>>(&body).unwrap_or_default();
+        found.retain(|r| {
+            let name = r.artist_name.as_deref().unwrap_or("");
+            (r.synced_lyrics.is_some() || r.lyricsfile.is_some())
+                && !title.is_empty()
+                && simplify(r.track_name.as_deref().unwrap_or("")) == title
+                && name.is_ascii() != t.artist.is_ascii()
+                && off(r) < 2.0
+        });
+        found.sort_by(|a, b| off(a).total_cmp(&off(b)));
+    }
+
     let words = |r: &Record| r.has_word_sync || r.lyricsfile.is_some();
     let (base, loose) = if let Some(r) = exact {
         (r, false)
@@ -482,6 +604,42 @@ mod tests {
         assert!(s.word_sync);
         assert_eq!((s.words[0].text.as_str(), s.words[0].start, s.words[1].start), ("Losing", 20.0, 22.0));
         assert_eq!((s.lines[2].start, s.lines[2].words[1].start), (30.0, 31.5));
+    }
+
+    fn texts(l: &Line) -> Vec<&str> {
+        l.words.iter().map(|w| w.text.as_str()).collect()
+    }
+
+    #[test]
+    fn languages_without_spaces_become_words() {
+        let s = Song::from_lrc("[00:01.00]月亮代表我的心\n[00:06.00]君の名は、夢の中で\n[00:12.00]ฉันรักเธอมาก\n[00:18.00]ខ្ញុំស្រលាញ់អ្នក\n[00:24.00]사랑해 너를").unwrap();
+        for l in &s.lines[..4] {
+            println!("{:?}", texts(l));
+            assert!(l.words.len() > 1 && !l.rtl);
+            assert!(l.words[1..].iter().all(|w| w.glued) && !l.words[0].glued);
+            assert!(l.words.windows(2).all(|w| w[0].start < w[1].start));
+        }
+        assert!(s.lines[4].words.iter().all(|w| !w.glued));
+        assert_eq!(s.lines[0].words.iter().map(|w| w.text.as_str()).collect::<String>(), "月亮代表我的心");
+        assert!(s.phrases.iter().all(|p| p.words.iter().map(|w| width(&w.text)).sum::<usize>() <= 18));
+    }
+
+    #[test]
+    fn timings_survive_without_spaces() {
+        let y = "lines:\n- text: 夜空星\n  start_ms: 1000\n  end_ms: 4000\n  words:\n  - text: 夜\n    start_ms: 1000\n  - text: 空\n    start_ms: 2000\n  - text: 星\n    start_ms: 3000\n";
+        let s = Song::from_lyricsfile(y).unwrap();
+        assert_eq!(s.words.iter().map(|w| w.start).collect::<Vec<_>>(), [1.0, 2.0, 3.0]);
+        assert!(s.words[2].glued && !s.words[0].glued);
+    }
+
+    #[test]
+    fn right_to_left_lines_are_ordered() {
+        let s = Song::from_lrc("[00:01.00]أنا أحبك يا baby come هنا\n[00:05.00]I say שלום לך my friend\n[00:09.00]מה שלומך?").unwrap();
+        assert!(s.lines[0].rtl && !s.lines[1].rtl && s.lines[2].rtl);
+        assert_eq!(visual_order(&s.lines[0].words, true), [5, 3, 4, 2, 1, 0]);
+        assert_eq!(visual_order(&s.lines[1].words, false), [0, 1, 3, 2, 4, 5]);
+        assert_eq!(s.lines[2].words[1].text, "\u{200F}שלומך?\u{200F}");
+        assert!(s.phrases.iter().take_while(|p| p.start < 5.0).all(|p| p.rtl));
     }
 
     #[test]

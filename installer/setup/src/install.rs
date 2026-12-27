@@ -45,7 +45,7 @@ pub fn installed() -> Option<PathBuf> {
     exe.exists().then_some(exe)
 }
 
-/// Where nightrust goes unless another folder is chosen; the same as in nightrust.iss.
+/// Where NightRust goes unless another folder is chosen; the same as in nightrust.iss.
 pub fn usual_folder() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Programs\\nightrust")
 }
@@ -61,7 +61,7 @@ pub fn existing(folder: &Path) -> Option<&Path> {
     folder.ancestors().find(|p| p.is_dir())
 }
 
-/// Whether nightrust can be installed here without administrator rights.
+/// Whether NightRust can be installed here without administrator rights.
 pub fn writable(folder: &Path) -> bool {
     let Some(base) = existing(folder) else { return false };
     // A folder, not a file: Windows lets everyone make folders, but not files, at the top of C:.

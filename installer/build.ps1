@@ -5,7 +5,7 @@ param([switch]$SkipApp)
 $root = Split-Path $PSScriptRoot
 function Check($what) { if ($LASTEXITCODE -ne 0) { throw "$what failed" } }
 
-if (-not $SkipApp) { cargo build --release --manifest-path "$root\Cargo.toml"; Check "Building nightrust" }
+if (-not $SkipApp) { cargo build --release --manifest-path "$root\Cargo.toml"; Check "Building NightRust" }
 
 $iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" |
     Where-Object { Test-Path $_ } | Select-Object -First 1

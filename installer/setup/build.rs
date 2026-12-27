@@ -5,7 +5,7 @@ use std::process::Command;
 fn main() {
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    // Tests can carry another installer, so they never touch an installed nightrust.
+    // Tests can carry another installer, so they never touch an installed NightRust.
     println!("cargo:rerun-if-env-changed=SETUP_INNER");
     let inner = std::env::var_os("SETUP_INNER")
         .map_or(here.join("../../target/installer/parts/nightrust-setup-inner.exe"), PathBuf::from);
@@ -21,7 +21,7 @@ fn main() {
     let rc = format!(
         "1 ICON \"app.ico\"\n1 VERSIONINFO\nFILEVERSION {commas},0\nPRODUCTVERSION {commas},0\nBEGIN\n\
          BLOCK \"StringFileInfo\"\nBEGIN\nBLOCK \"040904B0\"\nBEGIN\nVALUE \"CompanyName\", \"4XW1N\"\n\
-         VALUE \"FileDescription\", \"nightrust setup\"\nVALUE \"ProductName\", \"nightrust\"\nVALUE \"ProductVersion\", \"{v}\"\n\
+         VALUE \"FileDescription\", \"NightRust setup\"\nVALUE \"ProductName\", \"NightRust\"\nVALUE \"ProductVersion\", \"{v}\"\n\
          VALUE \"FileVersion\", \"{v}\"\nEND\nEND\nBLOCK \"VarFileInfo\"\nBEGIN\nVALUE \"Translation\", 0x409, 1200\nEND\nEND\n"
     );
     std::fs::write(out.join("app.rc"), rc).unwrap();

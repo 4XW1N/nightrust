@@ -104,7 +104,7 @@ impl Show {
             Phase::Installing => vec![],
             Phase::Welcome => {
                 let mut v = vec![close, (Hit::Main, mid(200.0)), (Hit::Shortcut, rect(W / 2.0 - 120.0, 482.0, 240.0, 30.0))];
-                // An update has to go where nightrust already is.
+                // An update has to go where NightRust already is.
                 if !self.update {
                     v.push((Hit::Folder, rect(W / 2.0 - 230.0, 514.0, 460.0, 30.0)));
                 }
@@ -338,14 +338,14 @@ pub fn draw(p: &mut Painter, moon: &Moon, k: f32, s: &Show) {
             p.text(&percent, W / 2.0, 382.0, 15.0, 400, Align::Center, GREY, smooth((age - 0.5) / 0.4));
         }
         Phase::Done => {
-            p.melt(if s.update { "nightrust is up to date" } else { "nightrust is ready" }, 300.0, 42.0, age - 0.25, 0.03, 0.0, SOFT);
+            p.melt(if s.update { "NightRust is up to date" } else { "NightRust is ready" }, 300.0, 42.0, age - 0.25, 0.03, 0.0, SOFT);
             let a = smooth((age - 1.1) / 0.5);
             if s.webview2 {
                 p.text("Put on a song and watch the words.", W / 2.0, 368.0, 16.0, 400, Align::Center, GREY, a);
             } else {
                 p.text("The music player also needs Microsoft's free WebView2 Runtime.", W / 2.0, 368.0, 16.0, 400, Align::Center, PAL.lyric, a);
             }
-            button(&mut p, s, if s.preview { "Play again" } else { "Open nightrust" }, smooth((age - 1.3) / 0.5));
+            button(&mut p, s, if s.preview { "Play again" } else { "Open NightRust" }, smooth((age - 1.3) / 0.5));
         }
         Phase::Failed([what, detail]) => {
             p.melt("That did not work", 300.0, 38.0, age, 0.025, 0.0, SOFT);
@@ -370,7 +370,7 @@ pub fn draw(p: &mut Painter, moon: &Moon, k: f32, s: &Show) {
 }
 
 fn welcome(p: &mut Pen, s: &Show, age: f32, out: f32) {
-    p.melt("nightrust", 282.0, 58.0, age - 0.8, 0.07, out, SOFT);
+    p.melt("NightRust", 282.0, 58.0, age - 0.8, 0.07, out, SOFT);
     let line = "Your music, with words that move";
     p.text(line, W / 2.0, 366.0, 17.0, 400, Align::Center, GREY, smooth((age - 1.7) / 0.6) * (1.0 - out));
     let a = smooth((age - 2.1) / 0.5) * (1.0 - out);
@@ -430,7 +430,7 @@ fn button(p: &mut Pen, s: &Show, label: &str, a: f32) {
     p.text(label, W / 2.0, y - 16.0 * LINE_H / 2.0, 16.0, 600, Align::Center, Rgb(0.1, 0.03, 0.05), a);
 }
 
-/// Light wandering around the window's edge, like the one nightrust puts around the screen.
+/// Light wandering around the window's edge, like the one NightRust puts around the screen.
 fn edges(p: &mut Pen, t: f32, level: f32) {
     let k = p.k;
     let (w, h) = (W * k, H * k);

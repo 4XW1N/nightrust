@@ -1,5 +1,6 @@
 //! What the built-in YouTube Music player is doing: the queue, the pages of songs and the messages
 //! exchanged with the hidden page (player.html) that makes the sound. Nothing here draws or blocks.
+use crate::config::Service;
 use crate::lyrics::Track;
 use crate::media::Command;
 use serde::Deserialize;
@@ -83,10 +84,14 @@ impl Page {
 
 /// After this many songs the hidden page starts afresh, as YouTube's player keeps growing.
 const SONGS_PER_PAGE: u32 = 12;
+/// What spotify.js reports when nobody is signed in, and when a song does not start.
+const NOT_SIGNED_IN: i32 = 1000;
+const REFUSED: i32 = 1001;
 /// Pages kept for going back.
 const HISTORY: usize = 12;
 
 pub struct Player {
+    pub service: Service,
     pub queue: Vec<Item>,
     pub at: usize,
     pub playing: bool,
@@ -115,6 +120,7 @@ pub struct Player {
 impl Player {
     pub fn new(volume: f32) -> Player {
         Player {
+            service: Service::YouTubeMusic,
             queue: Vec::new(),
             at: 0,
             playing: false,
@@ -245,7 +251,7 @@ impl Player {
         (self.position, self.length, self.since) = (at, 0.0, Instant::now());
         self.note.clear();
         self.loads += 1;
-        if self.loads > SONGS_PER_PAGE {
+        if self.loads > SONGS_PER_PAGE && self.service == Service::YouTubeMusic {
             return self.restart();
         }
         self.out.retain(|m| m["do"] != "load");
@@ -265,8 +271,11 @@ impl Player {
         self.out.retain(|m| m["do"] == "get");
     }
     /// Forgets the music, for when another service takes over.
-    pub fn clear(&mut self) {
-        *self = Player::new(self.volume);
+    pub fn clear(&mut self, service: Service) {
+        *self = Player::of(service, self.volume);
+    }
+    pub fn of(service: Service, volume: f32) -> Player {
+        Player { service, ..Player::new(volume) }
     }
 
     pub fn command(&mut self, c: Command) {
@@ -316,6 +325,10 @@ impl Player {
         match m {
             Message::Ready { signed_in } => {
                 self.ready = true;
+                // A page that was only slow must not be loaded again.
+                if std::mem::take(&mut self.offline) {
+                    self.note.clear();
+                }
                 let changed = signed_in != self.signed_in;
                 self.signed_in = signed_in;
                 self.set_volume(self.volume);
@@ -384,7 +397,7 @@ impl Player {
             }
             Message::Error { code } => {
                 let title = self.song().map_or(String::new(), |s| s.title.clone());
-                self.failures += 1;
+                self.failures = if code == NOT_SIGNED_IN { 4 } else { self.failures + 1 };
                 // One song may be barred from playing here; several in a row is something else.
                 if self.failures < 4 {
                     self.skip();
@@ -393,6 +406,8 @@ impl Player {
                     (self.wants, self.playing) = (false, false);
                 }
                 self.note = match code {
+                    NOT_SIGNED_IN => "Sign in to Spotify to play songs".into(),
+                    REFUSED => format!("Spotify did not start “{title}”"),
                     100 => format!("“{title}” is no longer available"),
                     101 | 150 => format!("“{title}” can't be played outside YouTube"),
                     _ => format!("“{title}” could not be played (error {code})"),
@@ -400,8 +415,8 @@ impl Player {
             }
             Message::Offline => {
                 self.offline = true;
-                self.note = "Can't reach YouTube. Check the internet connection.".into();
-                self.page_mut().load = Load::Failed("Can't reach YouTube Music".into());
+                self.note = format!("Can't reach {}. Check the internet connection.", self.service.name());
+                self.page_mut().load = Load::Failed(format!("Can't reach {}", self.service.name()));
             }
         }
     }
@@ -410,6 +425,14 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn starts_and_changes_over_as_the_chosen_service() {
+        let mut m = Player::of(Service::Spotify, 0.4);
+        assert!(m.service == Service::Spotify && m.volume == 0.4);
+        m.clear(Service::YouTubeMusic);
+        assert!(m.service == Service::YouTubeMusic && m.volume == 0.4);
+    }
 
     fn song(id: &str) -> Item {
         Item { id: id.into(), title: format!("Song {id}"), artist: "Someone".into(), duration: 200.0, ..Item::default() }
@@ -427,6 +450,15 @@ mod tests {
         p.take_messages().iter().filter(|m| m["do"] == "load").map(|m| m["id"].as_str().unwrap().to_string()).collect()
     }
 
+    #[test]
+    fn a_slow_page_is_used_when_it_comes() {
+        let mut p = Player::of(Service::Spotify, 1.0);
+        p.receive(r#"{"type":"offline"}"#);
+        assert!(matches!(p.page().load, Load::Failed(_)) && !p.note.is_empty());
+        p.receive(r#"{"type":"ready","signed_in":false}"#);
+        assert!(!p.refresh && p.note.is_empty());
+        assert!(p.take_messages().iter().any(|m| m["do"] == "get"));
+    }
     #[test]
     fn the_queue_plays_on_by_itself() {
         let mut p = ready();
@@ -464,6 +496,21 @@ mod tests {
         }
         assert_eq!(p.at, 3);
         assert!(!p.playing && p.note.contains("can't be played"));
+    }
+
+    #[test]
+    fn spotify_without_an_account_stops_at_once() {
+        let mut p = ready();
+        p.clear(Service::Spotify);
+        p.receive(r#"{"type":"ready","signed_in":false}"#);
+        p.play_list(&[song("a"), song("b")], "a");
+        p.receive(r#"{"type":"error","code":1000}"#);
+        assert!(p.at == 0 && !p.playing && p.note.contains("Sign in"));
+        // Its page is not renewed: that would cut into the music.
+        for _ in 0..20 {
+            p.play_queued(0);
+        }
+        assert!(!p.refresh);
     }
 
     #[test]

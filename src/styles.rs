@@ -1,6 +1,6 @@
 //! Lyric styles. Each is a pure function of song time, so seeking and pausing just work.
 use crate::config::{Palette, Rgb, Style};
-use crate::lyrics::{Line, Song, Word};
+use crate::lyrics::{visual_order, Line, Song, Word};
 use crate::painter::{Align, LINE_H, Painter};
 
 /// Where and how big to draw. `size` is the font size, (cx, cy) the centre of the lyrics.
@@ -49,6 +49,14 @@ pub fn draw(style: Style, p: &mut Painter, song: &Song, t: f32, v: View, pal: Pa
         Style::Constellation => constellation(p, song, t, v, pal),
         Style::Code => code(p, song, t, v, pal),
     }
+}
+
+/// Whether the letters of a word change shape next to each other or run right to left, as in
+/// Arabic, Hebrew and Hindi. Such words are drawn whole, never letter by letter.
+pub fn joined(s: &str) -> bool {
+    // The second row: Tibetan, Burmese, Khmer, Mongolian and the smaller right-to-left scripts.
+    s.chars().any(|c| matches!(c as u32, 0x0590..=0x0DFF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF
+        | 0x0F00..=0x109F | 0x1780..=0x18AF | 0xA9E0..=0xA9FF | 0xAA60..=0xAA7F | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF))
 }
 
 /// How one glyph looks at a moment.
@@ -103,9 +111,24 @@ fn draw_word(
     }
 }
 
+/// Where each word starts, in units of font size and in reading direction, and the full width.
+fn row(p: &mut Painter, words: &[Word], rtl: bool, icons: bool) -> (Vec<f32>, f32) {
+    let mut at = vec![0.0; words.len()];
+    let (mut x, mut last) = (0.0, None::<usize>);
+    for i in visual_order(words, rtl) {
+        if let Some(j) = last {
+            x += if i.abs_diff(j) == 1 && words[i.max(j)].glued { 0.0 } else { SPACE };
+        }
+        at[i] = x;
+        x += word_width(p, &words[i], icons);
+        last = Some(i);
+    }
+    (at, x)
+}
+
 /// Shrinks the font so a phrase never runs off the view.
 fn fit(p: &mut Painter, words: &[Word], v: &View, icons: bool) -> (f32, f32) {
-    let w: f32 = words.iter().map(|w| word_width(p, w, icons)).sum::<f32>() + SPACE * (words.len() as f32 - 1.0);
+    let w = row(p, words, false, icons).1;
     let size = v.size.min(v.w * 0.92 / w.max(0.1));
     (size, w * size)
 }
@@ -138,7 +161,7 @@ fn butter_phrase(p: &mut Painter, all: &[Line], k: usize, t: f32, v: &View, pal:
     let l = &all[k];
     let below = k > 0 && l.start - all[k - 1].end < 1.4;
     let up = smooth((t - rise(l)) / 0.45);
-    let row = if below { 1.0 - up } else { 0.0 };
+    let lower = if below { 1.0 - up } else { 0.0 };
     // Leaving: dim as the next phrase starts, dissolve before it rises.
     let (mut fade, mut melt) = (1.0, 0.0);
     match all.get(k + 1) {
@@ -159,9 +182,10 @@ fn butter_phrase(p: &mut Painter, all: &[Line], k: usize, t: f32, v: &View, pal:
     let (size, width) = fit(p, &l.words, v, v.icons);
     let size = size * (1.0 - 0.06 * up);
     let width = width * (1.0 - 0.06 * up);
-    let mut x = v.cx - width / 2.0;
-    let y = v.cy - size * LINE_H / 2.0 + row * v.size * 1.16;
-    for w in &l.words {
+    let left = v.cx - width / 2.0;
+    let y = v.cy - size * LINE_H / 2.0 + lower * v.size * 1.16;
+    let at = row(p, &l.words, l.rtl, v.icons).0;
+    for (w, at) in l.words.iter().zip(at) {
         if w.start > t {
             break;
         }
@@ -186,8 +210,7 @@ fn butter_phrase(p: &mut Painter, all: &[Line], k: usize, t: f32, v: &View, pal:
                 alpha: smooth(age / 0.2) * fade,
             }
         };
-        draw_word(p, v, w, x, y, size, v.icons, &look);
-        x += (word_width(p, w, v.icons) + SPACE) * size;
+        draw_word(p, v, w, left + at * size, y, size, v.icons, &look);
     }
 }
 
@@ -200,9 +223,10 @@ fn silk(p: &mut Painter, song: &Song, t: f32, v: View, pal: Palette) {
         let out = song.phrases.get(k + 1).map_or(l.end + 1.5, |n| (n.start - 0.15).min(l.end + 1.5));
         let gone = smooth((t - out) / 0.35);
         let (size, width) = fit(p, &l.words, &v, false);
-        let mut x = v.cx - width / 2.0;
+        let left = v.cx - width / 2.0;
         let y = v.cy - size * LINE_H / 2.0;
-        for w in &l.words {
+        let at = row(p, &l.words, l.rtl, false).0;
+        for (w, at) in l.words.iter().zip(at) {
             let dur = (w.end - w.start).clamp(0.25, 0.7);
             let look = |at: f32, _| {
                 let k = smooth((t - w.start + 0.12 - at * 0.08) / dur);
@@ -214,8 +238,7 @@ fn silk(p: &mut Painter, song: &Song, t: f32, v: View, pal: Palette) {
                     ..Look::new(pal.accent.mix(pal.lyric, k), 1.0)
                 }
             };
-            draw_word(p, &v, w, x, y, size, false, &look);
-            x += (word_width(p, w, false) + SPACE) * size;
+            draw_word(p, &v, w, left + at * size, y, size, false, &look);
         }
     }
 }
@@ -254,18 +277,26 @@ fn wall(p: &mut Painter, song: &Song, t: f32, v: View, pal: Palette) {
     let max_w = v.w * 0.72;
     // Long lines wrap, so rows are laid out around the current line.
     let mut rows_of = |l: &Line| {
-        let mut rows = vec![vec![]];
-        let mut x = 0.0;
+        let mut spans = vec![];
+        let (mut x, mut from) = (0.0, 0);
         for (n, w) in l.words.iter().enumerate() {
             let ww = p.run(&w.text).w * base;
-            if x + ww > max_w && x > 0.0 {
-                rows.push(vec![]);
-                x = 0.0;
+            let gap = if w.glued || n == from { 0.0 } else { SPACE * base };
+            if x + gap + ww > max_w && n > from {
+                spans.push(from..n);
+                (x, from) = (ww, n);
+            } else {
+                x += gap + ww;
             }
-            rows.last_mut().unwrap().push((n, x));
-            x += ww + SPACE * base;
         }
-        rows
+        spans.push(from..l.words.len());
+        let place = |s: std::ops::Range<usize>| {
+            let (at, w) = row(p, &l.words[s.clone()], l.rtl, false);
+            // Right-to-left lines start from the right edge.
+            let edge = if l.rtl { max_w - w * base } else { 0.0 };
+            s.zip(at).map(|(n, x)| (n, edge + x * base)).collect::<Vec<_>>()
+        };
+        spans.into_iter().map(place).collect::<Vec<_>>()
     };
     let row_h = base * 1.22;
     let gap = base * 0.5;
@@ -333,7 +364,7 @@ fn constellation(p: &mut Painter, song: &Song, t: f32, v: View, pal: Palette) {
         let stars: Vec<(f32, f32)> = (0..l.words.len())
             .map(|n| {
                 let (r, c) = (n / per, n % per);
-                let c = if r == 1 { per - 1 - c } else { c } as f32;
+                let c = if (r == 1) != l.rtl { per - 1 - c } else { c } as f32;
                 let seed = k * 31 + n;
                 let zig = if n % 2 == 0 { -0.32 } else { 0.32 };
                 (
@@ -403,7 +434,7 @@ fn code(p: &mut Painter, song: &Song, t: f32, v: View, pal: Palette) {
             if t < w.start {
                 break;
             }
-            if !typed.is_empty() {
+            if !typed.is_empty() && !w.glued {
                 typed.push(' ');
             }
             typed.extend(w.text.chars().take(shown));
@@ -414,8 +445,17 @@ fn code(p: &mut Painter, song: &Song, t: f32, v: View, pal: Palette) {
         let close = if done { "\");" } else { "" };
         let mut x = left;
         // Overlong lines are typed smaller instead of running off.
-        let full = l.words.iter().map(|w| w.text.chars().count() + 1).sum::<usize>() as f32 + 14.0;
-        let s = size * (v.w * 0.92 / (full * cell)).min(1.0);
+        let mut whole = String::new();
+        for w in &l.words {
+            whole.extend((!whole.is_empty() && !w.glued).then_some(' '));
+            whole.push_str(&w.text);
+        }
+        // Marks that make the text a right-to-left passage, whatever its words are.
+        let mark = |s: String| if l.rtl { format!("\u{202B}{s}\u{202C}") } else { s };
+        let (typed, whole) = (mark(typed), mark(whole));
+        let sung = p.text_width(&whole, FONT, size, 400);
+        let s = size * (v.w * 0.92 / (sung + 14.0 * cell)).min(1.0);
+        let mut caret = None;
         for (text, c, al) in [
             (number.as_str(), dim, 0.45),
             (call, pal.glow_b.mix(pal.accent, 0.4), 1.0),
@@ -423,12 +463,21 @@ fn code(p: &mut Painter, song: &Song, t: f32, v: View, pal: Palette) {
             (typed.as_str(), pal.lyric, 1.0),
             (close, dim, 0.9),
         ] {
+            let width = p.text_width(text, FONT, s, 400);
+            let mut next = x + width;
+            // Right-to-left words are typed from the right edge of the room the line needs.
+            if l.rtl && text == typed {
+                next = x + sung * s / size;
+                x = next - width;
+                caret = Some(x - s * 0.56);
+            }
             if v.shadow {
                 p.text(text, FONT, x + 1.5, y + 1.5, s, 400, Align::Left, Rgb::BLACK, a * 0.8);
             }
             p.text(text, FONT, x, y, s, 400, Align::Left, c, a * al);
-            x += p.text_width(text, FONT, s, 400);
+            x = next;
         }
+        let x = if done { x } else { caret.unwrap_or(x) };
         if k == i && (!done || (t * 1.8) as i32 % 2 == 0) {
             p.fill(crate::painter::rect(x + s * 0.06, y + s * 0.1, s * 0.5, s * 1.08), 0.0, pal.lyric, a * 0.85);
         }

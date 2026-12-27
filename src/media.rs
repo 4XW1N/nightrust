@@ -63,6 +63,8 @@ pub struct Media {
     /// Whether our window shows a music site that reports to Windows by itself.
     pub site: Arc<AtomicBool>,
     pub own: Arc<Mutex<Option<Own>>>,
+    /// Whether that site's sound is stuck, which Windows does not notice.
+    pub still: Arc<AtomicBool>,
 }
 
 pub fn start(others: bool) -> Media {
@@ -79,12 +81,14 @@ pub fn start(others: bool) -> Media {
         own: false,
     }));
     let (site, own) = (Arc::new(AtomicBool::new(true)), Arc::new(Mutex::new(None)));
+    let still = Arc::new(AtomicBool::new(false));
+    let stuck = still.clone();
     let (tx, rx) = mpsc::channel();
     let shared = state.clone();
     let (follow, on_site, ours) = (others.clone(), site.clone(), own.clone());
     std::thread::spawn(move || {
         com_init();
-        let mut watcher = Watcher { shared, others: follow, site: on_site, own: ours, manager: None, played: 0.0, last: Instant::now(), cover_tries: 0 };
+        let mut watcher = Watcher { shared, others: follow, site: on_site, own: ours, manager: None, played: 0.0, last: Instant::now(), cover_tries: 0, still: stuck, stall: Stall::default() };
         loop {
             // Waking early for a command keeps the buttons responsive.
             let command = rx.recv_timeout(Duration::from_millis(250));
@@ -98,7 +102,7 @@ pub fn start(others: bool) -> Media {
             }
         }
     });
-    Media { state, commands: tx, others, site, own }
+    Media { state, commands: tx, others, site, own, still }
 }
 
 /// Every thread that decodes pictures or talks to the media service needs this first.
@@ -118,6 +122,35 @@ struct Watcher {
     played: f32,
     last: Instant,
     cover_tries: u32,
+    still: Arc<AtomicBool>,
+    stall: Stall,
+}
+
+/// How long the page waits before it calls the sound stuck; the same as in sound.js.
+const STILL_AFTER: f32 = 1.5;
+
+/// Song time that passed on the clock but was never heard.
+#[derive(Default)]
+struct Stall {
+    /// When the player last reported its position. A new report is right again by itself.
+    stamp: i64,
+    lost: f32,
+    still: bool,
+}
+
+impl Stall {
+    /// Seconds to take off a position worked out from the report at `stamp`.
+    fn lost(&mut self, stamp: i64, playing: bool, still: bool, dt: f32) -> f32 {
+        let began = still && !self.still;
+        self.still = still;
+        if stamp != self.stamp {
+            (self.stamp, self.lost) = (stamp, 0.0);
+        } else if playing && still {
+            // It had already been stuck for a while when it was noticed.
+            self.lost += if began { STILL_AFTER } else { dt.min(5.0) };
+        }
+        self.lost
+    }
 }
 
 impl Watcher {
@@ -221,6 +254,8 @@ impl Watcher {
         }
 
         let now = Instant::now();
+        let ours = session_kind(&session, self.site.load(Ordering::Relaxed)) == Ok(Kind::Own);
+        let still = ours && self.still.load(Ordering::Relaxed);
         let changed = self.change(&track);
         if matches!(changed, Change::Track) {
             self.played = 0.0;
@@ -233,7 +268,9 @@ impl Watcher {
             if playing {
                 let ft = unsafe { GetSystemTimePreciseAsFileTime() };
                 let clock = ((ft.dwHighDateTime as i64) << 32) | ft.dwLowDateTime as i64;
-                let age = secs(clock - line.LastUpdatedTime()?.UniversalTime);
+                let stamp = line.LastUpdatedTime()?.UniversalTime;
+                let lost = self.stall.lost(stamp, playing, still, now.duration_since(self.last).as_secs_f32());
+                let age = (secs(clock - stamp) - lost).max(0.0);
                 if (0.0..duration).contains(&age) {
                     p += age * rate;
                 }
@@ -241,14 +278,14 @@ impl Watcher {
             p.min(duration)
         } else {
             // No timeline at all: assume the song started when it first showed up.
-            if playing {
+            if playing && !still {
                 self.played += now.duration_since(self.last).as_secs_f32();
             }
             self.played
         };
         self.last = now;
 
-        self.report(track, playing, position, now, false, &changed);
+        self.report(track, playing && !still, position, now, false, &changed);
 
         // Cover art also tends to lag behind the title.
         let missing = self.shared.lock().unwrap().cover.is_none();
@@ -502,6 +539,23 @@ pub fn decode_to(bytes: &[u8], most: u32) -> Result<Cover> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lyrics_wait_while_the_sound_is_stuck() {
+        let mut s = Stall::default();
+        assert_eq!(s.lost(1, true, false, 0.25), 0.0);
+        assert_eq!(s.lost(1, true, false, 0.25), 0.0);
+        // Stuck: the time before it was noticed counts too, then every moment that passes.
+        assert_eq!(s.lost(1, true, true, 0.25), 1.5);
+        assert_eq!(s.lost(1, true, true, 0.25), 1.75);
+        // Moving again: the lyrics carry on from where the sound is.
+        assert_eq!(s.lost(1, true, false, 0.25), 1.75);
+        // A fresh position from the player needs no correction.
+        assert_eq!(s.lost(2, true, false, 0.25), 0.0);
+        // An ordinary pause takes nothing off.
+        assert_eq!(s.lost(2, false, true, 0.25), 0.0);
+        assert_eq!(s.lost(2, false, true, 0.25), 0.0);
+    }
 
     #[test]
     fn players() {

@@ -1,0 +1,720 @@
+//! The music library drawn by NightRust: search, home, libraries, the queue and a small player.
+//! The songs come from music.rs, whose hidden page also makes the sound.
+use super::shell::{Room, Side};
+use super::{Access, Player, Tap, UI};
+use crate::config::Rgb;
+use crate::music::{Item, Kind, Load};
+use crate::painter::{Align, Icon, Rect, rect};
+use crate::thumbs::SMALL;
+use std::collections::HashMap;
+use std::time::Instant;
+
+/// Songs of a shelf shown before "Show all".
+const FEW: usize = 5;
+/// How quickly a flick comes to rest, and the speed at which it has.
+const DRAG: f32 = 2.6;
+const REST: f32 = 24.0;
+
+#[derive(Clone, PartialEq, Debug)]
+enum What {
+    Heading(usize, bool),
+    Song(usize, usize),
+    /// Lists side by side, moved sideways.
+    Strip(usize),
+    Queued(usize),
+    Say(String),
+    Retry,
+    SignIn,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Tab {
+    Home,
+    Library,
+    Queue,
+    App,
+    SignIn,
+    Back,
+}
+
+struct Hold {
+    x: f32,
+    y: f32,
+    strip: Option<usize>,
+    /// Decided by the first movement: sideways or not.
+    sideways: Option<bool>,
+}
+
+pub struct Browse {
+    /// How far each strip of the current page is moved.
+    across: HashMap<usize, f32>,
+    hold: Option<Hold>,
+    speed: f32,
+    strip: Option<usize>,
+    last: Instant,
+    /// Texts cut to fit, by text, size and room.
+    cut: HashMap<(String, u32, u32), String>,
+}
+impl Browse {
+    pub fn new() -> Browse {
+        Browse { across: HashMap::new(), hold: None, speed: 0.0, strip: None, last: Instant::now(), cut: HashMap::new() }
+    }
+    pub fn rest(&mut self) {
+        self.across.clear();
+        (self.hold, self.speed) = (None, 0.0);
+    }
+}
+
+pub struct Parts {
+    pub u: f32,
+    pub field: Rect,
+    tabs: Rect,
+    list: Rect,
+    note: Option<Rect>,
+    pub mini: Option<Rect>,
+}
+
+fn card(u: f32) -> (f32, f32) {
+    (u * 0.34, u * 0.47)
+}
+
+impl Player {
+    pub(super) fn parts(&self, r: &Room) -> Parts {
+        let (u, p, pad) = (r.u, r.page, r.u * 0.05);
+        let field = rect(pad, p.y + u * 0.01, p.w - 2.0 * pad, u * 0.105);
+        let tabs = rect(0.0, field.y + field.h + u * 0.015, p.w, u * 0.11);
+        let mut low = p.y + p.h;
+        let mini = (self.music.song().is_some() && !self.outside()).then(|| {
+            low -= u * 0.15;
+            rect(0.0, low, p.w, u * 0.15)
+        });
+        let note = (!self.music.note.is_empty() && !self.outside()).then(|| {
+            low -= u * 0.08;
+            rect(0.0, low, p.w, u * 0.08)
+        });
+        let top = tabs.y + tabs.h;
+        Parts { u, field, tabs, list: rect(0.0, top, p.w, low - top), note, mini }
+    }
+
+    pub fn field(&self) -> Rect {
+        self.parts(&self.room()).field
+    }
+
+    /// Spotify's own app is shown instead of the library.
+    pub fn outside(&self) -> bool {
+        self.shell.side == Some(Side::Spotify) && (self.shell.app || self.music.service != Side::Spotify.service())
+    }
+
+    fn browsing(&self) -> bool {
+        let s = &self.shell;
+        self.starting() && s.side.is_some() && s.grown() && !s.settings && !self.signing && !self.outside()
+    }
+
+    fn tabs(&mut self, p: &Parts) -> Vec<(Rect, Tab, &'static str)> {
+        let u = p.u;
+        if !self.outside() && matches!(self.music.page().kind, Kind::List(_) | Kind::Shelf | Kind::Search(_)) {
+            return vec![(rect(0.0, p.tabs.y, p.tabs.w * 0.8, p.tabs.h), Tab::Back, "")];
+        }
+        let mut names = vec![(Tab::Home, "Home"), (Tab::Library, "Libraries")];
+        if !self.music.queue.is_empty() {
+            names.push((Tab::Queue, "Queue"));
+        }
+        if self.shell.side == Some(Side::Spotify) {
+            names.push((Tab::App, "Spotify app"));
+        }
+        if self.music.ready && !self.music.signed_in && !self.outside() {
+            names.push((Tab::SignIn, "Sign in"));
+        }
+        // Five of them are a tight fit on a narrow phone.
+        let size = u * 0.034;
+        let words: Vec<f32> = names.iter().map(|n| self.p.text_width(n.1, UI, size, 600)).collect();
+        let free = p.tabs.w - u * 0.08 - words.iter().sum::<f32>();
+        let pad = (free / names.len() as f32).clamp(u * 0.01, u * 0.07);
+        let mut x = u * 0.04;
+        names.into_iter().zip(words).map(|((tab, name), w)| {
+            let q = rect(x, p.tabs.y + u * 0.018, w + pad * 0.85, u * 0.074);
+            x += w + pad;
+            (q, tab, name)
+        }).collect()
+    }
+
+    /// Everything in the list and where it is, moved by the page's scroll, and how tall it all is.
+    fn places(&self, p: &Parts) -> (Vec<(Rect, What)>, f32) {
+        let (u, l) = (p.u, p.list);
+        let page = self.music.page();
+        let mut out = Vec::new();
+        let mut y = 0.0;
+        let mut add = |h: f32, what: What| {
+            out.push((rect(0.0, l.y + y - page.scroll, l.w, h), what));
+            y += h;
+        };
+        let row = u * 0.145;
+        if page.kind == Kind::Queue {
+            (0..self.music.queue.len()).for_each(|i| add(row, What::Queued(i)));
+        } else if page.load == Load::Waiting {
+            add(u * 0.3, What::Say("Loading…".into()));
+        } else if let Load::Failed(why) = &page.load {
+            add(u * 0.2, What::Say(why.clone()));
+            add(u * 0.14, What::Retry);
+        } else if page.kind == Kind::Library && !self.music.signed_in {
+            add(u * 0.2, What::Say("Sign in to see your libraries here".into()));
+            add(u * 0.14, What::SignIn);
+        } else if page.shelves.iter().all(|s| s.items.is_empty()) {
+            add(u * 0.3, What::Say("Nothing here".into()));
+        } else {
+            let whole = matches!(page.kind, Kind::List(_) | Kind::Shelf | Kind::Library);
+            for (n, s) in page.shelves.iter().enumerate().filter(|s| !s.1.items.is_empty()) {
+                let lists = s.items.iter().all(|i| i.id.is_empty());
+                let few = !whole && !lists && s.items.len() > FEW;
+                if !s.title.is_empty() {
+                    add(u * 0.12, What::Heading(n, few));
+                }
+                if lists && !whole {
+                    add(card(u).1, What::Strip(n));
+                } else {
+                    (0..if few { FEW } else { s.items.len() }).for_each(|i| add(row, What::Song(n, i)));
+                }
+            }
+        }
+        (out, y + u * 0.04)
+    }
+
+    fn widest(&self, p: &Parts, strip: usize) -> f32 {
+        let n = self.music.page().shelves.get(strip).map_or(0, |s| s.items.len()) as f32;
+        (n * card(p.u).0 + p.u * 0.06 - p.list.w).max(0.0)
+    }
+
+    fn scroll(&mut self, p: &Parts, strip: Option<usize>, by: f32) {
+        match strip {
+            Some(n) => {
+                let most = self.widest(p, n);
+                let x = self.browse.across.entry(n).or_default();
+                *x = (*x + by).clamp(0.0, most);
+            }
+            None => {
+                let most = (self.places(p).1 - p.list.h).max(0.0);
+                let page = self.music.page_mut();
+                page.scroll = (page.scroll + by).clamp(0.0, most);
+            }
+        }
+    }
+
+    // ---- fingers ----
+
+    /// A finger comes down. Returns whether it stopped the list, and so is no touch on a song.
+    pub fn press(&mut self, x: f32, y: f32) -> bool {
+        if self.starting() && self.shell.settings {
+            return self.press_sheet(x, y);
+        }
+        self.browse.hold = None;
+        let moved = std::mem::take(&mut self.browse.speed) != 0.0;
+        if self.browsing() {
+            let p = self.parts(&self.room());
+            if p.list.has(x, y) {
+                let strip = self.places(&p).0.into_iter().find_map(|(r, w)| match w {
+                    What::Strip(n) if r.has(x, y) => Some(n),
+                    _ => None,
+                });
+                self.browse.hold = Some(Hold { x, y, strip, sideways: None });
+                return moved;
+            }
+        }
+        false
+    }
+    /// Returns whether the finger moves the list.
+    pub fn drag(&mut self, x: f32, y: f32) -> bool {
+        if self.starting() && self.shell.settings {
+            return self.drag_sheet(x, y);
+        }
+        if !self.browsing() {
+            self.browse.hold = None;
+        }
+        let Some(h) = &mut self.browse.hold else { return false };
+        let (dx, dy) = (h.x - x, h.y - y);
+        let sideways = *h.sideways.get_or_insert(h.strip.is_some() && dx.abs() > dy.abs());
+        (h.x, h.y) = (x, y);
+        let strip = h.strip.filter(|_| sideways);
+        let p = self.parts(&self.room());
+        self.scroll(&p, strip, if sideways { dx } else { dy });
+        true
+    }
+    /// The finger leaves at this speed, in pixels a second.
+    pub fn release(&mut self, vx: f32, vy: f32) {
+        self.release_sheet(vy);
+        if let Some(Hold { strip, sideways: Some(s), .. }) = self.browse.hold.take() {
+            self.browse.speed = if s { -vx } else { -vy };
+            self.browse.strip = strip.filter(|_| s);
+        }
+    }
+
+    // ---- drawing ----
+
+    pub(super) fn cut(&mut self, s: &str, size: f32, weight: i32, room: f32) -> String {
+        if self.p.text_width(s, UI, size, weight) <= room {
+            return s.to_string();
+        }
+        let key = (s.to_string(), (size * 4.0) as u32 * 1000 + weight as u32, room as u32);
+        if let Some(c) = self.browse.cut.get(&key) {
+            return c.clone();
+        }
+        let letters: Vec<char> = s.chars().collect();
+        let (mut fits, mut not) = (0, letters.len());
+        let short = |n: usize| letters[..n].iter().collect::<String>().trim_end().to_string() + "…";
+        while not - fits > 1 {
+            let n = (fits + not) / 2;
+            if self.p.text_width(&short(n), UI, size, weight) <= room { fits = n } else { not = n }
+        }
+        if self.browse.cut.len() > 800 {
+            self.browse.cut.clear();
+        }
+        self.browse.cut.insert(key, short(fits));
+        short(fits)
+    }
+
+    fn picture(&mut self, url: &str, r: Rect, radius: f32, a: f32) {
+        self.p.fill(r, radius, Rgb::WHITE, 0.08 * a);
+        if let Some((id, _)) = self.thumbs.get(url, SMALL) {
+            self.p.picture(id, r, radius, a);
+        }
+    }
+
+    fn words(&mut self, i: &Item, x: f32, mid: f32, w: f32, u: f32, on: bool, a: f32) {
+        let title = self.cut(&i.title, u * 0.039, 600, w);
+        let y = if i.artist.is_empty() { mid } else { mid - u * 0.026 };
+        self.label(&title, x, y, u * 0.039, 600, Align::Left, if on { self.palette.lyric } else { Rgb::WHITE }, a);
+        if !i.artist.is_empty() {
+            let artist = self.cut(&i.artist, u * 0.032, 400, w);
+            self.label(&artist, x, mid + u * 0.029, u * 0.032, 400, Align::Left, Rgb::WHITE, 0.62 * a);
+        }
+    }
+
+    fn row(&mut self, i: &Item, q: Rect, u: f32, on: bool, a: f32) {
+        let (n, mid) = (u * 0.115, q.y + q.h / 2.0);
+        self.picture(&i.art, rect(u * 0.05, mid - n / 2.0, n, n), u * 0.014, a);
+        let x = u * 0.2;
+        let mut end = q.w - u * 0.05;
+        if i.duration > 0.0 {
+            self.label(&super::clock(i.duration), end, mid, u * 0.03, 400, Align::Right, Rgb::WHITE, 0.5 * a);
+            end -= u * 0.11;
+        }
+        self.words(i, x, mid, end - x, u, on, a);
+    }
+
+    /// Returns whether it still moves.
+    pub(super) fn draw_browse(&mut self, r: &Room, a: f32) -> bool {
+        let p = self.parts(r);
+        let (u, white) = (p.u, Rgb::WHITE);
+        let dt = self.browse.last.elapsed().as_secs_f32().min(0.05);
+        self.browse.last = Instant::now();
+        let speed = self.browse.speed;
+        if speed != 0.0 {
+            self.scroll(&p, self.browse.strip, speed * dt);
+            let slower = speed * (-DRAG * dt).exp();
+            self.browse.speed = if slower.abs() < REST { 0.0 } else { slower };
+        }
+        // A page that became shorter pulls its end back into view.
+        self.scroll(&p, None, 0.0);
+
+        if !self.outside() {
+            self.p.fill(p.field, p.field.h / 2.0, white, 0.1 * a);
+            let query = if let Kind::Search(q) = &self.music.page().kind { Some(q.clone()) } else { None };
+            let (text, shade) = match query {
+                Some(q) => (q, 1.0),
+                None => (format!("Search {}", self.music.service.name()), 0.6),
+            };
+            let (mid, d) = (p.field.y + p.field.h / 2.0, u * 0.016);
+            let x = p.field.x + u * 0.055;
+            self.p.ring(x, mid - d * 0.25, d, u * 0.006, white, 0.7 * a);
+            self.p.line((x + d * 0.75, mid + d * 0.5), (x + d * 1.5, mid + d * 1.25), u * 0.006, white, 0.7 * a);
+            let text = self.cut(&text, u * 0.038, 400, p.field.w - u * 0.15);
+            self.label(&text, p.field.x + u * 0.1, mid, u * 0.038, 400, Align::Left, white, shade * a);
+        }
+        let kind = self.music.page().kind.clone();
+        for (q, tab, name) in self.tabs(&p) {
+            let mid = q.y + q.h / 2.0;
+            if tab == Tab::Back {
+                let (x, d) = (u * 0.07, u * 0.02);
+                self.p.line((x, mid), (x + d, mid - d), u * 0.007, white, 0.9 * a);
+                self.p.line((x, mid), (x + d, mid + d), u * 0.007, white, 0.9 * a);
+                let page = self.music.page();
+                let title = if page.title.is_empty() { "Back".to_string() } else { page.title.clone() };
+                let title = self.cut(&title, u * 0.046, 700, p.tabs.w - u * 0.19);
+                self.label(&title, u * 0.14, mid, u * 0.046, 700, Align::Left, white, a);
+                continue;
+            }
+            let on = match tab {
+                Tab::App => self.outside(),
+                _ if self.outside() => false,
+                Tab::Home => kind == Kind::Home,
+                Tab::Library => kind == Kind::Library,
+                Tab::Queue => kind == Kind::Queue,
+                _ => false,
+            };
+            if on {
+                self.p.fill(q, q.h / 2.0, white, 0.14 * a);
+            }
+            let c = if tab == Tab::SignIn { self.palette.lyric } else { white };
+            self.label(name, q.x + q.w / 2.0, mid, u * 0.034, 600, Align::Center, c, if on || tab == Tab::SignIn { a } else { 0.65 * a });
+        }
+        if self.outside() {
+            return false;
+        }
+
+        self.p.clip(p.list);
+        let playing = self.music.song().map(|s| s.id.clone()).unwrap_or_default();
+        let (low, high) = (p.list.y, p.list.y + p.list.h);
+        for (q, what) in self.places(&p).0 {
+            if q.y > high || q.y + q.h < low {
+                continue;
+            }
+            let mid = q.y + q.h / 2.0;
+            match what {
+                What::Heading(n, more) => {
+                    let title = self.music.page().shelves[n].title.clone();
+                    let title = self.cut(&title, u * 0.046, 700, q.w - u * if more { 0.33 } else { 0.1 });
+                    self.label(&title, u * 0.05, mid + u * 0.01, u * 0.046, 700, Align::Left, white, a);
+                    if more {
+                        self.label("Show all", q.w - u * 0.05, mid + u * 0.01, u * 0.034, 600, Align::Right, self.palette.lyric, a);
+                    }
+                }
+                What::Song(n, i) => {
+                    let item = self.music.page().shelves[n].items[i].clone();
+                    self.row(&item, q, u, !item.id.is_empty() && item.id == playing, a);
+                }
+                What::Queued(i) => {
+                    let item = self.music.queue[i].clone();
+                    self.row(&item, q, u, i == self.music.at, a);
+                }
+                What::Strip(n) => {
+                    let (step, x0) = (card(u).0, u * 0.05 - self.browse.across.get(&n).copied().unwrap_or(0.0));
+                    for i in 0..self.music.page().shelves[n].items.len() {
+                        let x = x0 + step * i as f32;
+                        if x + step < 0.0 || x > q.w {
+                            continue;
+                        }
+                        let item = self.music.page().shelves[n].items[i].clone();
+                        let w = step - u * 0.03;
+                        self.picture(&item.art, rect(x, q.y, w, w), u * 0.02, a);
+                        self.words(&item, x, q.y + w + u * 0.07, w, u, false, a);
+                    }
+                }
+                What::Say(s) => {
+                    let s = self.cut(&s, u * 0.038, 400, q.w - u * 0.1);
+                    self.label(&s, q.w / 2.0, mid, u * 0.038, 400, Align::Center, white, 0.7 * a);
+                }
+                What::Retry | What::SignIn => {
+                    let label = if what == What::Retry { "Try again" } else { "Sign in" };
+                    self.button(rect(q.w / 2.0 - u * 0.2, q.y, u * 0.4, u * 0.115), label, true);
+                }
+            }
+        }
+        self.p.unclip();
+
+        if let Some(q) = p.note {
+            let s = self.cut(&self.music.note.clone(), u * 0.032, 500, q.w - u * 0.1);
+            self.label(&s, q.w / 2.0, q.y + q.h / 2.0, u * 0.032, 500, Align::Center, self.palette.lyric, a);
+        }
+        if let (Some(q), Some(song)) = (p.mini, self.music.song().cloned()) {
+            self.p.fill(q, 0.0, white, 0.06 * a);
+            let part = self.music.position() / self.music.length().max(1.0);
+            self.p.fill(rect(0.0, q.y, q.w * part.clamp(0.0, 1.0), u * 0.006), 0.0, self.palette.lyric, a);
+            let (n, mid) = (u * 0.105, q.y + q.h / 2.0);
+            self.picture(&song.art, rect(u * 0.05, mid - n / 2.0, n, n), u * 0.014, a);
+            let (toggle, next) = mini_buttons(q, u);
+            self.words(&song, u * 0.19, mid, toggle.x - u * 0.2, u, false, a);
+            let icon = if self.music.playing { Icon::Pause } else { Icon::Play };
+            self.p.icon(icon, toggle.x + toggle.w / 2.0, mid, u * 0.027, white, a);
+            self.p.icon(Icon::Next, next.x + next.w / 2.0, mid, u * 0.024, white, 0.85 * a);
+        }
+        self.browse.speed != 0.0
+    }
+
+    // ---- touches ----
+
+    pub(super) fn tap_browse(&mut self, r: &Room, x: f32, y: f32) -> Tap {
+        let p = self.parts(r);
+        if let Some((_, tab, _)) = self.tabs(&p).into_iter().find(|t| t.0.has(x, y)) {
+            return self.choose(tab);
+        }
+        if self.outside() {
+            return self.tap_app(r, x, y);
+        }
+        if p.field.has(x, y) {
+            return Tap::Type;
+        }
+        if let Some(q) = p.mini.filter(|q| q.has(x, y)) {
+            let (toggle, next) = mini_buttons(q, p.u);
+            if toggle.has(x, y) {
+                self.music.command(crate::media::Command::Toggle);
+            } else if next.has(x, y) {
+                self.music.command(crate::media::Command::Next);
+            } else {
+                return Tap::ShowPlayer;
+            }
+            return Tap::Nothing;
+        }
+        if !p.list.has(x, y) {
+            return Tap::Nothing;
+        }
+        let Some((q, what)) = self.places(&p).0.into_iter().find(|q| q.0.has(x, y)) else { return Tap::Nothing };
+        match what {
+            What::Heading(n, true) => {
+                self.browse.rest();
+                self.music.open_shelf(n);
+            }
+            What::Song(n, i) => return self.pick(n, i),
+            What::Strip(n) => {
+                let from = x - p.u * 0.05 + self.browse.across.get(&n).copied().unwrap_or(0.0);
+                let i = (from / card(p.u).0).floor();
+                if i >= 0.0 && (i as usize) < self.music.page().shelves[n].items.len() {
+                    return self.pick(n, i as usize);
+                }
+            }
+            What::Queued(i) => {
+                self.music.play_queued(i);
+                return Tap::ShowPlayer;
+            }
+            What::Retry => self.music.fetch(),
+            What::SignIn if (x - q.w / 2.0).abs() < p.u * 0.2 => return Tap::SignIn,
+            _ => {}
+        }
+        Tap::Nothing
+    }
+
+    /// Plays a song, or opens a list.
+    fn pick(&mut self, shelf: usize, i: usize) -> Tap {
+        let page = self.music.page();
+        let items = &page.shelves[shelf].items;
+        let item = items[i].clone();
+        if item.id.is_empty() {
+            self.browse.rest();
+            self.music.open(Kind::List(item.list));
+            return Tap::Nothing;
+        }
+        if self.music.service == crate::config::Service::Spotify && self.music.ready && !self.music.signed_in {
+            self.music.note = "Sign in to Spotify to play songs".into();
+            return Tap::Nothing;
+        }
+        if matches!(page.kind, Kind::List(_) | Kind::Shelf) {
+            let items = items.clone();
+            self.music.play_list(&items, &item.id);
+        } else {
+            self.music.play_song(item);
+        }
+        Tap::ShowPlayer
+    }
+
+    fn choose(&mut self, tab: Tab) -> Tap {
+        self.browse.rest();
+        let kind = match tab {
+            Tab::App => {
+                self.shell.app = true;
+                return Tap::Nothing;
+            }
+            Tab::SignIn => return Tap::SignIn,
+            Tab::Back => {
+                self.music.back();
+                return Tap::Nothing;
+            }
+            Tab::Home => Kind::Home,
+            Tab::Library => Kind::Library,
+            Tab::Queue => Kind::Queue,
+        };
+        let was_app = std::mem::take(&mut self.shell.app);
+        let side = self.shell.side.unwrap_or(Side::YouTubeMusic);
+        if self.music.service != side.service() {
+            self.take_over(side);
+            return side.start();
+        }
+        if !was_app || self.music.page().kind != kind {
+            self.music.open(kind);
+        }
+        Tap::Nothing
+    }
+
+    /// Lets this side's service play from here on.
+    pub(super) fn take_over(&mut self, side: Side) {
+        if self.music.service != side.service() {
+            self.music.clear(side.service());
+            self.browse.rest();
+        }
+    }
+
+    pub fn search_for(&mut self, text: &str) {
+        let text = text.trim();
+        if !text.is_empty() {
+            self.browse.rest();
+            self.music.open(Kind::Search(text.into()));
+        }
+    }
+
+    /// Hands the built-in player's song to the lyrics and cover search.
+    pub(super) fn follow_music(&mut self) {
+        if self.access != Access::Own {
+            return;
+        }
+        let (Some(t), Some(art)) = (self.music.track(), self.music.song().map(|s| s.art.clone())) else { return };
+        let same = t.title == self.track.title && t.artist == self.track.artist;
+        if !same || t.duration > 1.0 && (t.duration - self.track.duration).abs() > 1.5 {
+            self.set_track(t.clone(), None);
+        }
+        if self.small.is_none() {
+            if let Some(c) = self.thumbs.get(&art, crate::thumbs::LARGE).map(|c| c.1.clone()) {
+                self.set_track(Track { duration: self.track.duration, ..t }, Some(c));
+            }
+        }
+    }
+}
+use crate::lyrics::Track;
+
+fn mini_buttons(q: Rect, u: f32) -> (Rect, Rect) {
+    let one = |x: f32| rect(x, q.y, u * 0.13, q.h);
+    (one(q.w - u * 0.28), one(q.w - u * 0.15))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{SCREENS, player};
+    use super::*;
+    use crate::config::Service;
+    use serde_json::json;
+
+    fn open(w: f32, h: f32) -> Player {
+        let mut p = player();
+        p.size = (w, h);
+        p.access = Access::Nothing;
+        p.shell.stay(Side::YouTubeMusic);
+        p.music.receive(r#"{"type":"ready","signed_in":false}"#);
+        let n = p.music.take_messages().iter().find(|m| m["do"] == "get").unwrap()["n"].clone();
+        let song = |i: usize| json!({"id": format!("s{i}"), "title": format!("Song {i}"), "artist": "Someone", "duration": 200});
+        let list = |i: usize| json!({"list": format!("VL{i}"), "title": format!("List {i}")});
+        let shelves = json!([
+            {"title": "Songs", "items": (0..20).map(song).collect::<Vec<_>>()},
+            {"title": "Lists", "items": (0..20).map(list).collect::<Vec<_>>()},
+            {"title": "More", "items": (20..40).map(song).collect::<Vec<_>>()},
+        ]);
+        p.music.receive(&json!({"type": "page", "n": n, "page": {"shelves": shelves}}).to_string());
+        p
+    }
+    fn find(p: &Player, want: What) -> (f32, f32) {
+        let q = p.places(&p.parts(&p.room())).0.into_iter().find(|q| q.1 == want).unwrap().0;
+        (q.x + p.parts(&p.room()).u * 0.1, q.y + q.h / 2.0)
+    }
+
+    #[test]
+    fn everything_fits_and_leaves_room_for_songs() {
+        for (w, h) in SCREENS {
+            let mut p = open(w, h);
+            p.music.play_song(Item { id: "a".into(), title: "A".into(), ..Item::default() });
+            p.music.note = "Something".into();
+            let q = p.parts(&p.room());
+            assert!(q.list.h > q.u * 0.29, "only {} for songs on {w}x{h}", q.list.h);
+            for side in [Side::YouTubeMusic, Side::Spotify] {
+                p.shell.stay(side);
+                p.music.service = side.service();
+                let tabs = p.tabs(&q);
+                assert!(tabs.windows(2).all(|t| t[0].0.x + t[0].0.w <= t[1].0.x + 0.5));
+                assert!(tabs.iter().all(|t| t.0.x + t.0.w <= w), "tabs leave the screen on {w}x{h}");
+            }
+            p.frame(w, h, 0.0, false);
+        }
+    }
+
+    #[test]
+    fn a_touched_song_plays_and_opens_the_player() {
+        for (w, h) in SCREENS {
+            let mut p = open(w, h);
+            let (x, y) = find(&p, What::Song(0, 0));
+            assert_eq!(p.tap(x, y), Tap::ShowPlayer);
+            assert_eq!(p.music.song().unwrap().id, "s0");
+        }
+    }
+
+    #[test]
+    fn a_list_opens_and_the_back_button_returns() {
+        let mut p = open(1080.0, 2400.0);
+        let (x, y) = find(&p, What::Strip(1));
+        assert_eq!(p.tap(x, y), Tap::Nothing);
+        assert_eq!(p.music.page().kind, Kind::List("VL0".into()));
+        assert_eq!(p.back(), Tap::Nothing);
+        assert_eq!(p.music.page().kind, Kind::Home);
+        let (_, y) = find(&p, What::Heading(0, true));
+        p.tap(1000.0, y);
+        assert_eq!((p.music.page().kind.clone(), p.music.page().shelves[0].items.len()), (Kind::Shelf, 20));
+        // A song from a full list is followed by the rest of that list.
+        let (x, y) = find(&p, What::Song(0, 1));
+        p.tap(x, y);
+        assert_eq!((p.music.queue.len(), p.music.at), (20, 1));
+    }
+
+    #[test]
+    fn fingers_move_the_list_and_never_past_its_ends() {
+        let mut p = open(1080.0, 2400.0);
+        assert!(!p.press(500.0, 1500.0));
+        assert!(p.drag(500.0, 1000.0));
+        assert!(p.music.page().scroll > 0.0);
+        for _ in 0..40 {
+            p.drag(500.0, 1500.0);
+            p.press(500.0, 1500.0);
+            p.drag(500.0, 500.0);
+        }
+        let q = p.parts(&p.room());
+        assert_eq!(p.music.page().scroll, p.places(&q).1 - q.list.h);
+        p.release(0.0, 3000.0);
+        assert!(p.press(500.0, 1500.0), "a finger on a moving list only stops it");
+        p.press(500.0, 1500.0);
+        p.drag(500.0, 9000.0);
+        assert_eq!(p.music.page().scroll, 0.0);
+        let (x, y) = find(&p, What::Strip(1));
+        p.press(x + 500.0, y);
+        p.drag(x, y + 5.0);
+        assert!(p.browse.across[&1] > 400.0 && p.music.page().scroll == 0.0);
+        // Outside the list nothing moves.
+        p.press(500.0, 20.0);
+        assert!(!p.drag(500.0, 400.0));
+    }
+
+    #[test]
+    fn spotify_plays_here_or_in_its_app() {
+        let (w, h) = SCREENS[0];
+        let mut p = open(w, h);
+        p.shell.close();
+        assert_eq!(p.tap(w / 2.0, h * 0.8), Tap::StartSpotify);
+        assert!(p.music.service == Service::Spotify && !p.outside());
+        p.shell.stay(Side::Spotify);
+        assert_eq!(p.choose(Tab::App), Tap::Nothing);
+        assert!(p.outside());
+        assert_eq!(p.choose(Tab::Home), Tap::Nothing);
+        assert!(!p.outside());
+        // Coming back from Spotify's app while YouTube Music is the one that plays here.
+        p.music.clear(Service::YouTubeMusic);
+        assert!(p.outside());
+        assert_eq!(p.choose(Tab::Home), Tap::StartSpotify);
+        assert!(p.music.service == Service::Spotify);
+    }
+
+    #[test]
+    fn the_song_reaches_the_lyrics() {
+        let mut p = open(1080.0, 2400.0);
+        p.music.play_song(Item { id: "a".into(), title: "!".into(), artist: "!".into(), duration: 100.0, ..Item::default() });
+        p.set_access(Access::Own);
+        p.follow_music();
+        assert_eq!((p.track.title.as_str(), p.track.duration), ("!", 100.0));
+        let turn = p.turn;
+        p.follow_music();
+        assert_eq!(p.turn, turn);
+        // Its buttons work without Android's help.
+        let l = super::super::layout(1080.0, 2400.0);
+        assert_eq!(p.tap(l.next.x + 5.0, l.next.y + 5.0), Tap::Nothing);
+        assert_eq!(p.tap(l.source.x + 5.0, l.source.y + 5.0), Tap::Browse);
+    }
+
+    #[test]
+    fn long_titles_are_cut_to_fit() {
+        let mut p = open(1080.0, 2400.0);
+        let s = p.cut("A very long title that goes on and on", 40.0, 600, 300.0);
+        assert!(s.ends_with('…') && p.p.text_width(&s, UI, 40.0, 600) <= 300.0 && s.chars().count() > 5);
+        assert_eq!(p.cut("Short", 40.0, 600, 300.0), "Short");
+    }
+}

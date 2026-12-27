@@ -1,4 +1,4 @@
-//! nightrust's setup: an animated window around the silent Inno Setup installer.
+//! NightRust's setup: an animated window around the silent Inno Setup installer.
 //!
 //! `--preview` plays the whole animation without installing. `--shot <out.bmp> <seconds>...` draws moments
 //! of it into one picture. Arguments starting with `/` go to the inner installer, so `/VERYSILENT` works.
@@ -118,7 +118,7 @@ fn pick_folder(owner: HWND, from: &Path) -> mpsc::Receiver<Option<PathBuf>> {
                 CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
                 let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
                 d.SetOptions(d.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
-                d.SetTitle(w!("Choose where to install nightrust"))?;
+                d.SetTitle(w!("Choose where to install NightRust"))?;
                 d.SetOkButtonLabel(w!("Install here"))?;
                 if let Some(f) = &from {
                     let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(f.as_ptr()), None)?;
@@ -165,7 +165,7 @@ fn window(preview: bool) -> Result<(), Box<dyn Error>> {
 
         let mut painter = Painter::new()?;
         let moon = Moon::new(&painter)?;
-        let title = if preview { w!("nightrust setup (preview)") } else { w!("nightrust setup") };
+        let title = if preview { w!("NightRust setup (preview)") } else { w!("NightRust setup") };
         let (x, y) = (r.left + (rw as i32 - pw) / 2, r.top + (rh as i32 - ph) / 2);
         let style = WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX;
         let hwnd = CreateWindowExW(WS_EX_APPWINDOW, class, title, style, x, y, pw, ph, None, None, Some(module), None)?;
@@ -333,7 +333,7 @@ fn main() {
     if let Err(e) = window(preview) {
         if BUSY.get() || preview {
             let text = wide(&format!("The setup animation stopped: {e}"));
-            unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("nightrust setup"), MB_ICONINFORMATION) };
+            unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("NightRust setup"), MB_ICONINFORMATION) };
         } else {
             // No usable graphics: the ordinary installer still works.
             std::process::exit(install::plain(&[]));

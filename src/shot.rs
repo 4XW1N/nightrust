@@ -1,5 +1,6 @@
 //! `nightrust --shot <what> <seconds> <out.bmp> [lyricsfile.json [style]]`: renders one frame without
-//! opening a window. `what` is a style name, `night`, `desktop`, `player:<image>` or `panel`.
+//! opening a window. `what` is a style name, `night`, `desktop`, `player:<image>`, `panel` or
+//! `library:<items.json>`, whose songs and lists are shown as a search with the first song playing.
 use crate::config::{Config, Palette, Rgb, Style};
 use crate::lyrics::{Song, Status};
 use crate::painter::{Painter, rect};
@@ -26,7 +27,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut cfg = Config::default();
     let pal = cfg.palette();
     let k = 1.5;
-    let (w, h) = if what == "panel" { (panel::W * k, 1330.0 * k) } else { (1920.0, 1080.0) };
+    let (w, h) = if what == "panel" { (panel::W * k, 1480.0 * k) } else if what.starts_with("library:") { (1200.0 * k, 760.0 * k) } else { (1920.0, 1080.0) };
     let target = p.offscreen(w as u32, h as u32)?;
     let night = View {
         cx: w / 2.0, cy: h * scene::NIGHT_LYRICS, w, h: h * 0.8, size: h * 0.085, alpha: 1.0, icons: true, shadow: false,
@@ -44,6 +45,9 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         p.clip(rect(0.0, 0.0, w, h * scene::PLAYER_LYRICS_END));
         styles::draw(style.unwrap_or(cfg.style), &mut p, &song, t, scene::player_view(w, h, 1.0, true, 1.0), pal);
         p.unclip();
+        p.end()?;
+    } else if let Some(path) = what.strip_prefix("library:") {
+        library(&mut p, &target, w / k, h / k, k, t, pal, path, &song)?;
     } else {
         p.begin(&target);
         match what.as_str() {
@@ -72,8 +76,8 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                 styles::draw(style, &mut p, &song, t, night, pal);
             }
         }
+        p.end()?;
     }
-    p.end()?;
     let px = p.read(&target)?;
     let mut f = Vec::with_capacity(px.len() + 54);
     f.extend(b"BM");
@@ -88,5 +92,37 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     f.extend([0; 24]);
     f.extend(px);
     std::fs::write(out, f)?;
+    Ok(())
+}
+
+/// The pointer rests on the second song, so the picture shows that too.
+#[allow(clippy::too_many_arguments)]
+fn library(
+    p: &mut Painter, target: &windows::Win32::Graphics::Direct2D::ID2D1Bitmap1, w: f32, h: f32, k: f32, t: f32, pal: Palette,
+    path: &str, song: &Song,
+) -> Result<(), Box<dyn Error>> {
+    use crate::library::{Library, Thumbs, sung};
+    use crate::music::{Kind, Load, Player, Shelf};
+    let shelves: Vec<Shelf> = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+    let mut m = Player::new(0.7);
+    (m.ready, m.playing) = (true, true);
+    let first = shelves.first().and_then(|s| s.items.first()).cloned().ok_or("no songs in file")?;
+    m.play_list(&shelves[0].items, &first.id);
+    let state = serde_json::json!({ "type": "state", "state": 1, "id": first.id, "at": t, "length": first.duration });
+    m.receive(&state.to_string());
+    m.note.clear();
+    let page = m.page_mut();
+    (page.kind, page.load, page.shelves) = (Kind::Search("night".into()), Load::Done, shelves);
+    let (mut l, mut thumbs) = (Library::default(), Thumbs::new());
+    l.sung = sung(&song.lines);
+    (l.input.x, l.input.y) = (400.0, 184.0);
+    // Covers arrive while drawing.
+    for _ in 0..40 {
+        thumbs.arrive(p);
+        p.begin(target);
+        l.draw(p, k, w, h, pal, &mut m, &mut thumbs, false);
+        p.end()?;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     Ok(())
 }
