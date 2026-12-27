@@ -337,6 +337,9 @@ impl Player {
                 }
             }
             Message::State { state, id, at, length } => {
+                if state == 1 && at > 0.0 {
+                    crate::web::played();
+                }
                 // Reports about the song before the current one are out of date.
                 if self.song().is_none_or(|s| s.id != id) {
                     return;

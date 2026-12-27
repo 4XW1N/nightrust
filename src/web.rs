@@ -66,6 +66,9 @@ thread_local! {
     static VIEW: RefCell<Option<View>> = const { RefCell::new(None) };
     static OPENING: Cell<bool> = const { Cell::new(false) };
     static CHOSEN: Cell<Service> = const { Cell::new(Service::YouTubeMusic) };
+    static SHOWN: Cell<bool> = const { Cell::new(false) };
+    /// Whether the YouTube Music page has played something since it was loaded.
+    static PLAYED: Cell<bool> = const { Cell::new(false) };
     static SIGNING_IN: Cell<bool> = const { Cell::new(false) };
     static LATER: RefCell<Vec<(usize, Box<dyn FnOnce()>)>> = const { RefCell::new(Vec::new()) };
 }
@@ -296,6 +299,8 @@ fn leads_home(url: &str) -> bool {
 /// (Re)loads the hidden page. The site's service worker would answer in its place, so it is bypassed.
 pub fn load_page() {
     SIGNING_IN.set(false);
+    PLAYED.set(false);
+    apply_visible();
     view(|_, w| unsafe {
         w.CallDevToolsProtocolMethod(w!("Network.enable"), w!("{}"), None)?;
         let ready = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| {
@@ -461,6 +466,21 @@ pub fn fit(r: RECT) {
 
 /// While hidden nothing is drawn and the engine gives memory back; the music keeps playing.
 pub fn set_visible(on: bool) {
+    SHOWN.set(on);
+    apply_visible();
+}
+
+/// The first song plays: from here on the YouTube Music page can do without being visible.
+pub fn played() {
+    if !PLAYED.replace(true) {
+        apply_visible();
+    }
+}
+
+fn apply_visible() {
+    // The engine loads no sound in a page that was hidden all along. Until the first song plays the
+    // page counts as visible, though the library covers it.
+    let on = SHOWN.get() || (CHOSEN.get() == Service::YouTubeMusic && !PLAYED.get());
     view(|c, w| unsafe {
         c.SetIsVisible(on)?;
         let level = if on { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW };
