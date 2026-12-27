@@ -18,6 +18,22 @@ impl Rgb {
         let k = k.clamp(0.0, 1.0);
         Rgb(self.0 + (o.0 - self.0) * k, self.1 + (o.1 - self.1) * k, self.2 + (o.2 - self.2) * k)
     }
+    /// Hue in degrees and saturation, whatever the brightness.
+    fn hue_sat(self) -> (f32, f32) {
+        let Rgb(r, g, b) = self;
+        let (max, d) = (r.max(g).max(b), r.max(g).max(b) - r.min(g).min(b));
+        if d <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let h = if max == r {
+            ((g - b) / d).rem_euclid(6.0)
+        } else if max == g {
+            (b - r) / d + 2.0
+        } else {
+            (r - g) / d + 4.0
+        };
+        (h * 60.0, d / max)
+    }
     pub fn hsv(h: f32, s: f32, v: f32) -> Rgb {
         let f = |n: f32| {
             let k = (n + h / 60.0) % 6.0;
@@ -47,9 +63,10 @@ impl Palette {
     }
 
     /// Picks the most vivid hue of the cover, plus a second one if there is a clear runner-up.
-    /// `px` is BGRA. Returns None for (nearly) greyscale covers.
-    pub fn from_cover(px: &[u8]) -> Option<Palette> {
+    /// `px` is BGRA. (Nearly) greyscale covers give soft whites.
+    pub fn from_cover(px: &[u8]) -> Palette {
         let mut bins = [0f32; 24];
+        let mut sums = [Rgb::BLACK; 24];
         for c in px.chunks_exact(4).step_by(7) {
             let (b, g, r) = (c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
             let (max, min) = (r.max(g).max(b), r.min(g).min(b));
@@ -64,11 +81,19 @@ impl Palette {
             } else {
                 (r - g) / d + 4.0
             };
-            bins[((h * 4.0) as usize).min(23)] += d * d;
+            let i = ((h * 4.0) as usize).min(23);
+            bins[i] += d * d;
+            let c = &mut sums[i];
+            *c = Rgb(c.0 + r * d * d, c.1 + g * d * d, c.2 + b * d * d);
         }
         let total: f32 = bins.iter().sum();
         if total < 0.002 * (px.len() / 28) as f32 {
-            return None;
+            return Palette {
+                lyric: Rgb(0.93, 0.93, 0.94),
+                accent: Rgb(0.52, 0.52, 0.54),
+                glow_a: Rgb(0.92, 0.92, 0.95),
+                glow_b: Rgb(0.58, 0.58, 0.62),
+            };
         }
         let best = |skip: Option<usize>| {
             (0..24usize)
@@ -78,14 +103,15 @@ impl Palette {
         };
         let a = best(None);
         let b = best(Some(a));
-        let hue = |i: usize| i as f32 * 15.0 + 7.5;
-        let second = if bins[b] > bins[a] * 0.25 { hue(b) } else { (hue(a) + 345.0) % 360.0 };
-        Some(Palette {
-            lyric: Rgb::hsv(hue(a), 0.38, 0.97),
-            accent: Rgb::hsv(hue(a), 0.82, 0.72),
-            glow_a: Rgb::hsv(hue(a), 0.80, 1.0),
-            glow_b: Rgb::hsv(second, 0.88, 0.90),
-        })
+        // The cover's own hue and strength, only made bright enough to glow.
+        let (h, s) = sums[a].hue_sat();
+        let (h2, s2) = if bins[b] > bins[a] * 0.25 { sums[b].hue_sat() } else { ((h + 345.0) % 360.0, s) };
+        Palette {
+            lyric: Rgb::hsv(h, (s * 0.5).clamp(0.15, 0.38), 0.97),
+            accent: Rgb::hsv(h, s.clamp(0.3, 0.82), 0.72),
+            glow_a: Rgb::hsv(h, s.clamp(0.35, 0.9), 1.0),
+            glow_b: Rgb::hsv(h2, s2.clamp(0.4, 0.9), 0.9),
+        }
     }
 }
 
@@ -110,9 +136,10 @@ pub const FONTS: [(&str, &str); 6] = [
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Style {
+    // The removed Slot machine style may still be in a saved config; without this it would not load.
+    #[serde(alias = "Slot")]
     Butter,
     Silk,
-    Slot,
     Fisheye,
     Wall,
     Constellation,
@@ -120,13 +147,12 @@ pub enum Style {
 }
 
 impl Style {
-    pub const ALL: [Style; 7] =
-        [Style::Butter, Style::Silk, Style::Slot, Style::Fisheye, Style::Wall, Style::Constellation, Style::Code];
+    pub const ALL: [Style; 6] =
+        [Style::Butter, Style::Silk, Style::Fisheye, Style::Wall, Style::Constellation, Style::Code];
     pub fn name(self) -> &'static str {
         match self {
             Style::Butter => "Butter",
             Style::Silk => "Silk",
-            Style::Slot => "Slot machine",
             Style::Fisheye => "Fisheye",
             Style::Wall => "Wall",
             Style::Constellation => "Constellation",
@@ -135,22 +161,31 @@ impl Style {
     }
 }
 
-/// Which player to follow.
+/// The music service shown in the window.
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
-pub enum Source {
-    Any,
+pub enum Service {
     Spotify,
-    /// YouTube Music lives in a browser tab, which Windows only knows by the browser's name.
     YouTubeMusic,
 }
-pub const SOURCES: [(&str, Source); 3] =
-    [("Any player", Source::Any), ("Spotify", Source::Spotify), ("YouTube Music", Source::YouTubeMusic)];
+pub const SERVICES: [(&str, Service); 2] = [("Spotify", Service::Spotify), ("YouTube Music", Service::YouTubeMusic)];
 
+impl Service {
+    pub fn home(self) -> &'static str {
+        match self {
+            Service::Spotify => "https://open.spotify.com/",
+            Service::YouTubeMusic => "https://music.youtube.com/",
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    pub source: Source,
+    pub service: Service,
+    /// Also show lyrics for music playing outside nightrust, such as in a browser.
+    pub follow_others: bool,
+    /// Run the bundled ad blocker in the built-in player.
+    pub block_ads: bool,
     pub style: Style,
     pub show_lyrics: bool,
     pub show_glow: bool,
@@ -158,8 +193,8 @@ pub struct Config {
     pub pulse: bool,
     pub icons: bool,
     pub keep_awake: bool,
-    /// Open the night screen after `idle_minutes` without input while music plays.
-    pub auto_night: bool,
+    /// Open the full-screen player after `idle_minutes` without input while music plays.
+    pub auto_player: bool,
     pub idle_minutes: u32,
     pub size: f32,
     /// Vertical position of the desktop overlay, 0 = top, 1 = bottom.
@@ -179,15 +214,17 @@ impl Default for Config {
     fn default() -> Self {
         let p = PRESETS[0].1;
         Config {
-            source: Source::Any,
+            service: Service::YouTubeMusic,
+            follow_others: true,
+            block_ads: true,
             style: Style::Butter,
             show_lyrics: true,
             show_glow: true,
-            match_album: false,
+            match_album: true,
             pulse: true,
             icons: true,
             keep_awake: true,
-            auto_night: false,
+            auto_player: true,
             idle_minutes: 5,
             size: 1.0,
             position: 0.78,
@@ -244,5 +281,29 @@ impl Config {
             glow_a: get(&self.glow_a, d[2]),
             glow_b: get(&self.glow_b, d[3]),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colours_come_from_the_cover() {
+        let cover = |b: u8, g: u8, r: u8| Palette::from_cover(&[b, g, r, 255].repeat(4096));
+        let (h, s) = cover(30, 60, 200).glow_a.hue_sat();
+        assert!((h - 10.6).abs() < 1.0 && s > 0.8, "{h} {s}");
+        // A muted cover gives a muted glow.
+        let (h, s) = cover(150, 120, 90).glow_a.hue_sat();
+        assert!((h - 210.0).abs() < 1.0 && s < 0.5, "{h} {s}");
+        for grey in [0, 128, 255] {
+            assert!(cover(grey, grey, grey).glow_a.hue_sat().1 < 0.1);
+        }
+    }
+
+    #[test]
+    fn config_with_the_removed_style_still_loads() {
+        let c: Config = serde_json::from_str(r#"{"style": "Slot", "size": 1.4}"#).unwrap();
+        assert!(c.style == Style::Butter && c.size == 1.4);
     }
 }

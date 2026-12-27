@@ -10,14 +10,16 @@ mod panel;
 mod scene;
 mod shot;
 mod styles;
+mod web;
 
 use config::{Config, Palette, Style};
 use lyrics::{DEMO_LEN, Song};
 use painter::{Painter, Surface, wide};
 use panel::{Action, Info, Panel};
 use scene::{Button, CoverArt};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use styles::View;
 use windows::Win32::Foundation::*;
@@ -46,13 +48,18 @@ const KEY_LYRICS: usize = 1;
 const KEY_NIGHT: usize = 2;
 const KEY_PLAYER: usize = 3;
 const KEY_STYLE: usize = 4;
-const CMD_SETTINGS: usize = 10;
+const CMD_OPEN: usize = 10;
 const CMD_GLOW: usize = 11;
 const CMD_QUIT: usize = 12;
-const CMD_MUSIC: usize = 13;
 
 /// The settings previews are drawn this often; every display refresh would cost several times more.
 const PANEL_FRAME: Duration = Duration::from_millis(32);
+/// With nothing playing and the mouse elsewhere the previews stand still, so a rare redraw is enough.
+const PANEL_IDLE: Duration = Duration::from_millis(250);
+/// The edge glow shows for this long after a settings change, even with nothing playing.
+const GLOW_PREVIEW: Duration = Duration::from_secs(3);
+/// Smallest useful size of the window, in logical pixels.
+const MIN_SIZE: (f32, f32) = (panel::W + 420.0, 460.0);
 const CMD_STYLE0: usize = 100;
 
 // The window procedure only records what happened; the main loop acts on it, so no handler can
@@ -65,40 +72,52 @@ enum Event {
     Click(f32, f32),
     PanelMouse(f32, f32),
     PanelButton(bool),
-    PanelClose,
+    PanelWheel(f32),
     PanelResized,
+    WindowClose,
+    WindowShown(bool),
+    Web(web::Notice),
     DisplaysChanged,
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Overlay,
+    /// The window itself, with the music player and the settings column inside it.
+    Main,
     Panel,
 }
 thread_local! {
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
-    static PANEL_HWND: RefCell<HWND> = const { RefCell::new(HWND(std::ptr::null_mut())) };
+    static MAIN_HWND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static PANEL_HWND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    /// Where the window was before a video went full screen.
+    static BEFORE_FULL: Cell<Option<WINDOWPLACEMENT>> = const { Cell::new(None) };
 }
 fn push(e: Event) {
     EVENTS.with_borrow_mut(|v| v.push(e));
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let kind = if PANEL_HWND.with_borrow(|p| *p == hwnd) { Kind::Panel } else { Kind::Overlay };
+    let kind = if PANEL_HWND.get() == hwnd {
+        Kind::Panel
+    } else if MAIN_HWND.get() == hwnd {
+        Kind::Main
+    } else {
+        Kind::Overlay
+    };
     let (x, y) = ((lp.0 & 0xffff) as i16 as f32, ((lp.0 >> 16) & 0xffff) as i16 as f32);
     unsafe {
         match msg {
-            WM_CLOSE if kind == Kind::Panel => push(Event::PanelClose),
+            WM_CLOSE if kind == Kind::Main => push(Event::WindowClose),
             WM_CLOSE => push(Event::Escape), // Alt+F4 on the night screen
             WM_HOTKEY => push(Event::Command(wp.0)),
-            WM_OPEN => push(Event::Command(CMD_SETTINGS)),
+            WM_OPEN => push(Event::Command(CMD_OPEN)),
             WM_TRAY => match lp.0 as u32 {
-                WM_LBUTTONUP => push(Event::Command(CMD_SETTINGS)),
+                WM_LBUTTONUP => push(Event::Command(CMD_OPEN)),
                 WM_RBUTTONUP => push(Event::TrayMenu),
                 _ => {}
             },
-            WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => {
-                push(if kind == Kind::Panel { Event::PanelClose } else { Event::Escape })
-            }
+            WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize && kind == Kind::Overlay => push(Event::Escape),
             WM_KEYDOWN if wp.0 == VK_SPACE.0 as usize && kind == Kind::Overlay => push(Event::Space),
             WM_LBUTTONDOWN if kind == Kind::Panel => {
                 SetCapture(hwnd);
@@ -111,17 +130,106 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_CAPTURECHANGED if kind == Kind::Panel => push(Event::PanelButton(false)),
             WM_MOUSEMOVE if kind == Kind::Panel => push(Event::PanelMouse(x, y)),
-            WM_LBUTTONDOWN => push(Event::Click(x, y)),
-            WM_DISPLAYCHANGE => push(Event::DisplaysChanged),
-            WM_DPICHANGED if kind == Kind::Panel => {
-                let r = *(lp.0 as *const RECT);
-                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER);
-                push(Event::PanelResized);
+            WM_MOUSEWHEEL if kind == Kind::Panel => push(Event::PanelWheel((wp.0 >> 16) as i16 as f32 / 120.0 * 90.0)),
+            WM_LBUTTONDOWN if kind == Kind::Overlay => push(Event::Click(x, y)),
+            WM_SIZE if kind == Kind::Main => {
+                let shown = wp.0 as u32 != SIZE_MINIMIZED;
+                if shown {
+                    layout(hwnd);
+                }
+                push(Event::WindowShown(shown));
             }
-            WM_ERASEBKGND => return LRESULT(1),
+            WM_SIZE if kind == Kind::Panel => push(Event::PanelResized),
+            WM_MOVE if kind == Kind::Main => web::moved(),
+            WM_SETFOCUS if kind == Kind::Main => web::focus(),
+            WM_GETMINMAXINFO if kind == Kind::Main => {
+                let k = GetDpiForWindow(hwnd) as f32 / 96.0;
+                let info = &mut *(lp.0 as *mut MINMAXINFO);
+                info.ptMinTrackSize = POINT { x: (MIN_SIZE.0 * k) as i32, y: (MIN_SIZE.1 * k) as i32 };
+            }
+            WM_DISPLAYCHANGE => push(Event::DisplaysChanged),
+            WM_DPICHANGED if kind == Kind::Main => {
+                let r = *(lp.0 as *const RECT);
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            WM_ERASEBKGND if kind != Kind::Main => return LRESULT(1),
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
         LRESULT(0)
+    }
+}
+
+/// The player fills the window up to the settings column, or all of it during a full-screen video.
+fn layout(hwnd: HWND) {
+    unsafe {
+        let mut c = RECT::default();
+        let _ = GetClientRect(hwnd, &mut c);
+        let full = BEFORE_FULL.get().is_some();
+        let column = if full { 0 } else { (panel::W * GetDpiForWindow(hwnd) as f32 / 96.0) as i32 };
+        let split = (c.right - column).max(0);
+        let panel = PANEL_HWND.get();
+        if !panel.is_invalid() {
+            let _ = ShowWindow(panel, if full { SW_HIDE } else { SW_SHOWNA });
+            if !full {
+                let _ = SetWindowPos(panel, None, split, 0, column, c.bottom, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        web::fit(RECT { left: 0, top: 0, right: split, bottom: c.bottom });
+    }
+}
+
+const WINDOW_STYLE_NORMAL: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHILDREN.0);
+
+fn placement(hwnd: HWND) -> Option<WINDOWPLACEMENT> {
+    let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    unsafe { GetWindowPlacement(hwnd, &mut wp) }.ok().map(|_| wp)
+}
+
+fn set_full_screen(hwnd: HWND, on: bool) {
+    unsafe {
+        if on && BEFORE_FULL.get().is_none() {
+            let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
+            let Some(wp) = placement(hwnd).filter(|_| known) else { return };
+            BEFORE_FULL.set(Some(wp));
+            SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN).0 as isize);
+            let r = mi.rcMonitor;
+            let _ = SetWindowPos(hwnd, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED);
+        } else if !on && let Some(wp) = BEFORE_FULL.take() {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, (WINDOW_STYLE_NORMAL | WS_VISIBLE).0 as isize);
+            let _ = SetWindowPlacement(hwnd, &wp);
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+        }
+        layout(hwnd);
+    }
+}
+
+/// Where the window was last time.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Place {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    maximized: bool,
+}
+impl Place {
+    fn load() -> Option<Place> {
+        let p: Place = serde_json::from_slice(&std::fs::read(config::data_dir().join("window.json")).ok()?).ok()?;
+        let r = RECT { left: p.left, top: p.top, right: p.right, bottom: p.bottom };
+        // Ignore a place on a display that is no longer connected.
+        let seen = unsafe { !MonitorFromRect(&r, MONITOR_DEFAULTTONULL).is_invalid() };
+        (seen && r.right - r.left > 200 && r.bottom - r.top > 200).then_some(p)
+    }
+    fn save(hwnd: HWND) {
+        let Some(wp) = BEFORE_FULL.get().or_else(|| placement(hwnd)) else { return };
+        let r = wp.rcNormalPosition;
+        let maximized = wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 || wp.flags.contains(WPF_RESTORETOMAXIMIZED);
+        let p = Place { left: r.left, top: r.top, right: r.right, bottom: r.bottom, maximized };
+        let _ = std::fs::create_dir_all(config::data_dir());
+        if let Ok(json) = serde_json::to_vec(&p) {
+            let _ = std::fs::write(config::data_dir().join("window.json"), json);
+        }
     }
 }
 
@@ -145,6 +253,26 @@ fn monitors() -> Vec<RECT> {
     // Primary first, then left to right.
     v.sort_by_key(|r| ((r.left, r.top) != (0, 0), r.left, r.top));
     v
+}
+
+/// Whether a film, game or presentation fills the display in front of everything else.
+fn full_screen_in_front() -> bool {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        let (mut r, mut class) = (RECT::default(), [0u16; 32]);
+        let n = GetClassNameW(hwnd, &mut class) as usize;
+        // The desktop itself also fills the display.
+        if hwnd.is_invalid() || ["Progman", "WorkerW"].contains(&String::from_utf16_lossy(&class[..n]).as_str()) {
+            return false;
+        }
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let known = GetWindowRect(hwnd, &mut r).is_ok()
+            && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
+        let m = mi.rcMonitor;
+        // Maximised windows keep their title bar style; full-screen ones drop it.
+        let bare = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CAPTION.0 != WS_CAPTION.0;
+        known && bare && r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+    }
 }
 
 /// A crescent in the default colours.
@@ -232,8 +360,16 @@ impl Clock {
     }
 }
 
-struct PanelWindow {
-    hwnd: HWND,
+/// Closing the window only hides it, so the music plays on.
+struct Window {
+    main: HWND,
+    panel: HWND,
+    /// Neither closed to the tray nor minimised.
+    shown: bool,
+    /// Whether the music player is drawing.
+    drawing: bool,
+    /// Colour of the window's border.
+    border: u32,
     surface: Option<Surface>,
     scale: f32,
     ui: Panel,
@@ -257,7 +393,11 @@ struct App {
     mode_since: Instant,
     /// Input tick count when the night screen last closed, so idling does not reopen it at once.
     snooze: u32,
-    panel: Option<PanelWindow>,
+    window: Option<Window>,
+    /// When the music player last stopped by itself.
+    web_stopped: Option<Instant>,
+    tweaked: Option<Instant>,
+    demo_t: f32,
     icon: HICON,
     clock: Clock,
     meter: Meter,
@@ -266,16 +406,16 @@ struct App {
     demo: Song,
     start: Instant,
     last: Instant,
-    panel_drawn: Instant,
+    panel_drawn: Option<Instant>,
     awake: bool,
     autostart: bool,
     quit: bool,
 }
 
-fn create_window(class: PCWSTR, title: PCWSTR, ex: WINDOW_EX_STYLE, style: WINDOW_STYLE, r: RECT) -> Result<HWND> {
+fn create_window(class: PCWSTR, title: PCWSTR, ex: WINDOW_EX_STYLE, style: WINDOW_STYLE, parent: Option<HWND>, r: RECT) -> Result<HWND> {
     unsafe {
         let inst = GetModuleHandleW(None)?;
-        CreateWindowExW(ex, class, title, style, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, Some(inst.into()), None)
+        CreateWindowExW(ex, class, title, style, r.left, r.top, r.right - r.left, r.bottom - r.top, parent, None, Some(inst.into()), None)
     }
 }
 
@@ -295,10 +435,16 @@ impl App {
                 ..Default::default()
             };
             RegisterClassW(&class);
+            // Its own class name: the media watcher looks for it to recognise our player.
+            RegisterClassW(&WNDCLASSW {
+                lpszClassName: w!("nightrust-window"),
+                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                ..class
+            });
             let all = monitors();
             let r = all.get(cfg.display).or(all.first()).copied().unwrap_or(RECT { left: 0, top: 0, right: 1280, bottom: 720 });
             let overlay =
-                create_window(w!("nightrust"), w!("nightrust overlay"), OVERLAY_BASE | OVERLAY_THROUGH, WS_POPUP, r)?;
+                create_window(w!("nightrust"), w!("nightrust overlay"), OVERLAY_BASE | OVERLAY_THROUGH, WS_POPUP, None, r)?;
             SetLayeredWindowAttributes(overlay, COLORREF(0), 255, LWA_ALPHA)?;
             let (w, h) = (r.right - r.left, r.bottom - r.top);
             let p = Painter::new()?;
@@ -309,7 +455,7 @@ impl App {
                 // Another program may own the combination; the tray menu still works.
                 let _ = RegisterHotKey(Some(overlay), id as i32, mods, key as u32);
             }
-            let media = media::start(cfg.source);
+            let media = media::start(cfg.follow_others);
             let mut app = App {
                 palette: cfg.palette(),
                 cfg,
@@ -325,7 +471,11 @@ impl App {
                 veil: 0.0,
                 mode_since: Instant::now(),
                 snooze: 0,
-                panel: None,
+                window: None,
+                web_stopped: None,
+                tweaked: None,
+                // Mid-line, so the previews are never blank at first.
+                demo_t: 6.0,
                 icon,
                 clock: Clock { t: 0.0, at: Instant::now() },
                 meter: Meter { meter: Meter::open(), opened: Instant::now(), level: 0.0 },
@@ -333,7 +483,7 @@ impl App {
                 demo: Song::demo(),
                 start: Instant::now(),
                 last: Instant::now(),
-                panel_drawn: Instant::now(),
+                panel_drawn: None,
                 awake: false,
                 autostart: autostart(),
                 quit: false,
@@ -368,15 +518,15 @@ impl App {
             for (i, s) in Style::ALL.iter().enumerate() {
                 let _ = AppendMenuW(sub, check(*s == self.cfg.style), CMD_STYLE0 + i, PCWSTR(wide(s.name()).as_ptr()));
             }
+            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN, w!("Open nightrust"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, KEY_NIGHT, w!("Night screen\tCtrl+Alt+N"));
-            let _ = AppendMenuW(menu, MF_STRING, KEY_PLAYER, w!("Player\tCtrl+Alt+P"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_MUSIC, w!("Open YouTube Music"));
+            let _ = AppendMenuW(menu, MF_STRING, KEY_PLAYER, w!("Full-screen player\tCtrl+Alt+P"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, check(self.cfg.show_lyrics), KEY_LYRICS, w!("Lyrics on desktop\tCtrl+Alt+L"));
             let _ = AppendMenuW(menu, check(self.cfg.show_glow), CMD_GLOW, w!("Edge glow"));
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("Style"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS, w!("Settings"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("Quit"));
             let mut at = POINT::default();
             let _ = GetCursorPos(&mut at);
@@ -400,10 +550,9 @@ impl App {
                 let at = Style::ALL.iter().position(|s| *s == self.cfg.style).unwrap_or(0);
                 self.cfg.style = Style::ALL[(at + 1) % Style::ALL.len()];
             }
-            CMD_MUSIC => return self.open_music(),
-            CMD_SETTINGS => {
-                if let Err(e) = self.open_panel() {
-                    eprintln!("settings window: {e}");
+            CMD_OPEN => {
+                if let Err(e) = self.open_window() {
+                    eprintln!("window: {e}");
                 }
                 return;
             }
@@ -415,15 +564,6 @@ impl App {
             _ => return,
         }
         self.cfg.save();
-    }
-
-    /// Starts the companion player beside this exe; if it is already open it comes to the front.
-    fn open_music(&self) {
-        let exe = std::env::current_exe().map(|p| p.with_file_name("nightrust-music.exe"));
-        if let Err(e) = exe.and_then(|p| std::process::Command::new(p).spawn()) {
-            let text = wide(&format!("nightrust-music.exe could not be opened. It should be in the same folder as nightrust.\n\n{e}"));
-            unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("nightrust"), MB_ICONWARNING) };
-        }
     }
 
     fn set_mode(&mut self, mode: Mode) {
@@ -455,7 +595,7 @@ impl App {
             unsafe {
                 let _ = ShowWindow(self.overlay, if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
             }
-            if !on && self.panel.is_none() {
+            if !on && !self.window.as_ref().is_some_and(|w| w.shown) {
                 self.p.trim();
             }
         }
@@ -477,16 +617,25 @@ impl App {
         Ok(())
     }
 
-    fn open_panel(&mut self) -> Result<()> {
-        if let Some(w) = &self.panel {
+    fn open_window(&mut self) -> Result<()> {
+        if self.window.is_none() {
+            self.create_window()?;
+        } else if let Some(w) = &self.window {
             unsafe {
-                let _ = ShowWindow(w.hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(w.hwnd);
+                // Restoring a maximised window would shrink it, so only a minimised one is restored.
+                let _ = ShowWindow(w.main, if IsIconic(w.main).as_bool() { SW_RESTORE } else { SW_SHOW });
+                let _ = SetForegroundWindow(w.main);
             }
-            return Ok(());
         }
+        if let Some(w) = &self.window {
+            web::open(w.main, self.cfg.service, self.cfg.block_ads, |n| push(Event::Web(n)));
+        }
+        self.window_shown(true);
+        Ok(())
+    }
+
+    fn create_window(&mut self) -> Result<()> {
         unsafe {
-            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
             let mut at = POINT::default();
             let _ = GetCursorPos(&mut at);
             let mon = MonitorFromPoint(at, MONITOR_DEFAULTTOPRIMARY);
@@ -494,53 +643,167 @@ impl App {
             let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
             let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
             let _ = GetMonitorInfoW(mon, &mut mi);
-            let scale = dx as f32 / 96.0;
-            let mut r = RECT { left: 0, top: 0, right: (panel::W * scale) as i32, bottom: (panel::H * scale) as i32 };
-            AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), dx)?;
-            let (w, h) = (r.right - r.left, r.bottom - r.top);
-            let work = mi.rcWork;
+            let (work, scale) = (mi.rcWork, dx as f32 / 96.0);
+            let w = ((1440.0 * scale) as i32).min(work.right - work.left);
+            let h = ((860.0 * scale) as i32).min(work.bottom - work.top);
             let (x, y) = ((work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2);
             let r = RECT { left: x, top: y, right: x + w, bottom: y + h };
-            let hwnd = create_window(w!("nightrust"), w!("nightrust"), WINDOW_EX_STYLE(0), style, r)?;
-            PANEL_HWND.set(hwnd);
+            let main = create_window(w!("nightrust-window"), w!("nightrust"), WINDOW_EX_STYLE(0), WINDOW_STYLE_NORMAL, None, r)?;
+            MAIN_HWND.set(main);
             let dark = windows::core::BOOL(1);
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), 4);
-            let mut c = RECT::default();
-            GetClientRect(hwnd, &mut c)?;
-            let surface = match self.p.surface(hwnd, c.right as u32, c.bottom as u32, false) {
-                Ok(s) => s,
+            let _ = DwmSetWindowAttribute(main, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), 4);
+            let mut show = SW_SHOWNORMAL;
+            if let Some(p) = Place::load() {
+                let wp = WINDOWPLACEMENT {
+                    length: size_of::<WINDOWPLACEMENT>() as u32,
+                    rcNormalPosition: RECT { left: p.left, top: p.top, right: p.right, bottom: p.bottom },
+                    showCmd: SW_HIDE.0 as u32,
+                    ..Default::default()
+                };
+                let _ = SetWindowPlacement(main, &wp);
+                if p.maximized {
+                    show = SW_SHOWMAXIMIZED;
+                }
+            }
+            let style = WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS;
+            let made = create_window(w!("nightrust"), w!("settings"), WINDOW_EX_STYLE(0), style, Some(main), RECT { left: 0, top: 0, right: 1, bottom: 1 });
+            let panel = match made {
+                Ok(h) => h,
                 Err(e) => {
-                    let _ = DestroyWindow(hwnd);
+                    MAIN_HWND.set(HWND::default());
+                    let _ = DestroyWindow(main);
                     return Err(e);
                 }
             };
-            self.panel = Some(PanelWindow { hwnd, surface: Some(surface), scale: c.right as f32 / panel::W, ui: Panel::default() });
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
+            PANEL_HWND.set(panel);
+            self.window = Some(Window { main, panel, shown: true, drawing: true, border: DWMWA_COLOR_DEFAULT, surface: None, scale, ui: Panel::default() });
+            let _ = ShowWindow(main, show);
+            layout(main);
+            self.resize_panel()?;
+            let _ = SetForegroundWindow(main);
         }
         Ok(())
     }
 
-    fn close_panel(&mut self) {
-        if let Some(w) = self.panel.take() {
+    fn hide_window(&mut self) {
+        if let Some(w) = &self.window {
+            set_full_screen(w.main, false);
+            Place::save(w.main);
+            unsafe {
+                let _ = ShowWindow(w.main, SW_HIDE);
+            }
+        }
+        self.cfg.save();
+        self.window_shown(false);
+    }
+
+    /// The player stops drawing while nobody can see it.
+    fn window_shown(&mut self, on: bool) {
+        if let Some(w) = &mut self.window {
+            // Size messages also arrive while the window is hidden.
+            let on = on && unsafe { IsWindowVisible(w.main).as_bool() && !IsIconic(w.main).as_bool() };
+            if on != w.shown {
+                w.shown = on;
+                self.update_player();
+            }
+        }
+    }
+
+    /// Whether the night screen or full-screen player completely hides the window.
+    fn covered(&self) -> bool {
+        let same_display = |w: &Window| unsafe {
+            MonitorFromWindow(w.main, MONITOR_DEFAULTTONEAREST) == MonitorFromWindow(self.overlay, MONITOR_DEFAULTTONEAREST)
+        };
+        self.mode != Mode::Desktop && self.curtain >= 1.0 && self.window.as_ref().is_some_and(same_display)
+    }
+
+    /// The music player draws only while it can be seen. Behind a full-screen scene a bright video would
+    /// otherwise flicker through the black.
+    fn update_player(&mut self) {
+        let covered = self.covered();
+        if let Some(w) = &mut self.window {
+            let on = w.shown && !covered;
+            if on != w.drawing {
+                w.drawing = on;
+                web::set_visible(on);
+            }
+        }
+    }
+
+    fn color_border(&mut self) {
+        let Some(w) = &mut self.window else { return };
+        let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let a = self.palette.accent;
+        let color = c(a.0) | c(a.1) << 8 | c(a.2) << 16;
+        if color != w.border {
+            w.border = color;
+            // Windows 10 has no coloured borders; it just refuses.
+            let _ = unsafe { DwmSetWindowAttribute(w.main, DWMWA_BORDER_COLOR, (&raw const color).cast(), 4) };
+        }
+    }
+
+    fn close_window(&mut self) {
+        if let Some(w) = self.window.take() {
+            Place::save(w.main);
+            web::close();
             drop(w.surface);
             unsafe {
-                let _ = DestroyWindow(w.hwnd);
+                let _ = DestroyWindow(w.main);
             }
-            PANEL_HWND.set(HWND::default());
             self.cfg.save();
         }
     }
 
+    fn web(&mut self, n: web::Notice) {
+        let Some(w) = &self.window else { return };
+        match n {
+            web::Notice::Ready => {
+                layout(w.main);
+                web::set_visible(w.drawing);
+                if w.shown && unsafe { GetForegroundWindow() } == w.main {
+                    web::focus();
+                }
+            }
+            // The switch shows what is really the case.
+            web::Notice::NoBlocker => self.cfg.block_ads = false,
+            web::Notice::FullScreen(on) => set_full_screen(w.main, on),
+            web::Notice::Stopped => {
+                web::close();
+                set_full_screen(w.main, false);
+                // Once is bad luck; twice in a row is left until the window is opened again.
+                let again = self.web_stopped.is_none_or(|t| t.elapsed() > Duration::from_secs(30));
+                self.web_stopped = Some(Instant::now());
+                if again {
+                    web::open(w.main, self.cfg.service, self.cfg.block_ads, |n| push(Event::Web(n)));
+                }
+            }
+            web::Notice::Failed(e) => {
+                let text = wide(&format!(
+                    "The music player could not start. It needs the Microsoft Edge WebView2 Runtime, a free download from Microsoft.\n\n\
+                     Lyrics still work for music playing in other apps.\n\n{e}"
+                ));
+                unsafe { MessageBoxW(Some(w.main), PCWSTR(text.as_ptr()), w!("nightrust"), MB_ICONWARNING) };
+            }
+        }
+    }
+
+    fn over_panel(&self) -> bool {
+        let Some(w) = self.window.as_ref().filter(|w| w.shown) else { return false };
+        let mut at = POINT::default();
+        unsafe { GetCursorPos(&mut at).is_ok() && WindowFromPoint(at) == w.panel }
+    }
+
     fn resize_panel(&mut self) -> Result<()> {
-        let Some(w) = &mut self.panel else { return Ok(()) };
+        let Some(w) = &mut self.window else { return Ok(()) };
         let mut c = RECT::default();
-        unsafe { GetClientRect(w.hwnd, &mut c)? };
+        unsafe { GetClientRect(w.panel, &mut c)? };
         // One swap chain per window: the old one must go before a new one can be made.
         w.surface = None;
         self.p.flush();
-        w.surface = Some(self.p.surface(w.hwnd, c.right as u32, c.bottom as u32, false)?);
-        w.scale = c.right as f32 / panel::W;
+        w.surface = Some(self.p.surface(w.panel, c.right as u32, c.bottom as u32, false)?);
+        w.scale = unsafe { GetDpiForWindow(w.main) } as f32 / 96.0;
+        // Fill it now, not when the next redraw is due.
+        self.panel_drawn = None;
         Ok(())
     }
 
@@ -578,12 +841,17 @@ impl App {
                 }
             },
             Event::PanelMouse(x, y) => {
-                if let Some(w) = &mut self.panel {
+                if let Some(w) = &mut self.window {
                     (w.ui.input.x, w.ui.input.y) = (x / w.scale, y / w.scale);
                 }
             }
+            Event::PanelWheel(by) => {
+                if let Some(w) = &mut self.window {
+                    w.ui.input.wheel += by;
+                }
+            }
             Event::PanelButton(down) => {
-                if let Some(w) = &mut self.panel {
+                if let Some(w) = &mut self.window {
                     w.ui.input.press |= down;
                     w.ui.input.down = down;
                     if !down {
@@ -591,7 +859,9 @@ impl App {
                     }
                 }
             }
-            Event::PanelClose => self.close_panel(),
+            Event::WindowClose => self.hide_window(),
+            Event::WindowShown(on) => self.window_shown(on),
+            Event::Web(n) => self.web(n),
             Event::PanelResized => self.resize_panel()?,
             Event::DisplaysChanged => self.place()?,
         }
@@ -600,7 +870,7 @@ impl App {
 
     /// Draws whatever is showing. Returns false when there was nothing to draw.
     fn frame(&mut self) -> Result<bool> {
-        *self.media.source.lock().unwrap() = self.cfg.source;
+        self.media.others.store(self.cfg.follow_others, Ordering::Relaxed);
         let s = self.media.state.lock().unwrap().clone();
         let dt = self.last.elapsed().as_secs_f32().min(0.1);
         self.last = Instant::now();
@@ -609,23 +879,29 @@ impl App {
 
         let want = if self.cfg.match_album { s.palette } else { None }.unwrap_or_else(|| self.cfg.palette());
         self.palette = self.palette.mix(want, (dt * 4.0).min(1.0));
+        self.color_border();
         self.p.set_font(&self.cfg.font);
 
-        if self.cfg.auto_night && self.mode == Mode::Desktop && s.playing {
+        if self.cfg.auto_player && self.mode == Mode::Desktop && s.playing {
             let mut li = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
             unsafe {
                 let _ = GetLastInputInfo(&mut li);
                 let now = GetTickCount();
                 let idle = now.wrapping_sub(li.dwTime).min(now.wrapping_sub(self.snooze));
-                if idle > self.cfg.idle_minutes.max(1) * 60_000 {
-                    self.set_mode(Mode::Night);
+                if idle > self.cfg.idle_minutes.max(1) * 60_000 && !full_screen_in_front() {
+                    self.set_mode(Mode::Player);
                 }
             }
         }
 
-        // With nothing playing, only the settings previews use the demo lines; the desktop stays clear.
-        let preview = self.panel.is_some() && !s.playing;
-        let demo_t = time % DEMO_LEN;
+        // With nothing playing the desktop stays clear, apart from a moment of glow while it is adjusted.
+        let preview = self.tweaked.is_some_and(|t| t.elapsed() < GLOW_PREVIEW);
+        // Previews move while music plays or the mouse is over the settings.
+        let hovered = self.over_panel();
+        if hovered && !s.playing {
+            self.demo_t = (self.demo_t + dt) % DEMO_LEN;
+        }
+        let demo_t = self.demo_t;
         let live = s.playing || self.mode != Mode::Desktop;
         let song = match &s.song {
             Some(song) if live && s.track.is_some() => Some((song.clone(), song_t)),
@@ -648,6 +924,7 @@ impl App {
             let goal = if full { 1.0 } else { 0.0 };
             let step = dt / 0.45;
             self.curtain = if goal > self.curtain { (self.curtain + step).min(1.0) } else { (self.curtain - step).max(0.0) };
+            self.update_player();
             let curtain = styles::smooth(self.curtain);
             let (w, h) = self.size;
             let level = if self.cfg.pulse && s.playing { (self.meter.read(dt) * 1.3).min(1.0) } else { 0.5 };
@@ -721,20 +998,26 @@ impl App {
 
         let mut actions = Vec::new();
         // Dragging a slider stays at full rate.
-        let due = self.panel_drawn.elapsed() >= PANEL_FRAME;
-        let panel_shown = self.panel.as_ref().is_some_and(|w| !unsafe { IsIconic(w.hwnd) }.as_bool());
+        let every = if s.playing || hovered { PANEL_FRAME } else { PANEL_IDLE };
+        let due = self.panel_drawn.is_none_or(|t| t.elapsed() >= every);
+        let panel_shown = self.window.as_ref().is_some_and(|w| w.shown) && BEFORE_FULL.get().is_none() && !self.covered();
         if !on && !(panel_shown && due) {
-            // Nothing else paces the loop here.
-            std::thread::sleep(Duration::from_millis(if panel_shown { 5 } else { 50 }));
+            // Nothing else paces the loop here. Messages end the wait, so the music player is never held up.
+            let wait = if !panel_shown { 50 } else if every == PANEL_FRAME { 5 } else { 60 };
+            unsafe { MsgWaitForMultipleObjects(None, false, wait, QS_ALLINPUT) };
         }
-        if let Some(w) = &mut self.panel
+        if let Some(w) = &mut self.window
             && panel_shown
-            && (due || w.ui.input.down || w.ui.input.press)
+            && (due || w.ui.input.down || w.ui.input.press || w.ui.input.wheel != 0.0)
         {
-            self.panel_drawn = Instant::now();
-            // A paused song stays frozen in the previews; demo lines are for when there are no lyrics.
+            self.panel_drawn = Some(Instant::now());
+            if !hovered && !w.ui.input.down && !w.ui.input.press {
+                // No highlight left behind once the mouse is gone.
+                w.ui.input.x = -1.0;
+            }
+            // A paused song stays frozen in the previews. Demo lines are for when it has no lyrics to show there.
             let fallback = match &s.song {
-                Some(song) if s.track.is_some() => (song.clone(), song_t),
+                Some(song) if s.track.is_some() && song.singing(song_t) => (song.clone(), song_t),
                 _ => (Arc::new(self.demo.clone()), demo_t),
             };
             let (song, t) = song.as_ref().unwrap_or(&fallback);
@@ -749,8 +1032,9 @@ impl App {
             };
             let Some(surface) = &w.surface else { return Err(E_POINTER.into()) };
             let (chain, target) = (surface.chain.clone(), surface.target.clone());
+            let height = unsafe { target.GetSize() }.height / w.scale;
             self.p.begin(&target);
-            actions = w.ui.draw(&mut self.p, w.scale, &mut self.cfg, self.palette, &info);
+            actions = w.ui.draw(&mut self.p, w.scale, height, &mut self.cfg, self.palette, &info);
             w.ui.input.press = false;
             self.p.end()?;
             // The overlay's Present already waited for the display.
@@ -761,7 +1045,8 @@ impl App {
             match a {
                 Action::Night => self.set_mode(Mode::Night),
                 Action::Player => self.set_mode(Mode::Player),
-                Action::Music => self.open_music(),
+                Action::Service => web::go(self.cfg.service),
+                Action::BlockAds => web::block_ads(self.cfg.block_ads, |n| push(Event::Web(n))),
                 Action::Autostart(on) => {
                     set_autostart(on);
                     self.autostart = autostart();
@@ -770,17 +1055,17 @@ impl App {
                     self.cfg.display = (self.cfg.display + 1) % monitors().len().max(1);
                     self.place()?;
                 }
-                Action::Changed => {}
+                Action::Changed => self.tweaked = Some(Instant::now()),
             }
         }
-        Ok(on || self.panel.is_some())
+        Ok(on || panel_shown)
     }
 
     /// After a driver update or GPU reset every device object is dead; start over.
     fn recover(&mut self) -> Result<()> {
         self.cover = None;
         self.surface = None;
-        if let Some(w) = &mut self.panel {
+        if let Some(w) = &mut self.window {
             w.surface = None;
         }
         self.p = Painter::new()?;
@@ -827,7 +1112,8 @@ impl App {
 
 fn main() {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        // The music player only works on a single-threaded-apartment thread that handles messages.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -853,10 +1139,10 @@ fn main() {
         match App::new(Config::load()) {
             Ok(mut app) => {
                 if !args.iter().any(|a| a == "--background") {
-                    push(Event::Command(CMD_SETTINGS));
+                    push(Event::Command(CMD_OPEN));
                 }
                 app.run();
-                app.close_panel();
+                app.close_window();
                 app.tray(NIM_DELETE);
             }
             Err(e) => {

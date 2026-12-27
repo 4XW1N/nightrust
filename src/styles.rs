@@ -44,7 +44,6 @@ pub fn draw(style: Style, p: &mut Painter, song: &Song, t: f32, v: View, pal: Pa
     match style {
         Style::Butter => butter(p, song, t, v, pal),
         Style::Silk => silk(p, song, t, v, pal),
-        Style::Slot => slot(p, song, t, v, pal),
         Style::Fisheye => fisheye(p, song, t, v, pal),
         Style::Wall => wall(p, song, t, v, pal),
         Style::Constellation => constellation(p, song, t, v, pal),
@@ -217,42 +216,6 @@ fn silk(p: &mut Painter, song: &Song, t: f32, v: View, pal: Palette) {
             };
             draw_word(p, &v, w, x, y, size, false, &look);
             x += (word_width(p, w, false) + SPACE) * size;
-        }
-    }
-}
-
-// ---- Slot machine: three words stacked, each dropping in like a reel. ----
-
-fn slot(p: &mut Painter, song: &Song, t: f32, v: View, pal: Palette) {
-    let Some(i) = current(&song.words, t, |w| w.start) else { return };
-    let group = i / 3;
-    let quiet = smooth((t - song.words[i].end - 1.5) / 0.5);
-    for g in group.saturating_sub(1)..=group {
-        for (r, w) in song.words.iter().skip(g * 3).take(3).enumerate() {
-            if w.start > t {
-                break;
-            }
-            let (size, width) = fit(p, std::slice::from_ref(w), &View { size: v.size * 1.12, ..v }, v.icons);
-            // The next group pushes the previous one out through the bottom, last row first.
-            let gone = song.words.get(g * 3 + 3).map_or(0.0, |n| {
-                let u = ((t - n.start - (2 - r) as f32 * 0.03) / 0.26).clamp(0.0, 1.0);
-                u * u
-            });
-            let age = t - w.start;
-            let drop = 1.0 - ease_back(age / 0.38);
-            let moving = drop.abs().min(1.0).max(gone);
-            let y = v.cy + (r as f32 - 1.0) * v.size * 1.2 - size * LINE_H / 2.0 - drop * v.size * 1.5
-                + gone * v.size * 2.0;
-            let hot = 1.0 - smooth((age - 0.25) / 0.5);
-            let look = |_: f32, icon: bool| {
-                let base = if icon { pal.accent } else { pal.accent.mix(pal.lyric, 0.45) };
-                Look {
-                    blur: moving * 0.6,
-                    alpha: smooth(age / 0.12) * (1.0 - gone) * (1.0 - quiet),
-                    ..Look::new(base.mix(pal.lyric.mix(Rgb::WHITE, 0.25), hot), 1.0)
-                }
-            };
-            draw_word(p, &v, w, v.cx - width / 2.0, y, size, v.icons, &look);
         }
     }
 }

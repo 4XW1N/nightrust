@@ -1,12 +1,12 @@
-//! The settings window: live style previews on the left, controls on the right.
+//! The settings column on the right of the window: music service, live style previews and controls.
+//! It scrolls when the window is too short to show it all.
 //! Immediate mode: every frame draws all controls and reports what was changed.
-use crate::config::{Config, FONTS, PRESETS, SOURCES, Palette, Rgb, Style};
+use crate::config::{Config, FONTS, PRESETS, Palette, Rgb, SERVICES, Style};
 use crate::lyrics::{Song, Status};
 use crate::painter::{Align, Painter, rect};
 use crate::styles::{self, View};
 
-pub const W: f32 = 960.0;
-pub const H: f32 = 690.0;
+pub const W: f32 = 372.0;
 const UI: &str = "Segoe UI Variable Text";
 const BG: Rgb = Rgb(0.047, 0.043, 0.043);
 const CARD: Rgb = Rgb(0.0, 0.0, 0.0);
@@ -18,7 +18,10 @@ const MUTED: Rgb = Rgb(0.60, 0.575, 0.545);
 pub enum Action {
     Night,
     Player,
-    Music,
+    /// Another music service was chosen.
+    Service,
+    /// The ad blocker was switched on or off.
+    BlockAds,
     NextDisplay,
     /// Something in the config changed; `done` once the mouse is released.
     Changed,
@@ -32,6 +35,8 @@ pub struct Input {
     pub down: bool,
     /// Pressed since the last frame.
     pub press: bool,
+    /// Wheel movement since the last frame, in logical pixels.
+    pub wheel: f32,
 }
 
 pub struct Info<'a> {
@@ -48,6 +53,9 @@ pub struct Info<'a> {
 pub struct Panel {
     pub input: Input,
     drag: Option<&'static str>,
+    scroll: f32,
+    /// Height of everything, measured by the previous frame.
+    full: f32,
 }
 
 struct Ui<'a> {
@@ -127,62 +135,56 @@ impl Ui<'_> {
 }
 
 impl Panel {
-    /// `k` is device pixels per logical pixel.
-    pub fn draw(&mut self, p: &mut Painter, k: f32, cfg: &mut Config, pal: Palette, info: &Info) -> Vec<Action> {
+    /// `k` is device pixels per logical pixel, `h` the visible height in logical pixels.
+    pub fn draw(&mut self, p: &mut Painter, k: f32, h: f32, cfg: &mut Config, pal: Palette, info: &Info) -> Vec<Action> {
         let mut out = Vec::new();
         if !self.input.down {
             self.drag = None;
         }
-        p.fill(rect(0.0, 0.0, W * k, H * k), 0.0, BG, 1.0);
+        let hidden = (self.full - h).max(0.0);
+        self.scroll -= std::mem::take(&mut self.input.wheel);
+        let bar = (h * h / self.full.max(1.0)).max(36.0);
+        if hidden > 0.0 && self.input.press && self.input.x > W - 14.0 {
+            self.drag = Some("scroll");
+        }
+        if self.drag == Some("scroll") {
+            self.scroll = (self.input.y - bar / 2.0) / (h - bar).max(1.0) * hidden;
+        }
+        self.scroll = self.scroll.clamp(0.0, hidden);
+        p.fill(rect(0.0, 0.0, W * k, h * k), 0.0, BG, 1.0);
+        let scrolling = self.drag == Some("scroll");
         let mut ui = Ui { p, k, pal, input: &self.input, drag: &mut self.drag };
         let mut changed = false;
+        let (x, w) = (20.0, 332.0);
+        let mut y = 18.0 - self.scroll;
 
-        // ---- styles ----
-        let (cw, ch, gap) = (288.0, 142.0, 12.0);
-        for (n, style) in Style::ALL.into_iter().enumerate() {
-            let (x, y) = (20.0 + (n % 2) as f32 * (cw + gap), 20.0 + (n / 2) as f32 * (ch + gap + 1.0));
-            let on = cfg.style == style;
-            ui.fill(x, y, cw, ch, 8.0, CARD);
-            ui.p.clip(rect(x * k, y * k, cw * k, ch * k));
-            let view = View {
-                cx: (x + cw / 2.0) * k,
-                cy: (y + ch / 2.0 - 10.0) * k,
-                w: cw * k,
-                h: ch * k,
-                size: 25.0 * k,
-                alpha: 1.0,
-                icons: cfg.icons,
-                shadow: false,
-            };
-            styles::draw(style, ui.p, info.song, info.t, view, pal);
-            ui.p.unclip();
-            ui.p.fill_gradient(
-                rect((x + 2.0) * k, (y + ch - 42.0) * k, (cw - 4.0) * k, 38.0 * k),
-                (0.0, (y + ch - 42.0) * k),
-                (0.0, (y + ch - 20.0) * k),
-                &[(0.0, CARD, 0.0), (1.0, CARD, 1.0)],
-            );
-            ui.text(style.name(), x + 12.0, y + ch - 25.0, 12.5, 600, Align::Left, if on { TEXT } else { MUTED });
-            let edge = if on { pal.lyric } else if ui.over(x, y, cw, ch) { MUTED } else { LINE };
-            ui.stroke(x, y, cw, ch, 8.0, if on { 2.0 } else { 1.0 }, edge);
-            if ui.clicked(x, y, cw, ch) {
-                cfg.style = style;
+        // ---- music service ----
+        ui.text("Music player", x, y, 13.0, 400, Align::Left, TEXT);
+        y += 24.0;
+        for (n, (name, service)) in SERVICES.into_iter().enumerate() {
+            let fx = x + n as f32 * 170.0;
+            let on = cfg.service == service;
+            ui.fill(fx, y, 162.0, 34.0, 7.0, if on || ui.over(fx, y, 162.0, 34.0) { LINE } else { BG });
+            ui.stroke(fx, y, 162.0, 34.0, 7.0, if on { 1.5 } else { 1.0 }, if on { pal.lyric } else { LINE });
+            ui.text(name, fx + 81.0, y + 8.0, 13.5, 600, Align::Center, if on { TEXT } else { MUTED });
+            if ui.clicked(fx, y, 162.0, 34.0) && !on {
+                cfg.service = service;
                 changed = true;
+                out.push(Action::Service);
             }
         }
+        y += 48.0;
 
-        // ---- now playing, in the last cell ----
-        let (x, y) = (20.0 + cw + gap + 12.0, 20.0 + 3.0 * (ch + gap + 1.0));
+        // ---- now playing ----
         let playing = !info.title.is_empty();
-        let clip = rect(x * k, y * k, (cw - 24.0) * k, ch * k);
-        ui.p.clip(clip);
-        ui.text(if playing { info.title } else { "Nothing playing" }, x, y + 8.0, 17.0, 600, Align::Left, TEXT);
+        ui.p.clip(rect(x * k, y * k, w * k, 62.0 * k));
+        ui.text(if playing { info.title } else { "Nothing playing" }, x, y, 16.0, 600, Align::Left, TEXT);
         ui.text(
             if playing { info.artist } else { "Previews use built-in lines" },
-            x, y + 32.0, 13.0, 400, Align::Left, MUTED,
+            x, y + 22.0, 13.0, 400, Align::Left, MUTED,
         );
         let status = match info.status {
-            Status::Idle => "Play a song in Spotify or YouTube Music",
+            Status::Idle => "Play a song on the left to see its lyrics",
             Status::Searching => "Looking for lyrics…",
             Status::Found { loose: true, .. } => "Lyrics from another version, may drift",
             Status::Found { word_sync: true, .. } => "Lyrics found, timed word by word",
@@ -190,37 +192,85 @@ impl Panel {
             Status::Missing => "No synced lyrics for this one",
             Status::Offline => "Can't reach LRCLIB, retrying",
         };
-        ui.text(status, x, y + 58.0, 12.5, 400, Align::Left, if playing { pal.lyric } else { MUTED });
-        ui.text("Ctrl+Alt+L  lyrics     Ctrl+Alt+N  night", x, y + 92.0, 12.0, 400, Align::Left, MUTED);
-        ui.text("Ctrl+Alt+P  player    Ctrl+Alt+S  next style", x, y + 110.0, 12.0, 400, Align::Left, MUTED);
+        ui.text(status, x, y + 42.0, 12.5, 400, Align::Left, if playing { pal.lyric } else { MUTED });
         ui.p.unclip();
-
-        // ---- controls ----
-        let (x, w) = (640.0, 296.0);
-        let mut y = 20.0;
-        if ui.button(x, y, 96.0, "Night screen", true) {
+        y += 74.0;
+        if ui.button(x, y, 162.0, "Night screen", true) {
             out.push(Action::Night);
         }
-        if ui.button(x + 104.0, y, 84.0, "Player", false) {
+        if ui.button(x + 170.0, y, 162.0, "Full-screen player", false) {
             out.push(Action::Player);
         }
-        if ui.button(x + 196.0, y, 100.0, "Music app", false) {
-            out.push(Action::Music);
+        y += 52.0;
+
+        // ---- styles ----
+        ui.text("Lyrics style", x, y, 13.0, 400, Align::Left, TEXT);
+        y += 24.0;
+        let (cw, ch, gap) = (162.0, 92.0, 8.0);
+        for (n, style) in Style::ALL.into_iter().enumerate() {
+            let (x, y) = (x + (n % 2) as f32 * (cw + gap), y + (n / 2) as f32 * (ch + gap));
+            if y > h || y + ch < 0.0 {
+                continue;
+            }
+            let on = cfg.style == style;
+            ui.fill(x, y, cw, ch, 8.0, CARD);
+            ui.p.clip(rect(x * k, y * k, cw * k, ch * k));
+            let view = View {
+                cx: (x + cw / 2.0) * k,
+                cy: (y + ch / 2.0 - 8.0) * k,
+                w: cw * k,
+                h: ch * k,
+                size: 15.0 * k,
+                alpha: 1.0,
+                icons: cfg.icons,
+                shadow: false,
+            };
+            styles::draw(style, ui.p, info.song, info.t, view, pal);
+            ui.p.unclip();
+            ui.p.fill_gradient(
+                rect((x + 2.0) * k, (y + ch - 34.0) * k, (cw - 4.0) * k, 31.0 * k),
+                (0.0, (y + ch - 34.0) * k),
+                (0.0, (y + ch - 18.0) * k),
+                &[(0.0, CARD, 0.0), (1.0, CARD, 1.0)],
+            );
+            ui.text(style.name(), x + 10.0, y + ch - 22.0, 12.0, 600, Align::Left, if on { TEXT } else { MUTED });
+            let edge = if on { pal.lyric } else if ui.over(x, y, cw, ch) { MUTED } else { LINE };
+            ui.stroke(x, y, cw, ch, 8.0, if on { 2.0 } else { 1.0 }, edge);
+            if ui.clicked(x, y, cw, ch) {
+                cfg.style = style;
+                changed = true;
+            }
         }
-        y += 48.0;
+        y += Style::ALL.len().div_ceil(2) as f32 * (ch + gap) + 10.0;
+
+        // ---- controls ----
         for (label, v) in [
             ("Lyrics on desktop", &mut cfg.show_lyrics),
             ("Edge glow", &mut cfg.show_glow),
             ("Glow follows loudness", &mut cfg.pulse),
             ("Icons in lyrics", &mut cfg.icons),
             ("Keep display awake while playing", &mut cfg.keep_awake),
+            ("Follow music outside nightrust", &mut cfg.follow_others),
         ] {
             changed |= ui.toggle(x, y, w, label, v);
             y += 27.0;
         }
-        let idle = format!("Night screen after {} min idle", cfg.idle_minutes);
-        changed |= ui.toggle(x, y, w, &idle, &mut cfg.auto_night);
+        if ui.toggle(x, y, w, "Block ads in the player", &mut cfg.block_ads) {
+            out.push(Action::BlockAds);
+            changed = true;
+        }
         y += 27.0;
+        changed |= ui.toggle(x, y, w, "Full-screen player when idle", &mut cfg.auto_player);
+        y += 31.0;
+        if cfg.auto_player {
+            let shown = format!("{} min", cfg.idle_minutes);
+            let mut minutes = cfg.idle_minutes as f32;
+            ui.slider(x, y, w, "Idle time before it opens", &shown, &mut minutes, 1.0, 60.0);
+            let minutes = minutes.round() as u32;
+            changed |= minutes != cfg.idle_minutes;
+            cfg.idle_minutes = minutes;
+            y += 46.0;
+        }
         let mut auto = info.autostart;
         if ui.toggle(x, y, w, "Start with Windows", &mut auto) {
             out.push(Action::Autostart(auto));
@@ -228,7 +278,7 @@ impl Panel {
         y += 38.0;
 
         // Two columns of sliders.
-        let half = 138.0;
+        let half = 154.0;
         let right = x + w - half;
         let pct = |v: f32| format!("{:.0}%", v * 100.0);
         let s = pct(cfg.size);
@@ -251,7 +301,7 @@ impl Panel {
         ui.text("Colour", x, y, 13.0, 400, Align::Left, TEXT);
         y += 22.0;
         for (n, (name, c)) in PRESETS.iter().enumerate() {
-            let sx = x + n as f32 * 50.0;
+            let sx = x + n as f32 * 57.0;
             let get = |i: usize| Rgb::hex(c[i]).unwrap();
             let on = !cfg.match_album && cfg.lyric_color == c[0] && cfg.glow_a == c[2];
             ui.fill(sx, y, 23.0, 26.0, 6.0, get(0));
@@ -279,41 +329,101 @@ impl Panel {
         ui.text("Font", x, y, 13.0, 400, Align::Left, TEXT);
         y += 22.0;
         for (n, (name, family)) in FONTS.iter().enumerate() {
-            let (fx, fy) = (x + (n % 3) as f32 * 100.0, y + (n / 3) as f32 * 32.0);
+            let (fx, fy) = (x + (n % 3) as f32 * 112.0, y + (n / 3) as f32 * 32.0);
             let on = cfg.font == *family;
-            ui.fill(fx, fy, 96.0, 27.0, 6.0, if on || ui.over(fx, fy, 96.0, 27.0) { LINE } else { BG });
-            ui.stroke(fx, fy, 96.0, 27.0, 6.0, 1.0, if on { pal.lyric } else { LINE });
-            ui.p.text(name, family, (fx + 48.0) * k, (fy + 5.0) * k, 12.5 * k, 600, Align::Center, if on { TEXT } else { MUTED }, 1.0);
-            if ui.clicked(fx, fy, 96.0, 27.0) {
+            ui.fill(fx, fy, 108.0, 27.0, 6.0, if on || ui.over(fx, fy, 108.0, 27.0) { LINE } else { BG });
+            ui.stroke(fx, fy, 108.0, 27.0, 6.0, 1.0, if on { pal.lyric } else { LINE });
+            ui.p.text(name, family, (fx + 54.0) * k, (fy + 5.0) * k, 12.5 * k, 600, Align::Center, if on { TEXT } else { MUTED }, 1.0);
+            if ui.clicked(fx, fy, 108.0, 27.0) {
                 cfg.font = family.to_string();
                 changed = true;
             }
         }
         y += 70.0;
 
-        ui.text("Listen to", x, y, 13.0, 400, Align::Left, TEXT);
-        y += 22.0;
-        for (n, (name, source)) in SOURCES.iter().enumerate() {
-            let fx = x + n as f32 * 100.0;
-            let on = cfg.source == *source;
-            ui.fill(fx, y, 96.0, 27.0, 6.0, if on || ui.over(fx, y, 96.0, 27.0) { LINE } else { BG });
-            ui.stroke(fx, y, 96.0, 27.0, 6.0, 1.0, if on { pal.lyric } else { LINE });
-            ui.text(name, fx + 48.0, y + 5.0, 12.5, 600, Align::Center, if on { TEXT } else { MUTED });
-            if ui.clicked(fx, y, 96.0, 27.0) {
-                cfg.source = *source;
-                changed = true;
-            }
-        }
         if info.displays > 1 {
             let label = format!("Display {} of {}, click to switch", cfg.display.min(info.displays - 1) + 1, info.displays);
-            if ui.clicked(x, H - 26.0, w, 20.0) {
+            if ui.clicked(x, y, w, 20.0) {
                 out.push(Action::NextDisplay);
             }
-            ui.text(&label, x, H - 26.0, 12.5, 400, Align::Left, MUTED);
+            ui.text(&label, x, y, 12.5, 400, Align::Left, MUTED);
+            y += 28.0;
         }
+        for (n, (keys, what)) in [
+            ("Ctrl+Alt+L", "Lyrics on desktop"),
+            ("Ctrl+Alt+N", "Night screen"),
+            ("Ctrl+Alt+P", "Full-screen player"),
+            ("Ctrl+Alt+S", "Next style"),
+        ].into_iter().enumerate() {
+            let line = y + n as f32 * 19.0;
+            ui.text(what, x, line, 12.0, 400, Align::Left, MUTED);
+            ui.text(keys, x + w, line, 12.0, 400, Align::Right, MUTED);
+        }
+        y += 4.0 * 19.0 + 14.0;
+        if hidden > 0.0 {
+            let top = self.scroll / hidden * (h - bar);
+            let near = scrolling || ui.over(W - 14.0, 0.0, 14.0, h);
+            ui.fill(W - 9.0, top + 3.0, 5.0, bar - 6.0, 2.5, if near { MUTED } else { LINE });
+        }
+        self.full = y + self.scroll;
         if changed {
             out.push(Action::Changed);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Service;
+
+    #[test]
+    fn choosing_a_music_player() {
+        let mut p = crate::painter::Painter::new().unwrap();
+        let mut cfg = Config::default();
+        let target = p.offscreen(W as u32, 700).unwrap();
+        let song = Song::demo();
+        let mut ui = Panel::default();
+        let mut click = |x: f32, cfg: &mut Config| {
+            let info =
+                Info { title: "", artist: "", status: Status::Idle, song: &song, t: 6.0, displays: 1, autostart: false };
+            (ui.input.x, ui.input.y, ui.input.press) = (x, 60.0, true);
+            p.begin(&target);
+            let pal = cfg.palette();
+            let out = ui.draw(&mut p, 1.0, 700.0, cfg, pal, &info);
+            p.end().unwrap();
+            out.iter().any(|a| matches!(a, Action::Service))
+        };
+        assert!(click(100.0, &mut cfg));
+        assert!(cfg.service == Service::Spotify);
+        // Choosing the current one again must not reload its page.
+        assert!(!click(100.0, &mut cfg));
+        assert!(click(270.0, &mut cfg));
+        assert!(cfg.service == Service::YouTubeMusic);
+    }
+
+    #[test]
+    fn idle_time_can_be_changed() {
+        let mut p = crate::painter::Painter::new().unwrap();
+        let target = p.offscreen(W as u32, 1600).unwrap();
+        let song = Song::demo();
+        let mut press = |x: f32, y: f32, auto_player: bool| {
+            let info =
+                Info { title: "", artist: "", status: Status::Idle, song: &song, t: 6.0, displays: 1, autostart: false };
+            let mut cfg = Config { auto_player, ..Config::default() };
+            let mut ui = Panel::default();
+            (ui.input.x, ui.input.y, ui.input.press, ui.input.down) = (x, y, true, true);
+            p.begin(&target);
+            let pal = cfg.palette();
+            let out = ui.draw(&mut p, 1.0, 1600.0, &mut cfg, pal, &info);
+            p.end().unwrap();
+            (cfg.idle_minutes, out.iter().any(|a| matches!(a, Action::Changed)))
+        };
+        // Find the slider, then press both of its ends.
+        let y = (600..1100).step_by(10).map(|y| y as f32).find(|&y| press(352.0, y, true).0 != 5).unwrap();
+        assert_eq!(press(352.0, y, true), (60, true));
+        assert_eq!(press(20.0, y, true), (1, true));
+        assert_eq!(press(352.0, y, false).0, 5);
     }
 }

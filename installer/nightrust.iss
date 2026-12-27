@@ -1,7 +1,6 @@
-; Builds nightrust-setup-<version>.exe from the release build:
-;   cargo build --release --bins
-;   ISCC installer\nightrust.iss
-#define Version "0.1.0"
+; Makes the installer that the animated setup (installer\setup) carries and runs silently.
+; Run installer\build.ps1 to make the finished nightrust-setup-<version>.exe.
+#define Version "0.2.0"
 #ifndef Bin
   #define Bin "..\target\release"
 #endif
@@ -25,8 +24,8 @@ MinVersion=10.0.17763
 CloseApplications=no
 SetupIconFile=nightrust.ico
 UninstallDisplayIcon={app}\nightrust.ico
-OutputDir=..\target\installer
-OutputBaseFilename=nightrust-setup-{#Version}
+OutputDir=..\target\installer\parts
+OutputBaseFilename=nightrust-setup-inner
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -36,13 +35,18 @@ Name: desktopicon; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [Files]
 Source: "{#Bin}\nightrust.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#Bin}\nightrust-music.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\vendor\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Bin}\adblock\*"; Excludes: "\_metadata"; DestDir: "{app}\adblock"; Flags: ignoreversion recursesubdirs
 Source: "nightrust.ico"; DestDir: "{app}"; Flags: ignoreversion
+
+; 0.1.0 had the music player as a separate app; it is part of nightrust now.
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\adblock"
+Type: files; Name: "{app}\nightrust-music.exe"
+Type: files; Name: "{autoprograms}\nightrust YouTube Music.lnk"
 
 [Icons]
 Name: "{autoprograms}\nightrust"; Filename: "{app}\nightrust.exe"; IconFilename: "{app}\nightrust.ico"
-Name: "{autoprograms}\nightrust YouTube Music"; Filename: "{app}\nightrust-music.exe"; IconFilename: "{app}\nightrust.ico"
 Name: "{autodesktop}\nightrust"; Filename: "{app}\nightrust.exe"; IconFilename: "{app}\nightrust.ico"; Tasks: desktopicon
 
 [Run]
@@ -50,7 +54,11 @@ Filename: "{app}\nightrust.exe"; Description: "Open nightrust"; Flags: nowait po
 
 [UninstallRun]
 ; Only the installed copies are closed, not ones running from another folder.
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -Command ""Get-Process nightrust,nightrust-music -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -and (Split-Path $_.Path) -eq '{app}' } | Stop-Process -Force; Start-Sleep 1"""; Flags: runhidden; RunOnceId: "CloseApps"
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -Command ""Get-Process nightrust,nightrust-music -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -and (Split-Path $_.Path) -eq '{code:QuotedApp}' } | Stop-Process -Force; Start-Sleep 1"""; Flags: runhidden; RunOnceId: "CloseApps"
+
+; The browser engine adds its own files here.
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\adblock"
 
 [Code]
 const
@@ -65,6 +73,13 @@ begin
     RegQueryStringValue(HKCU, 'Software\' + WebView2, 'pv', V)) and (V <> '') and (V <> '0.0.0.0');
 end;
 
+{ The install folder for use inside a quoted PowerShell string. }
+function QuotedApp(Param: String): String;
+begin
+  Result := ExpandConstant('{app}');
+  StringChangeEx(Result, '''', '''''', True);
+end;
+
 { nightrust has no ordinary main window, so Windows cannot close it for us. Only copies running from
   the install folder are closed. }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -75,15 +90,15 @@ begin
   if FileExists(ExpandConstant('{app}\nightrust.exe')) then
     Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
       '-NoProfile -Command "Get-Process nightrust,nightrust-music -ErrorAction SilentlyContinue | ' +
-      'Where-Object { $_.Path -and (Split-Path $_.Path) -eq ''' + ExpandConstant('{app}') + ''' } | Stop-Process -Force; Start-Sleep 1"',
+      'Where-Object { $_.Path -and (Split-Path $_.Path) -eq ''' + QuotedApp('') + ''' } | Stop-Process -Force; Start-Sleep 1"',
       '', SW_HIDE, ewWaitUntilTerminated, Code);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if (CurStep = ssPostInstall) and not HasWebView2 then
-    SuppressibleMsgBox('nightrust is installed, but its YouTube Music player also needs the Microsoft Edge WebView2 Runtime, ' +
-      'a free download from Microsoft. Lyrics for other players work without it.', mbInformation, MB_OK, IDOK);
+    SuppressibleMsgBox('nightrust is installed, but its built-in music player also needs the Microsoft Edge WebView2 Runtime, ' +
+      'a free download from Microsoft. Lyrics for music playing in other apps work without it.', mbInformation, MB_OK, IDOK);
 end;
 
 { "Start with Windows" is set by the app itself; remove it if it points at this copy. }

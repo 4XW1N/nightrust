@@ -1,7 +1,8 @@
 //! Watches whatever Windows says is playing (Spotify, Apple Music, browsers, ...).
 use crate::artwork;
-use crate::config::{Palette, Source};
+use crate::config::Palette;
 use crate::lyrics::{self, Song, Status, Track};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use windows::Media::Control::{
@@ -44,11 +45,12 @@ pub enum Command {
 pub struct Media {
     pub state: Arc<Mutex<State>>,
     pub commands: mpsc::Sender<Command>,
-    pub source: Arc<Mutex<Source>>,
+    /// Whether to follow players other than the one in our own window.
+    pub others: Arc<AtomicBool>,
 }
 
-pub fn start(source: Source) -> Media {
-    let source = Arc::new(Mutex::new(source));
+pub fn start(others: bool) -> Media {
+    let others = Arc::new(AtomicBool::new(others));
     let state = Arc::new(Mutex::new(State {
         track: None,
         playing: false,
@@ -61,10 +63,10 @@ pub fn start(source: Source) -> Media {
     }));
     let (tx, rx) = mpsc::channel();
     let shared = state.clone();
-    let wanted = source.clone();
+    let follow = others.clone();
     std::thread::spawn(move || {
         com_init();
-        let mut watcher = Watcher { shared, wanted, manager: None, played: 0.0, last: Instant::now(), cover_tries: 0 };
+        let mut watcher = Watcher { shared, others: follow, manager: None, played: 0.0, last: Instant::now(), cover_tries: 0 };
         loop {
             // Waking early for a command keeps the buttons responsive.
             let command = rx.recv_timeout(Duration::from_millis(250));
@@ -78,7 +80,7 @@ pub fn start(source: Source) -> Media {
             }
         }
     });
-    Media { state, commands: tx, source }
+    Media { state, commands: tx, others }
 }
 
 /// Every thread that decodes pictures or talks to the media service needs this first.
@@ -90,7 +92,7 @@ pub fn com_init() {
 
 struct Watcher {
     shared: Arc<Mutex<State>>,
-    wanted: Arc<Mutex<Source>>,
+    others: Arc<AtomicBool>,
     manager: Option<Manager>,
     /// Time spent playing this track, for players that report no position.
     played: f32,
@@ -109,23 +111,16 @@ impl Watcher {
         s.status = Status::Idle;
     }
 
-    /// The session to follow: playing beats paused, then music apps beat browser tabs, and tabs that
+    /// The session to follow: playing beats paused, then our own player, then music apps beat browser tabs, and tabs that
     /// name an album beat plain videos. Ties go to the one Windows calls current.
     fn session(&mut self) -> Result<Option<Session>> {
         if self.manager.is_none() {
             self.manager = Some(Manager::RequestAsync()?.join()?);
         }
         let m = self.manager.as_ref().unwrap();
-        let wanted = *self.wanted.lock().unwrap();
+        let others = self.others.load(Ordering::Relaxed);
         let mut all: Vec<Session> = m.GetCurrentSession().into_iter().chain(m.GetSessions()?).collect();
-        all.retain(|s| {
-            let kind = session_kind(s);
-            match wanted {
-                Source::Any => true,
-                Source::Spotify => kind == Ok(Kind::Spotify),
-                Source::YouTubeMusic => matches!(kind, Ok(Kind::Browser | Kind::YouTubeMusic)),
-            }
-        });
+        all.retain(|s| others || session_kind(s) == Ok(Kind::Own));
         let rank = |s: &Session| {
             let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|p| p == Playback::Playing);
             let music = match session_kind(s) {
@@ -133,6 +128,7 @@ impl Watcher {
                     let album = s.TryGetMediaPropertiesAsync().and_then(|p| p.join()).and_then(|p| p.AlbumTitle());
                     album.is_ok_and(|a| !a.is_empty()) as u8
                 }
+                Ok(Kind::Own) => 4,
                 Ok(Kind::Spotify | Kind::YouTubeMusic) => 3,
                 _ => 2,
             };
@@ -242,7 +238,7 @@ impl Watcher {
                 let cover = Arc::new(cover);
                 {
                     let mut s = self.shared.lock().unwrap();
-                    s.palette = palette;
+                    s.palette = Some(palette);
                     s.cover = Some(cover.clone());
                 }
                 self.sharpen(Some(cover));
@@ -273,7 +269,7 @@ impl Watcher {
                 match result {
                     Ok(Some(big)) => {
                         if s.palette.is_none() {
-                            s.palette = Palette::from_cover(&big.bgra);
+                            s.palette = Some(Palette::from_cover(&big.bgra));
                         }
                         s.cover = Some(Arc::new(big));
                         return;
@@ -317,19 +313,21 @@ impl Watcher {
 
 #[derive(PartialEq, Debug)]
 enum Kind {
+    /// The player in our own window.
+    Own,
     Spotify,
     YouTubeMusic,
     Browser,
     Other,
 }
 
-/// Windows names every app built on WebView2 "msedgewebview2.exe", our own YouTube Music window
+/// Windows names every app built on WebView2 "msedgewebview2.exe", our own window
 /// included, so that name only counts as music while the window is open.
 fn session_kind(s: &Session) -> Result<Kind> {
     let id = s.SourceAppUserModelId()?.to_string();
     let ours = id.eq_ignore_ascii_case("msedgewebview2.exe")
-        && unsafe { windows::Win32::UI::WindowsAndMessaging::FindWindowW(windows::core::w!("nightrust-music"), None) }.is_ok();
-    Ok(if ours { Kind::YouTubeMusic } else { kind(&id) })
+        && unsafe { windows::Win32::UI::WindowsAndMessaging::FindWindowW(windows::core::w!("nightrust-window"), None) }.is_ok();
+    Ok(if ours { Kind::Own } else { kind(&id) })
 }
 
 /// Recognises a player from the app id Windows gives it.
@@ -352,7 +350,7 @@ fn kind(id: &str) -> Kind {
 
 /// `nightrust --now [seconds]`: prints what is detected, for checking a player.
 pub fn report(seconds: u32) {
-    let m = start(crate::config::Config::load().source);
+    let m = start(crate::config::Config::load().follow_others);
     for _ in 0..seconds * 2 {
         std::thread::sleep(Duration::from_millis(500));
         let s = m.state.lock().unwrap().clone();

@@ -26,7 +26,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut cfg = Config::default();
     let pal = cfg.palette();
     let k = 1.5;
-    let (w, h) = if what == "panel" { (panel::W * k, panel::H * k) } else { (1920.0, 1080.0) };
+    let (w, h) = if what == "panel" { (panel::W * k, 1240.0 * k) } else { (1920.0, 1080.0) };
     let target = p.offscreen(w as u32, h as u32)?;
     let night = View {
         cx: w / 2.0, cy: h * scene::NIGHT_LYRICS, w, h: h * 0.8, size: h * 0.085, alpha: 1.0, icons: true, shadow: false,
@@ -36,7 +36,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         let c = crate::media::decode(&std::fs::read(path)?)?;
         let sharp = p.image(c.w, c.h, &c.bgra)?;
         let soft = p.blurred(&sharp, c.w.min(c.h) as f32 * 0.035)?;
-        let pal = Palette::from_cover(&c.bgra).unwrap_or(pal);
+        let pal = Palette::from_cover(&c.bgra);
         p.begin(&target);
         scene::player(&mut p, w, h, Some(&CoverArt { sharp, soft }), "Title", "Artist", true, (0.0, 0.0), 1.0, 1.0);
         glow(&mut p, pal);
@@ -63,7 +63,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                 let info = Info {
                     title: "", artist: "", status: Status::Idle, song: &song, t, displays: 1, autostart: false,
                 };
-                Panel::default().draw(&mut p, k, &mut cfg, pal, &info);
+                Panel::default().draw(&mut p, k, h / k, &mut cfg, pal, &info);
             }
             name => {
                 let style = Style::ALL.into_iter().find(|s| s.name().eq_ignore_ascii_case(name)).ok_or("unknown style")?;

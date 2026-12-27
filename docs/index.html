@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nightrust: lyrics that move with the music</title>
+<meta name="description" content="A Windows music player that puts animated, word-by-word lyrics on your screen.">
+<meta name="theme-color" content="#000000">
+<link rel="icon" href="favicon.ico">
+<style>
+:root{--rose:#f58c9a;--deep:#b3183f;--soft:#ede8e3;--grey:#a39b96;--line:#2a2426}
+*{box-sizing:border-box;margin:0}
+html{background:#000;color:var(--soft);font:17px/1.6 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;scroll-behavior:smooth}
+h1,h2,.lyric{font-family:"Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;letter-spacing:-.02em;text-wrap:balance}
+a{color:var(--rose)}
+:focus-visible{outline:2px solid var(--rose);outline-offset:4px;border-radius:4px}
+.hero{position:relative;min-height:100svh;display:grid;place-content:center;justify-items:center;text-align:center;padding:48px 20px;overflow:hidden}
+#sky{position:absolute;inset:0;width:100%;height:100%}
+.hero>:not(#sky){position:relative}
+.moon{width:132px;height:132px}
+h1{font-size:clamp(3rem,10vw,5.5rem);line-height:1.1;font-weight:700;margin-top:12px}
+.lyric{min-height:1.5em;font-size:clamp(1.35rem,4.6vw,2.3rem);font-weight:700;color:var(--rose);margin:12px 0 28px}
+.lyric span{display:inline-block;white-space:pre;animation:melt .55s cubic-bezier(.2,.7,.2,1) both}
+.lyric.out{opacity:0;filter:blur(8px);transition:.35s}
+@keyframes melt{from{opacity:0;filter:blur(12px);transform:translateY(.28em) scale(.8)}}
+.get{display:inline-block;background:var(--rose);color:#1a080d;font-weight:600;text-decoration:none;padding:13px 32px;border-radius:11px;transition:background .15s}
+.get:hover{background:#ffb3bd}
+.small{color:var(--grey);font-size:.9rem;margin-top:14px}
+main{max-width:1080px;margin:auto;padding:0 20px 96px}
+section{padding-top:96px}
+h2{font-size:clamp(1.7rem,4vw,2.5rem);line-height:1.2;margin-bottom:12px}
+p{max-width:62ch}
+section>p{color:var(--grey)}
+.pick{display:flex;flex-wrap:wrap;gap:8px;margin:28px 0 16px}
+.pick button{font:inherit;font-size:.95rem;color:var(--grey);background:none;border:1px solid var(--line);border-radius:9px;padding:8px 16px;cursor:pointer}
+.pick button:hover{color:var(--soft)}
+.pick button[aria-pressed=true]{color:var(--soft);border-color:var(--rose)}
+img{display:block;width:100%;height:auto}
+.shot{border:1px solid var(--line);border-radius:12px;overflow:hidden;aspect-ratio:16/9}
+.night{margin-top:28px}
+dl{margin-top:28px;border-top:1px solid var(--line)}
+dl div{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:4px 32px;padding:18px 0;border-bottom:1px solid var(--line)}
+dt{font-weight:600}
+dd{margin:0;color:var(--grey)}
+ol{margin:20px 0 28px;padding-left:1.3em;color:var(--grey)}
+li{padding:4px 0}
+b{color:var(--soft)}
+footer{border-top:1px solid var(--line);padding:28px 20px;color:var(--grey);font-size:.88rem}
+footer p{max-width:1040px;margin:auto}
+@media(max-width:600px){dl div{grid-template-columns:1fr}section{padding-top:72px}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+</style>
+</head>
+<body>
+<header class="hero">
+  <canvas id="sky" aria-hidden="true"></canvas>
+  <svg class="moon" viewBox="0 0 32 32" aria-hidden="true">
+    <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f9b4bd"/><stop offset="1" stop-color="#dd6078"/></linearGradient>
+    <mask id="m"><rect width="32" height="32" fill="#fff"/><circle cx="21" cy="11.5" r="11.5" fill="#000"/></mask></defs>
+    <circle cx="15.5" cy="16.5" r="14" fill="url(#g)" mask="url(#m)"/>
+  </svg>
+  <h1>nightrust</h1>
+  <p class="lyric" id="lyric" aria-hidden="true">Your music, with words that move</p>
+  <a class="get" href="https://github.com/4XW1N/nightrust/releases/latest">Download for Windows</a>
+  <p class="small">Windows 10 (1809 or later) and Windows 11, 64-bit</p>
+</header>
+<main>
+  <section>
+    <h2>Six ways to see a song</h2>
+    <p>Each word arrives as it is sung. Pick a style, and nightrust draws it over your desktop in the colours of the album cover.</p>
+    <div class="pick" id="pick" role="group" aria-label="Lyrics style"></div>
+    <div class="shot"><img id="style" src="img/butter.jpg" width="960" height="540" alt="Lyrics in the Butter style"></div>
+  </section>
+  <section>
+    <h2>When you step away</h2>
+    <p>The night screen turns your display into a clock with lyrics and a soft glow. Or let the full-screen player open by itself once the computer has been idle for as long as you choose.</p>
+    <div class="shot night"><img src="img/night.jpg" width="1600" height="900" loading="lazy" alt="The night screen: a clock above animated lyrics, with a rose glow along the edges"></div>
+  </section>
+  <section>
+    <h2>What it does</h2>
+    <dl>
+      <div><dt>Plays your music</dt><dd>YouTube Music or Spotify, in nightrust's own window, with your own account.</dd></div>
+      <div><dt>Follows other players</dt><dd>Music playing in your browser or another app gets lyrics too.</dd></div>
+      <div><dt>Glows with the song</dt><dd>Light runs along the screen edges, follows the loudness and matches the album cover.</dd></div>
+      <div><dt>Blocks ads</dt><dd>uBlock Origin Lite is built into the player and can be switched off.</dd></div>
+      <div><dt>Stays out of the way</dt><dd>Clicks pass straight through the lyrics to whatever is behind them.</dd></div>
+    </dl>
+  </section>
+  <section>
+    <h2>Install it</h2>
+    <ol>
+      <li>Download <b>nightrust-setup</b> from the latest release and open it.</li>
+      <li>The file isn't signed, so Windows may show a warning. Choose <b>More info</b>, then <b>Run anyway</b>.</li>
+      <li>Choose a folder if you want a different one, then press <b>Install</b>. No administrator rights needed.</li>
+    </ol>
+    <a class="get" href="https://github.com/4XW1N/nightrust/releases/latest">Download for Windows</a>
+  </section>
+</main>
+<footer><p>Song titles and artists are sent to LRCLIB to find lyrics and to Apple's music catalogue to find covers. nightrust is not affiliated with YouTube, Spotify or Apple. uBlock Origin Lite is included unmodified under the GPL-3.0.</p></footer>
+<script>
+const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const pick = document.getElementById('pick'), pic = document.getElementById('style');
+for (const name of ['Butter', 'Silk', 'Fisheye', 'Wall', 'Constellation', 'Code']) {
+  const b = document.createElement('button');
+  b.textContent = name;
+  b.setAttribute('aria-pressed', name === 'Butter');
+  b.onclick = () => {
+    for (const o of pick.children) o.setAttribute('aria-pressed', o === b);
+    pic.src = `img/${name.toLowerCase()}.jpg`;
+    pic.alt = `Lyrics in the ${name} style`;
+  };
+  pick.append(b);
+}
+if (!still) {
+  const lines = ['Your music, with words that move', 'Quiet street, the city sleeps', 'Radio on and the lights down low', 'Hold the moon in your open hand', 'Every star is a window glowing'];
+  const el = document.getElementById('lyric');
+  let n = 0;
+  const show = () => {
+    el.classList.remove('out');
+    let i = 0;
+    // Words stay whole when the line wraps; letters inside them arrive one by one.
+    el.replaceChildren(...lines[n++ % lines.length].split(' ').flatMap(word => {
+      const w = document.createElement('span');
+      w.style.animation = 'none';
+      for (const c of word) {
+        const s = document.createElement('span');
+        s.textContent = c;
+        s.style.animationDelay = `${i++ * 45}ms`;
+        w.append(s);
+      }
+      return [w, ' '];
+    }));
+    setTimeout(() => el.classList.add('out'), 3600);
+    setTimeout(show, 4000);
+  };
+  show();
+}
+const cv = document.getElementById('sky'), cx = cv.getContext('2d');
+const stars = Array.from({length: 170}, () => ({u: Math.random(), a: Math.random() * 7, d: .35 + Math.random() * .65, r: Math.random()}));
+function draw(ms) {
+  const k = devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+  if (cv.width !== Math.round(w * k) || cv.height !== Math.round(h * k)) { cv.width = Math.round(w * k); cv.height = Math.round(h * k); }
+  cx.setTransform(k, 0, 0, k, 0, 0);
+  cx.clearRect(0, 0, w, h);
+  for (const s of stars) {
+    const u = (s.u + ms / 1000 * .018 * s.d) % 1, d = 60 + u * u * Math.hypot(w, h) * .6;
+    cx.globalAlpha = Math.min(1, u * 5) * s.d * (.65 + .35 * Math.sin(ms / 700 + s.a * 9)) * .85;
+    cx.fillStyle = s.r > .5 ? '#f5b9c1' : '#ede8e3';
+    cx.beginPath();
+    cx.arc(w / 2 + Math.cos(s.a) * d, h * .36 + Math.sin(s.a) * d, .5 + s.d * u * 1.2, 0, 7);
+    cx.fill();
+  }
+  if (!still) requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+if (still) addEventListener('resize', () => draw(0));
+</script>
+</body>
+</html>

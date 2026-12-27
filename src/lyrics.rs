@@ -115,6 +115,11 @@ fn spread(text: &str, start: f32, next: f32) -> Vec<Word> {
 }
 
 impl Song {
+    /// Whether a line is being sung at `t`, rather than an intro, a break or the ending.
+    pub fn singing(&self, t: f32) -> bool {
+        self.lines.iter().any(|l| l.start <= t && t < l.end)
+    }
+
     fn build(lines: Vec<Vec<Word>>, word_sync: bool) -> Option<Song> {
         let lines: Vec<Line> = lines.into_iter().filter(|w| !w.is_empty()).map(Line::new).collect();
         if lines.is_empty() {
