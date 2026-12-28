@@ -1,6 +1,7 @@
 # Builds the Android app: target\mobile\nightrust-<version>.apk
 # Needs the Android SDK (platform 35, build tools 35, NDK), a JDK, and the Rust Android targets.
-param([string]$Sdk = $(if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { "D:\android-sdk" }))
+# -Inspect makes nightrust-<version>-inspect.apk, whose web pages can be examined over USB. Not for release.
+param([string]$Sdk = $(if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { "D:\android-sdk" }), [switch]$Inspect)
 $root = Split-Path $PSScriptRoot
 $out = "$root\target\mobile\apk"
 function Check($what) { if ($LASTEXITCODE -ne 0) { throw "$what failed" } }
@@ -42,7 +43,7 @@ $version = (Select-String '^version = "(.+)"' "$PSScriptRoot\Cargo.toml" | Selec
 $v = [version]$version
 $code = $v.Major * 10000 + $v.Minor * 100 + $v.Build
 & "$tools\aapt2.exe" compile --dir "$PSScriptRoot\android\res" -o "$out\res.zip"; Check "Compiling resources"
-& "$tools\aapt2.exe" link -o "$out\bare.apk" -I $platform --manifest "$PSScriptRoot\android\AndroidManifest.xml" --min-sdk-version 26 --target-sdk-version 35 --version-code $code --version-name $version "$out\res.zip"
+& "$tools\aapt2.exe" link -o "$out\bare.apk" -I $platform --manifest "$PSScriptRoot\android\AndroidManifest.xml" --min-sdk-version 26 --target-sdk-version 35 --version-code $code --version-name $version $(if ($Inspect) { "--debug-mode" }) "$out\res.zip"
 Check "Packing resources"
 # Stored, not compressed: Android loads the library straight from the app file.
 jar --update --file "$out\bare.apk" --no-compress --no-manifest -C "$out\pack" .; Check "Packing the app"
@@ -55,6 +56,6 @@ if (-not (Test-Path $key)) {
     keytool -genkeypair -keystore $key -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
     Check "Making the signing key"
 }
-$apk = "$root\target\mobile\nightrust-$version.apk"
+$apk = "$root\target\mobile\nightrust-$version$(if ($Inspect) { "-inspect" }).apk"
 & "$tools\apksigner.bat" sign --ks $key --ks-pass pass:android --ks-key-alias androiddebugkey --out $apk "$out\aligned.apk"; Check "Signing"
 "Made $apk"

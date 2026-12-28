@@ -213,16 +213,12 @@ fn player_page(key: &str) -> String {
     let bridge = format!("<script>{}</script>\n<script>", BRIDGE.replace("KEY", key));
     include_str!("../../src/player.html").replacen("<script>", &bridge, 1)
 }
-/// Safe to run more than once: only the first run in a page counts. Spotify's desktop page needs the width.
+/// Safe to run more than once: only the first run in a page counts.
 fn spotify_script(key: &str) -> String {
-    let wide = r#"const wide = () => { let m = document.querySelector('meta[name=viewport]');
-        if (!m && document.head) { m = document.createElement('meta'); m.name = 'viewport'; document.head.append(m); }
-        if (m && m.content !== 'width=1300') m.content = 'width=1300'; };
-        wide(); new MutationObserver(wide).observe(document, {childList: true, subtree: true});"#;
     format!(
-        "if (location.hostname === 'open.spotify.com' && !window.__nr) {{ {} {wide}\n{}\n}}",
+        "if (location.hostname === 'open.spotify.com' && !window.__nr) {{ {}\n{}\n}}",
         BRIDGE.replace("KEY", key),
-        include_str!("../../src/spotify.js")
+        include_str!("spotify.js")
     )
 }
 

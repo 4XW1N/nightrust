@@ -26,8 +26,6 @@ final class Engine extends FrameLayout {
     private static final String SPOTIFY_PAGE = "https://open.spotify.com/";
     private static final String SIGN_IN = "https://accounts.google.com/ServiceLogin?ltmpl=music&service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26hl%3Den%26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F";
     private static final String SPOTIFY_SIGN_IN = "https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F";
-    /** Spotify's web player exists only for computers. */
-    private static final String DESKTOP = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%s Safari/537.36";
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Host host;
@@ -173,21 +171,7 @@ final class Engine extends FrameLayout {
         signing = false;
         Native.setSigning(false);
         Native.stopped();
-        dress(service == SPOTIFY);
         web.loadUrl(service == SPOTIFY ? SPOTIFY_PAGE : PAGE);
-    }
-
-    /** Spotify gets a computer's page; everything else, sign-in included, the phone's own. */
-    private void dress(boolean desktop) {
-        WebSettings s = web.getSettings();
-        String agent = WebSettings.getDefaultUserAgent(getContext());
-        if (desktop) {
-            java.util.regex.Matcher m = java.util.regex.Pattern.compile("Chrome/([0-9.]+)").matcher(agent);
-            agent = String.format(DESKTOP, m.find() ? m.group(1) : "130.0.0.0");
-        }
-        s.setUserAgentString(agent);
-        s.setUseWideViewPort(desktop);
-        s.setLoadWithOverviewMode(desktop);
     }
 
     /** Hands on what the Rust side wants to tell the page. */
@@ -201,7 +185,6 @@ final class Engine extends FrameLayout {
         if (web == null) return;
         signing = true;
         Native.setSigning(true);
-        dress(false);
         web.loadUrl(service == SPOTIFY ? SPOTIFY_SIGN_IN : SIGN_IN);
         web.requestFocus();
         host.changed();

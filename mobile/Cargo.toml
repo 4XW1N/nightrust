@@ -1,6 +1,6 @@
 [package]
 name = "nightrust-mobile"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2024"
 description = "Full-screen lyrics player for Android"
 
