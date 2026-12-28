@@ -8,9 +8,18 @@
 mod config;
 mod install;
 #[allow(dead_code)]
+#[path = "../../../src/motion.rs"]
+mod motion;
+#[allow(dead_code)]
 #[path = "../../../src/painter.rs"]
 mod painter;
 mod show;
+/// The painter asks this about lyrics; the setup only writes English.
+mod styles {
+    pub fn joined(_: &str) -> bool {
+        false
+    }
+}
 
 use painter::{Painter, wide};
 use show::{H, Hit, Moon, Phase, Show, W};

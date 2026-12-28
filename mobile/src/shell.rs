@@ -3,6 +3,7 @@
 use super::sheet::Sheet;
 use super::{Access, Player, Tap, UI};
 use crate::config::{Rgb, Service};
+use crate::drop::Spring;
 use crate::music::Kind;
 use crate::painter::{Align, Icon, LINE_H, Rect, rect};
 use crate::styles::smooth;
@@ -11,14 +12,23 @@ use std::time::Instant;
 const MOON: Rgb = Rgb(0.96, 0.55, 0.60);
 // The colours of the PC version's panel.
 pub(super) const BG: Rgb = Rgb(0.055, 0.051, 0.051);
-const RAISED: Rgb = Rgb(0.086, 0.080, 0.079);
+pub(super) const RAISED: Rgb = Rgb(0.086, 0.080, 0.079);
+/// Text on ivory, and the inside of fields.
+pub(super) const INK: Rgb = Rgb(0.08, 0.05, 0.05);
+pub(super) const CARD: Rgb = Rgb::BLACK;
 pub(super) const LINE: Rgb = Rgb(0.17, 0.16, 0.155);
 pub(super) const TEXT: Rgb = Rgb(0.90, 0.88, 0.85);
 pub(super) const MUTED: Rgb = Rgb(0.60, 0.575, 0.545);
-/// Seconds for a half to fill the screen, for its page to appear and for the settings to open.
+/// Seconds for a half to fill the screen and for its page to appear.
 const GROW: f32 = 0.42;
 const REVEAL: f32 = 0.25;
-const DRAWER: f32 = 0.28;
+/// Upward or downward speed, in screen widths a second, that opens or closes the settings.
+const FLICK: f32 = 0.5;
+/// How much of the way a slow pull has to go for the same.
+const PULLED: f32 = 0.2;
+/// Seconds the opening takes, and from when on the halves can be touched.
+const INTRO: f32 = 1.75;
+const READY: f32 = 1.1;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Side {
@@ -60,10 +70,15 @@ pub struct Shell {
     top: Side,
     grow: f32,
     reveal: f32,
-    pub(super) drawer: f32,
+    /// How far the settings are open; springs a little past both ends.
+    pub(super) drawer: Spring,
+    /// A finger on the settings bar: where it was put, how far they were open, whether it moved.
+    pull: Option<(f32, f32, bool)>,
     pub settings: bool,
     pub(super) sheet: Sheet,
     last: Instant,
+    /// Seconds into the opening.
+    intro: f32,
     /// On Spotify's side: its own app is used instead of the library here.
     pub app: bool,
     /// Room Android's bars take at the top and bottom.
@@ -71,9 +86,20 @@ pub struct Shell {
 }
 impl Shell {
     pub fn new() -> Shell {
-        Shell { side: None, top: Side::YouTubeMusic, grow: 0.0, reveal: 0.0, drawer: 0.0, settings: false, sheet: Sheet::new(), last: Instant::now(), app: false, edges: (0.0, 0.0) }
+        Shell { side: None, top: Side::YouTubeMusic, grow: 0.0, reveal: 0.0, drawer: Spring::default(), pull: None, settings: false, sheet: Sheet::new(), last: Instant::now(), intro: INTRO, app: false, edges: (0.0, 0.0) }
+    }
+    /// Plays the opening from its first moment.
+    pub fn introduce(&mut self) {
+        if self.side.is_none() {
+            (self.intro, self.last) = (0.0, Instant::now());
+        }
+    }
+    /// How far a part of the opening is that begins at `from` and takes `time` seconds.
+    fn part(&self, from: f32, time: f32) -> f32 {
+        if self.intro >= INTRO { 1.0 } else { ((self.intro - from) / time).clamp(0.0, 1.0) }
     }
     pub fn open(&mut self, s: Side) {
+        self.intro = INTRO;
         (self.side, self.top) = (Some(s), s);
     }
     /// Open without the movement, for coming back from the player.
@@ -82,7 +108,7 @@ impl Shell {
         (self.grow, self.reveal) = (1.0, 1.0);
     }
     pub fn close(&mut self) {
-        (self.side, self.settings, self.reveal) = (None, false, 0.0);
+        (self.side, self.settings, self.reveal, self.pull) = (None, false, 0.0, None);
     }
     pub(super) fn grown(&self) -> bool {
         self.grow >= 1.0
@@ -96,8 +122,10 @@ impl Shell {
         let open = self.side.is_some() as u8 as f32;
         let a = go(&mut self.grow, open, GROW);
         let b = go(&mut self.reveal, if a { 0.0 } else { open }, REVEAL);
-        let c = go(&mut self.drawer, self.settings as u8 as f32, DRAWER);
-        a || b || c
+        let held = self.pull.is_some_and(|p| p.2);
+        let c = !held && self.drawer.step(self.settings as u8 as f32, 260.0, 26.0, 0.0005, dt);
+        self.intro = (self.intro + dt).min(INTRO);
+        a || b || c || self.intro < INTRO
     }
 }
 
@@ -141,6 +169,16 @@ fn blend(a: Rgb, b: Rgb, k: f32) -> Rgb {
     Rgb(mix(a.0, b.0, k), mix(a.1, b.1, k), mix(a.2, b.2, k))
 }
 
+/// Fast first, then gently to a stop.
+fn glide(x: f32) -> f32 {
+    1.0 - (1.0 - x).powi(3)
+}
+/// Goes a little too far and comes back.
+fn pop(x: f32) -> f32 {
+    let y = x - 1.0;
+    1.0 + 2.4 * y * y * y + 1.4 * y * y
+}
+
 impl Player {
     fn lines(&self) -> f32 {
         if self.access == Access::Denied { 4.0 } else { 2.0 }
@@ -148,6 +186,39 @@ impl Player {
 
     pub(super) fn room(&self) -> Room {
         room(self.size.0, self.size.1, self.shell.edges)
+    }
+
+    /// A finger comes down. Returns whether it is on the settings bar, or on the top of the open sheet.
+    pub(super) fn press_bar(&mut self, x: f32, y: f32) -> bool {
+        self.shell.pull = None;
+        let (r, s) = (self.room(), &self.shell);
+        if !self.starting() || s.side.is_none() || !s.grown() {
+            return false;
+        }
+        let on = if s.settings { y >= r.header.h && y < super::sheet::list(&r).y } else { r.bar.has(x, y) };
+        if on {
+            self.shell.pull = Some((y, s.drawer.x.clamp(0.0, 1.0), false));
+        }
+        on
+    }
+    /// The sheet follows the finger.
+    pub(super) fn drag_bar(&mut self, y: f32) -> bool {
+        let r = self.room();
+        let Some((from, open, moved)) = &mut self.shell.pull else { return false };
+        *moved = true;
+        let k = *open + (*from - y) / (r.bar.y - r.header.h).max(1.0);
+        self.shell.drawer = Spring::at(k.clamp(0.0, 1.0));
+        true
+    }
+    pub(super) fn release_bar(&mut self, vy: f32, taken: bool) {
+        let r = self.room();
+        if !self.shell.pull.take().is_some_and(|p| p.2) || taken {
+            return;
+        }
+        let fast = r.u * FLICK;
+        self.shell.settings = if vy.abs() > fast { vy < 0.0 } else { self.shell.drawer.x > if self.shell.settings { 1.0 - PULLED } else { PULLED } };
+        // It goes on at the speed of the finger.
+        self.shell.drawer.v = (-vy / (r.bar.y - r.header.h).max(1.0)).clamp(-6.0, 6.0);
     }
 
     /// Heights taken by the header and the closed settings bar.
@@ -171,7 +242,46 @@ impl Player {
     /// The moon and the name, with their left end at `x`.
     fn brand(&mut self, x: f32, y: f32, size: f32) {
         self.p.icon(Icon::Moon, x + size * 0.5, y, size * 0.5, MOON, 1.0);
-        self.label("NightRust", x + size * 1.3, y, size, 700, Align::Left, Rgb::WHITE, 1.0);
+        self.label("NightRust", x + size * 1.3, y, size, 600, Align::Left, TEXT, 1.0);
+    }
+
+    /// Rings of light that spread from the moon.
+    fn rings(&mut self, w: f32, y: f32, u: f32, big: f32) {
+        for (from, a) in [(0.5, 0.6), (0.66, 0.3)] {
+            let k = self.shell.part(from, 0.85);
+            if k > 0.0 && k < 1.0 {
+                self.p.ring(w / 2.0, y, mix(big, u * 0.8, glide(k)), mix(u * 0.014, 1.0, k), MOON, a * (1.0 - k));
+            }
+        }
+    }
+
+    /// The moon rises, glass closes around it and stretches, and the name appears in it.
+    fn arrive(&mut self, w: f32, y: f32, u: f32, big: f32, pill: f32) {
+        let whole = (self.p.text_width("NightRust", UI, 1.0, 600) + 1.3) * big;
+        let (rise, land) = (self.shell.part(0.1, 0.6), smooth(self.shell.part(0.7, 0.5)));
+        let glass = smooth(self.shell.part(0.55, 0.3));
+        if glass > 0.0 {
+            let long = mix(pill, whole + 1.6 * big, land);
+            self.p.glass(rect((w - long) / 2.0, y - pill / 2.0, long, pill), pill / 2.0, Rgb::BLACK, 0.45, glass);
+        }
+        if rise > 0.0 {
+            let up = 1.0 - glide(rise);
+            let x = mix(w / 2.0 - u * 0.2 * up, (w - whole + big) / 2.0, land);
+            let (my, r) = (y + u * 0.32 * up, mix(big * 0.8, big * 0.5, land) * pop(rise).max(0.0));
+            let a = smooth(rise * 2.0);
+            for k in [2.6, 2.0, 1.5] {
+                self.p.circle(x, my, r * k, MOON, 0.05 * a * (1.0 - land));
+            }
+            self.p.icon(Icon::Moon, x, my, r, MOON, a);
+        }
+        let left = (w - whole) / 2.0 + big * 1.3;
+        for (i, c) in "NightRust".char_indices() {
+            let k = glide(self.shell.part(0.86 + i as f32 * 0.045, 0.35));
+            if k > 0.0 {
+                let x = left + self.p.text_width(&"NightRust"[..i], UI, big, 600);
+                self.label(&c.to_string(), x - big * 0.4 * (1.0 - k), y, big, 600, Align::Left, TEXT, k);
+            }
+        }
     }
 
     pub(super) fn draw_shell(&mut self, w: f32, h: f32) -> bool {
@@ -183,12 +293,13 @@ impl Player {
         let reveal = if self.signing { self.shell.reveal } else { 0.0 };
         let half = h / 2.0;
         let big = u * 0.085;
-        let name = self.p.text_width("NightRust", UI, 1.0, 700) + 1.3;
+        let name = self.p.text_width("NightRust", UI, 1.0, 600) + 1.3;
         let pill = big * 2.1;
         let other = top.other();
         if g < 1.0 {
             self.side(other, 0.0, w, h, &r, pill);
-            self.p.fill(rect(0.0, half - 1.0, w, 2.0), 0.0, LINE, 1.0);
+            let seam = w * glide(self.shell.part(0.7, 0.7));
+            self.p.fill(rect((w - seam) / 2.0, half - 1.0, seam, 2.0), 0.0, LINE, 1.0);
         }
         // Once open, the page shows through the middle.
         let c = blend(top.colour(), BG, g);
@@ -203,6 +314,14 @@ impl Player {
             self.p.fill(rect(0.0, y, w, mix(half, h, g)), 0.0, c, 1.0);
         }
         self.side(top, g, w, h, &r, pill);
+        // The songs run under everything that follows.
+        let inside = g >= 1.0 && !self.signing && self.shell.side.is_some();
+        if inside {
+            moving |= self.draw_browse(&r, self.shell.reveal);
+        } else {
+            self.rings(w, half, u, big);
+            self.p.behind_glass();
+        }
         // The corner shows the other service, because a touch there switches to it.
         if g > 0.0 {
             let small = u * 0.038;
@@ -213,23 +332,24 @@ impl Player {
         let size = mix(big, u * 0.052, g);
         let x = mix(w / 2.0 - name * big / 2.0, u * 0.05, g);
         let y = mix(half, self.shell.edges.0 + u * 0.075, g);
+        if self.shell.intro < INTRO {
+            self.arrive(w, half, u, big, pill);
+            return true;
+        }
         if g < 1.0 {
             let pad = big * 0.8;
-            self.p.fill(rect(x - pad, y - pill / 2.0, name * size + 2.0 * pad, pill), pill / 2.0, Rgb::BLACK, 1.0 - g);
+            self.p.glass(rect(x - pad, y - pill / 2.0, name * size + 2.0 * pad, pill), pill / 2.0, Rgb::BLACK, 0.45, 1.0 - g);
         }
         self.brand(x, y, size);
 
         if g >= 1.0 {
-            if !self.signing && self.shell.side.is_some() {
-                moving |= self.draw_browse(&r, self.shell.reveal);
-                if self.outside() {
-                    self.spotify(&r.below_tabs());
-                }
+            if inside && self.outside() {
+                self.spotify(&r.below_tabs());
             }
             moving |= self.settings(&r, w, h, dt);
         }
         // As on the PC, the light shows while something plays and while it is being set up.
-        if self.cfg.show_glow && !self.signing && (self.music.playing || self.shell.drawer > 0.0) {
+        if self.cfg.show_glow && !self.signing && (self.music.playing || self.shell.drawer.x > 0.0) {
             self.edge_light();
             moving = true;
         }
@@ -240,16 +360,19 @@ impl Player {
     fn side(&mut self, s: Side, g: f32, w: f32, h: f32, r: &Room, pill: f32) {
         let (half, u) = (h / 2.0, r.u);
         let (y0, y1) = if s == Side::YouTubeMusic { (self.shell.edges.0, half - pill / 2.0) } else { (half + pill / 2.0, h - self.shell.edges.1) };
+        // In the opening the halves come in from the top and the bottom.
+        let come = glide(self.shell.part(0.75, 0.8));
         if g == 0.0 {
-            self.p.fill(rect(0.0, if s == Side::YouTubeMusic { 0.0 } else { half }, w, half), 0.0, s.colour(), 1.0);
+            self.p.fill(rect(0.0, if s == Side::YouTubeMusic { 0.0 } else { half }, w, half), 0.0, blend(Rgb::BLACK, s.colour(), come), 1.0);
         }
         let k = (u * 0.12).min((y1 - y0) * 0.2);
-        let mid = (y0 + y1) / 2.0;
-        let a = 1.0 - g * 2.5;
+        let away = u * 0.3 * (1.0 - come);
+        let mid = (y0 + y1) / 2.0 + if s == Side::YouTubeMusic { -away } else { away };
+        let a = (1.0 - g * 2.5) * come;
         if a > 0.0 {
             self.p.icon(s.icon(), w / 2.0, mid - k * 0.75, k * (1.0 + g), Rgb::WHITE, a);
-            self.label(s.name(), w / 2.0, mid + k * 0.95, k * 0.56, 700, Align::Center, Rgb::WHITE, a);
-            self.label(s.hint(), w / 2.0, mid + k * 1.6, k * 0.32, 400, Align::Center, Rgb::WHITE, a * 0.8);
+            self.label(s.name(), w / 2.0, mid + k * 0.95, k * 0.56, 600, Align::Center, TEXT, a);
+            self.label(s.hint(), w / 2.0, mid + k * 1.6, k * 0.32, 400, Align::Center, TEXT, a * 0.75);
         }
     }
 
@@ -269,14 +392,14 @@ impl Player {
             (&["Pick a song in Spotify, then come back.", "Its lyrics fill this screen."], ("Open Spotify", "Open player"))
         };
         for (i, s) in text.iter().enumerate() {
-            self.label(s, r.page.w / 2.0, y + line * (i as f32 + 0.5), line * 0.66, 400, Align::Center, Rgb::WHITE, 0.85);
+            self.label(s, r.page.w / 2.0, y + line * (i as f32 + 0.5), line * 0.66, 400, Align::Center, TEXT, 1.0);
         }
         self.button(first, buttons.0, true);
         self.button(second, buttons.1, false);
         if self.access == Access::Denied {
             for (i, s) in ["Greyed out? In App info, tap ⋮ at the top,", "then “Allow restricted settings”."].iter().enumerate() {
                 let y = second.y + second.h + line * (0.7 + i as f32 * 0.9);
-                self.label(s, r.page.w / 2.0, y, line * 0.58, 400, Align::Center, Rgb::WHITE, 0.65);
+                self.label(s, r.page.w / 2.0, y, line * 0.58, 400, Align::Center, MUTED, 1.0);
             }
         }
     }
@@ -285,6 +408,10 @@ impl Player {
         let (w, h) = self.size;
         let r = room(w, h, self.shell.edges);
         if self.shell.side.is_none() {
+            // A touch before the halves are there only ends the opening.
+            if std::mem::replace(&mut self.shell.intro, INTRO) < READY {
+                return Tap::Nothing;
+            }
             let side = if y < h / 2.0 { Side::YouTubeMusic } else { Side::Spotify };
             self.shell.open(side);
             (self.shell.app, self.signing) = (false, false);
@@ -409,6 +536,31 @@ mod tests {
     }
 
     #[test]
+    fn the_opening_plays_once_and_a_touch_ends_it() {
+        for (w, h) in SCREENS {
+            let mut p = player();
+            p.access = Access::Nothing;
+            p.size = (w, h);
+            p.shell.introduce();
+            assert_eq!(p.tap(w / 2.0, h * 0.2), Tap::Nothing);
+            assert!(p.shell.side.is_none() && p.shell.intro == INTRO);
+            assert_eq!(p.tap(w / 2.0, h * 0.2), Tap::OpenYouTubeMusic);
+            p.shell.introduce();
+            assert_eq!(p.shell.intro, INTRO, "no opening over an open side");
+            p.shell.close();
+            settle(&mut p);
+            p.shell.introduce();
+            let mut n = 0;
+            while p.shell.step(0.02) {
+                p.frame(w, h, 0.0, false);
+                n += 1;
+                assert!(n < 100);
+            }
+            assert!(n > 20 && !p.shell.step(0.02));
+        }
+    }
+
+    #[test]
     fn spotify_explains_itself_until_allowed() {
         for (w, h) in SCREENS {
             let mut p = player();
@@ -442,6 +594,47 @@ mod tests {
         // A touch above the sheet closes it.
         p.tap(w / 2.0, p.hole()[0] / 2.0);
         assert!(!p.shell.settings);
+    }
+
+    #[test]
+    fn the_settings_follow_a_finger() {
+        for (w, h) in SCREENS {
+            let mut p = player();
+            p.size = (w, h);
+            p.access = Access::Nothing;
+            p.shell.stay(Side::YouTubeMusic);
+            let u = p.room().u;
+            let bar = h - 10.0;
+            assert!(!p.press(w / 2.0, bar) && p.drag(w / 2.0, bar - u * 0.1));
+            assert!(p.shell.drawer.x > 0.0 && p.shell.drawer.x < 1.0);
+            // Let go early it falls back, flicked it opens.
+            p.release(0.0, 0.0);
+            assert!(!p.shell.settings);
+            settle(&mut p);
+            assert_eq!(p.shell.drawer.x, 0.0);
+            // A pull of a third of the way is enough without any speed.
+            p.press(w / 2.0, bar);
+            p.drag(w / 2.0, bar - (p.room().bar.y - p.room().header.h) * 0.35);
+            p.release(0.0, 0.0);
+            assert!(p.shell.settings);
+            p.shell.settings = false;
+            settle(&mut p);
+            p.press(w / 2.0, bar);
+            p.drag(w / 2.0, bar - u * 0.1);
+            p.release(0.0, -3.0 * u);
+            assert!(p.shell.settings);
+            settle(&mut p);
+            assert_eq!(p.shell.drawer.x, 1.0);
+            let top = p.hole()[0] + u * 0.05;
+            p.press(w / 2.0, top);
+            p.drag(w / 2.0, h);
+            p.release(f32::NAN, f32::NAN);
+            assert!(p.shell.settings, "a touch taken away closes nothing");
+            p.press(w / 2.0, top);
+            p.drag(w / 2.0, h);
+            p.release(0.0, 0.0);
+            assert!(!p.shell.settings);
+        }
     }
 
     #[test]

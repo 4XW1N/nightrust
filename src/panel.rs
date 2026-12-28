@@ -64,6 +64,8 @@ pub struct Panel {
     pub motion: Motion,
     drag: Option<&'static str>,
     scroll: f32,
+    /// Where the pointer was last, for the light on the glass.
+    lamp: (f32, f32),
     /// Height of everything, measured by the previous frame.
     full: f32,
 }
@@ -113,6 +115,48 @@ impl Ui<'_> {
             self.p.circle(x * k, y * k, r * k, c, self.a);
         }
     }
+    /// Floating glass; `tint` is how much of the dark colour lies over what is behind it.
+    pub fn glass(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, tint: f32) {
+        let k = self.k;
+        if self.p.in_view(y * k, (y + h) * k) {
+            self.p.pane(rect(x * k, y * k, w * k, h * k), r * k, RAISED, tint, self.a);
+        }
+    }
+    pub fn bead(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        let k = self.k;
+        if self.p.in_view(y * k, (y + h) * k) {
+            self.p.bead(rect(x * k, y * k, w * k, h * k), self.a);
+        }
+    }
+    /// The glass knob of a slider around `x`, `y`; `grown` (0..1) while pointed at or held.
+    pub fn knob(&mut self, x: f32, y: f32, grown: f32, c: Rgb) {
+        let (w, h) = (20.0 + 6.0 * grown, 13.0 + 4.0 * grown);
+        self.fill(x - w / 2.0, y - h / 2.0, w, h, h / 2.0, RAISED.mix(c, 0.35));
+        // The filled part of the bar, seen through the glass.
+        self.fill(x - w / 2.0 + 3.0, y - 2.5, w / 2.0, 5.0, 2.5, c);
+        self.bead(x - w / 2.0, y - h / 2.0, w, h);
+    }
+    /// The marker of a row of choices: a light pill that lifts into a drop of glass and stretches on
+    /// its way to another one. Returns how much of it lies under each of `places` (left, width).
+    pub fn drop(&mut self, id: &str, places: &[(f32, f32)], on: usize, y: f32, h: f32) -> Vec<f32> {
+        let (left, wide) = places[on];
+        let (a, b) = (key((id, "left")), key((id, "right")));
+        let right = left + wide;
+        let onward = self.mo.at(a).is_some_and(|x| left > x);
+        let l = self.mo.to(a, left, if onward { Feel::Trail } else { Feel::Lead });
+        let r = self.mo.to(b, right, if onward { Feel::Lead } else { Feel::Trail }).max(l + h * 0.6);
+        let away = (l - left).abs().max((r - right).abs()) > 5.0;
+        let lift = self.mo.to(key((id, "lift")), away as u8 as f32, Feel::Snappy).clamp(0.0, 1.1);
+        // The longer the thinner, as if there were only so much of it.
+        let thin = ((r - l) / wide - 1.0).clamp(0.0, 1.0) * 0.16;
+        let tall = h * (1.0 - thin) + 5.0 * lift;
+        let top = y + (h - tall) / 2.0;
+        let solid = 1.0 - 0.88 * lift.min(1.0);
+        self.faded(solid, |ui| ui.fill(l, top, r - l, tall, tall / 2.0, TEXT));
+        self.faded(lift.min(1.0), |ui| ui.bead(l, top, r - l, tall));
+        let shown = solid * self.a;
+        places.iter().map(|&(x, w)| ((r.min(x + w) - l.max(x)) / w.min(wide)).clamp(0.0, 1.0).powi(2) * shown).collect()
+    }
     /// Draws with only part of the present opacity.
     pub fn faded(&mut self, a: f32, draw: impl FnOnce(&mut Self)) {
         let before = self.a;
@@ -151,7 +195,8 @@ impl Ui<'_> {
         let tx = x + w - 36.0;
         self.fill(tx, y + 6.0, 36.0, 20.0, 10.0, LINE.mix(Rgb::WHITE, hover * 0.08).mix(self.pal.accent, lit));
         let left = tx + 3.0 + u * 16.0 - wide * lit;
-        self.fill(left, y + 9.0, 14.0 + wide, 14.0, 7.0, MUTED.mix(Rgb::WHITE, lit));
+        self.fill(left, y + 9.0, 14.0 + wide, 14.0, 7.0, MUTED.mix(self.pal.accent.mix(Rgb::WHITE, 0.45), lit));
+        self.bead(left, y + 9.0, 14.0 + wide, 14.0);
         hit
     }
     #[allow(clippy::too_many_arguments)]
@@ -173,8 +218,8 @@ impl Ui<'_> {
         self.fill(x, y + 26.0, (w * u).max(4.0), 4.0, 2.0, self.pal.lyric);
         let near = held || (self.drag.is_none() && self.over(x - 6.0, y + 16.0, w + 12.0, 24.0));
         let size = if held { 1.0 } else if near { 0.5 } else { 0.0 };
-        let r = 6.0 + 2.0 * self.mo.to(key(("knob", label)), size, Feel::Snappy);
-        self.circle(x + w * u, y + 28.0, r, TEXT);
+        let grown = self.mo.to(key(("knob", label)), size, Feel::Snappy);
+        self.knob(x + w * u, y + 28.0, grown, self.pal.lyric);
         changed
     }
     pub fn button(&mut self, x: f32, y: f32, w: f32, label: &str, primary: bool) -> bool {
@@ -185,10 +230,15 @@ impl Ui<'_> {
         let (bg, fg) = if primary {
             (self.pal.lyric.mix(Rgb::WHITE, hover * 0.25), INK)
         } else {
-            (LINE.mix(Rgb::WHITE, hover * 0.08), TEXT)
+            (LINE, TEXT)
         };
         self.grow(x, y, w, 34.0, s);
-        self.fill(x, y, w, 34.0, 8.0, bg);
+        if primary {
+            self.fill(x, y, w, 34.0, 17.0, bg);
+        } else {
+            self.glass(x, y, w, 34.0, 17.0, 0.45);
+            self.faded(hover * 0.08, |ui| ui.fill(x, y, w, 34.0, 17.0, Rgb::WHITE));
+        }
         self.text(label, x + w / 2.0, y + 8.0, 13.5, 600, Align::Center, fg);
         self.p.reset();
         self.clicked(x, y, w, 34.0)
@@ -207,6 +257,16 @@ impl Ui<'_> {
             right -= 4.0;
         }
     }
+}
+
+/// The light on the glass drifts after the pointer, and stays where that left.
+pub fn lamp(p: &mut Painter, mo: &mut Motion, at: &mut (f32, f32), input: &Input, w: f32, h: f32, k: f32) {
+    if input.x >= 0.0 {
+        *at = (input.x, input.y);
+    }
+    let x = mo.to(key("lamp x"), at.0, Feel::Glide);
+    let y = mo.to(key("lamp y"), at.1, Feel::Glide);
+    p.light((x * k, y * k), w * k, h * k, k);
 }
 
 const X: f32 = 20.0;
@@ -234,6 +294,7 @@ impl Panel {
         let scrolling = self.drag == Some("scroll");
         self.motion.begin();
         let scroll = self.motion.to(key("scroll"), self.scroll, Feel::Glide);
+        lamp(p, &mut self.motion, &mut self.lamp, &self.input, W, h, k);
         let mut ui = Ui { p, k, pal, input: &self.input, drag: &mut self.drag, mo: &mut self.motion, a: 1.0 };
         let mut changed = false;
         let (x, w) = (X, 332.0);
@@ -257,16 +318,17 @@ impl Panel {
         // ---- music service ----
         ui.heading("Music player", y);
         y += 24.0;
-        ui.fill(x, y, w, 36.0, 10.0, RAISED);
+        ui.glass(x, y, w, 36.0, 18.0, 0.5);
         let chosen = SERVICES.iter().position(|s| s.1 == cfg.service).unwrap_or(0);
         let each = (w - 4.0) / SERVICES.len() as f32;
-        let at = ui.mo.to(key("service"), chosen as f32 * each, Feel::Glide);
-        ui.fill(x + 2.0 + at, y + 2.0, each, 32.0, 8.0, LINE);
+        let places: Vec<_> = (0..SERVICES.len()).map(|n| (x + 2.0 + n as f32 * each, each)).collect();
+        // Scrolling moves the row up and down only, so the drop follows sideways changes alone.
+        let under = ui.drop("service", &places, chosen, y + 2.0, 32.0);
         for (n, (name, service)) in SERVICES.into_iter().enumerate() {
             let fx = x + 2.0 + n as f32 * each;
             let over = ui.over(fx, y, each, 36.0);
             let lit = ui.hover(key(("service", n)), over || n == chosen);
-            ui.text(name, fx + each / 2.0, y + 9.0, 13.5, 600, Align::Center, MUTED.mix(TEXT, lit));
+            ui.text(name, fx + each / 2.0, y + 9.0, 13.5, 600, Align::Center, MUTED.mix(TEXT, lit).mix(INK, under[n]));
             if ui.clicked(fx, y, each, 36.0) && n != chosen {
                 cfg.service = service;
                 changed = true;

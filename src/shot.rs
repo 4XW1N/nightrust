@@ -1,6 +1,7 @@
 //! `nightrust --shot <what> <seconds> <out.bmp> [lyricsfile.json [style]]`: renders one frame without
 //! opening a window. `what` is a style name, `night`, `desktop`, `player:<image>`, `panel` or
-//! `library:<items.json>`, whose songs and lists are shown as a search with the first song playing.
+//! `library:<items.json>`, whose songs and lists are shown as a search with the first song playing;
+//! `library:<items.json>#<pixels>` scrolls down first.
 use crate::config::{Config, Palette, Rgb, Style};
 use crate::lyrics::{Song, Status};
 use crate::painter::{Painter, rect};
@@ -103,6 +104,7 @@ fn library(
 ) -> Result<(), Box<dyn Error>> {
     use crate::library::{Library, Thumbs, sung};
     use crate::music::{Kind, Load, Player, Shelf};
+    let (path, scroll) = path.rsplit_once('#').and_then(|(p, n)| Some((p, n.parse().ok()?))).unwrap_or((path, 0.0));
     let shelves: Vec<Shelf> = serde_json::from_str(&std::fs::read_to_string(path)?)?;
     let mut m = Player::new(0.7);
     (m.ready, m.playing) = (true, true);
@@ -118,6 +120,8 @@ fn library(
     (l.input.x, l.input.y) = (400.0, 184.0);
     // Covers arrive while drawing.
     for _ in 0..40 {
+        // The first drawing does not know the page's length yet and would undo this.
+        m.page_mut().scroll = scroll;
         thumbs.arrive(p);
         p.begin(target);
         l.draw(p, k, w, h, pal, &mut m, &mut thumbs, false);

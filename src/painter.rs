@@ -14,6 +14,10 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{Interface, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
+// The setup includes this file by its path, so the folder has to be named.
+#[path = "painter/glass.rs"]
+mod glass;
+
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -74,6 +78,7 @@ pub struct Painter {
     bottom: f32,
     edge: Option<(u32, u32, ID2D1Bitmap1)>,
     font: String,
+    glass: glass::Glass,
 }
 
 impl Painter {
@@ -117,6 +122,7 @@ impl Painter {
                 bottom: 0.0,
                 edge: None,
                 font: "Segoe UI Variable Display".into(),
+                glass: Default::default(),
             })
         }
     }
@@ -193,6 +199,7 @@ impl Painter {
         if self.runs.len() > 4000 {
             self.runs.clear();
         }
+        self.glass.reset();
         unsafe {
             self.bottom = target.GetPixelSize().height as f32;
             self.dc.SetTarget(target);
@@ -589,6 +596,7 @@ impl Painter {
     /// Frees GPU memory held by this device's pool, called when everything is hidden.
     pub fn trim(&mut self) {
         self.masks.clear();
+        self.glass.clear();
         unsafe { self.device.ClearResources(0) }
     }
 }

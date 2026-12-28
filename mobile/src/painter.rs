@@ -243,6 +243,21 @@ impl Painter {
         self.out.extend(colours.iter().map(|(c, a)| argb(*c, *a)));
     }
 
+    /// Takes what is drawn so far as the view through the glass that follows. Not inside a clip.
+    pub fn behind_glass(&mut self) {
+        self.out.push(14);
+    }
+    /// A pane of glass, coloured by `tint` as strongly as `strength`.
+    pub fn glass(&mut self, r: Rect, radius: f32, tint: Rgb, strength: f32, a: f32) {
+        self.op(13, &[r.x, r.y, r.w, r.h, radius]);
+        self.out.extend([argb(tint, strength), a.to_bits() as i32]);
+    }
+
+    /// The light on a small clear drop. Whatever shows through it is drawn before.
+    pub fn bead(&mut self, r: Rect, a: f32) {
+        self.op(15, &[r.x, r.y, r.w, r.h, r.h / 2.0, a]);
+    }
+
     pub fn clip(&mut self, r: Rect) {
         self.op(8, &[r.x, r.y, r.w, r.h]);
     }

@@ -1,8 +1,8 @@
 //! The music library drawn by NightRust: search, home, libraries, the queue and a small player.
 //! The songs come from music.rs, whose hidden page also makes the sound.
-use super::shell::{Room, Side};
+use super::shell::{BG, CARD, INK, LINE, MUTED, RAISED, Room, Side, TEXT};
 use super::{Access, Player, Tap, UI};
-use crate::config::Rgb;
+use crate::drop::Drop;
 use crate::music::{Item, Kind, Load};
 use crate::painter::{Align, Icon, Rect, rect};
 use crate::thumbs::SMALL;
@@ -52,12 +52,13 @@ pub struct Browse {
     speed: f32,
     strip: Option<usize>,
     last: Instant,
+    pub(super) drop: Drop,
     /// Texts cut to fit, by text, size and room.
     cut: HashMap<(String, u32, u32), String>,
 }
 impl Browse {
     pub fn new() -> Browse {
-        Browse { across: HashMap::new(), hold: None, speed: 0.0, strip: None, last: Instant::now(), cut: HashMap::new() }
+        Browse { across: HashMap::new(), hold: None, speed: 0.0, strip: None, last: Instant::now(), drop: Drop::default(), cut: HashMap::new() }
     }
     pub fn rest(&mut self) {
         self.across.clear();
@@ -72,6 +73,11 @@ pub struct Parts {
     list: Rect,
     note: Option<Rect>,
     pub mini: Option<Rect>,
+}
+
+/// The glass inside a full-width strip `q`.
+fn floating(q: Rect, u: f32) -> Rect {
+    rect(u * 0.03, q.y + u * 0.004, q.w - u * 0.06, q.h - u * 0.008)
 }
 
 fn card(u: f32) -> (f32, f32) {
@@ -136,6 +142,29 @@ impl Player {
             x += w + pad;
             (q, tab, name)
         }).collect()
+    }
+
+    fn chosen(&self, tab: Tab) -> bool {
+        let kind = &self.music.page().kind;
+        match tab {
+            Tab::App => self.outside(),
+            _ if self.outside() => false,
+            Tab::Home => *kind == Kind::Home,
+            Tab::Library => *kind == Kind::Library,
+            Tab::Queue => *kind == Kind::Queue,
+            _ => false,
+        }
+    }
+
+    /// The tabs the drop can lie on.
+    fn stops(&mut self, p: &Parts) -> Vec<(Rect, Tab)> {
+        self.tabs(p).into_iter().filter(|t| !matches!(t.1, Tab::SignIn | Tab::Back)).map(|t| (t.0, t.1)).collect()
+    }
+
+    /// The tab nearest to a finger.
+    fn nearest(&mut self, p: &Parts, x: f32) -> Option<(Rect, Tab)> {
+        let far = |q: &Rect| (q.x + q.w / 2.0 - x).abs();
+        self.stops(p).into_iter().min_by(|a, b| far(&a.0).total_cmp(&far(&b.0)))
     }
 
     /// Everything in the list and where it is, moved by the page's scroll, and how tall it all is.
@@ -204,9 +233,23 @@ impl Player {
     /// A finger comes down. Returns whether it stopped the list, and so is no touch on a song.
     pub fn press(&mut self, x: f32, y: f32) -> bool {
         if self.starting() && self.shell.settings {
+            if self.press_bar(x, y) {
+                return false;
+            }
             return self.press_sheet(x, y);
         }
-        self.browse.hold = None;
+        (self.browse.hold, self.browse.drop.hold) = (None, None);
+        if self.press_bar(x, y) {
+            return false;
+        }
+        let s = &self.shell;
+        if self.starting() && s.side.is_some() && s.grown() && !self.signing {
+            let p = self.parts(&self.room());
+            if self.stops(&p).iter().any(|t| t.0.has(x, y)) {
+                self.browse.drop.hold = Some((x, false));
+                return false;
+            }
+        }
         let moved = std::mem::take(&mut self.browse.speed) != 0.0;
         if self.browsing() {
             let p = self.parts(&self.room());
@@ -223,6 +266,13 @@ impl Player {
     }
     /// Returns whether the finger moves the list.
     pub fn drag(&mut self, x: f32, y: f32) -> bool {
+        if self.drag_bar(y) {
+            return true;
+        }
+        if let Some(h) = &mut self.browse.drop.hold {
+            *h = (x, true);
+            return true;
+        }
         if self.starting() && self.shell.settings {
             return self.drag_sheet(x, y);
         }
@@ -238,13 +288,25 @@ impl Player {
         self.scroll(&p, strip, if sideways { dx } else { dy });
         true
     }
-    /// The finger leaves at this speed, in pixels a second.
-    pub fn release(&mut self, vx: f32, vy: f32) {
+    /// The finger leaves at this speed, in pixels a second. No number means Android took the touch away.
+    pub fn release(&mut self, vx: f32, vy: f32) -> Tap {
+        let taken = vx.is_nan() || vy.is_nan();
+        let (vx, vy) = if taken { (0.0, 0.0) } else { (vx, vy) };
+        self.release_bar(vy, taken);
+        let finger = self.browse.drop.finger();
+        self.browse.drop.hold = None;
+        if let Some(x) = finger.filter(|_| !taken) {
+            let p = self.parts(&self.room());
+            if let Some((_, tab)) = self.nearest(&p, x).filter(|t| !self.chosen(t.1)) {
+                return self.choose(tab);
+            }
+        }
         self.release_sheet(vy);
         if let Some(Hold { strip, sideways: Some(s), .. }) = self.browse.hold.take() {
             self.browse.speed = if s { -vx } else { -vy };
             self.browse.strip = strip.filter(|_| s);
         }
+        Tap::Nothing
     }
 
     // ---- drawing ----
@@ -272,7 +334,7 @@ impl Player {
     }
 
     fn picture(&mut self, url: &str, r: Rect, radius: f32, a: f32) {
-        self.p.fill(r, radius, Rgb::WHITE, 0.08 * a);
+        self.p.fill(r, radius, LINE, a);
         if let Some((id, _)) = self.thumbs.get(url, SMALL) {
             self.p.picture(id, r, radius, a);
         }
@@ -281,10 +343,10 @@ impl Player {
     fn words(&mut self, i: &Item, x: f32, mid: f32, w: f32, u: f32, on: bool, a: f32) {
         let title = self.cut(&i.title, u * 0.039, 600, w);
         let y = if i.artist.is_empty() { mid } else { mid - u * 0.026 };
-        self.label(&title, x, y, u * 0.039, 600, Align::Left, if on { self.palette.lyric } else { Rgb::WHITE }, a);
+        self.label(&title, x, y, u * 0.039, 600, Align::Left, if on { self.palette.lyric } else { TEXT }, a);
         if !i.artist.is_empty() {
             let artist = self.cut(&i.artist, u * 0.032, 400, w);
-            self.label(&artist, x, mid + u * 0.029, u * 0.032, 400, Align::Left, Rgb::WHITE, 0.62 * a);
+            self.label(&artist, x, mid + u * 0.029, u * 0.032, 400, Align::Left, MUTED, a);
         }
     }
 
@@ -294,76 +356,18 @@ impl Player {
         let x = u * 0.2;
         let mut end = q.w - u * 0.05;
         if i.duration > 0.0 {
-            self.label(&super::clock(i.duration), end, mid, u * 0.03, 400, Align::Right, Rgb::WHITE, 0.5 * a);
+            self.label(&super::clock(i.duration), end, mid, u * 0.03, 400, Align::Right, MUTED, a);
             end -= u * 0.11;
         }
         self.words(i, x, mid, end - x, u, on, a);
     }
 
-    /// Returns whether it still moves.
-    pub(super) fn draw_browse(&mut self, r: &Room, a: f32) -> bool {
-        let p = self.parts(r);
-        let (u, white) = (p.u, Rgb::WHITE);
-        let dt = self.browse.last.elapsed().as_secs_f32().min(0.05);
-        self.browse.last = Instant::now();
-        let speed = self.browse.speed;
-        if speed != 0.0 {
-            self.scroll(&p, self.browse.strip, speed * dt);
-            let slower = speed * (-DRAG * dt).exp();
-            self.browse.speed = if slower.abs() < REST { 0.0 } else { slower };
-        }
-        // A page that became shorter pulls its end back into view.
-        self.scroll(&p, None, 0.0);
-
-        if !self.outside() {
-            self.p.fill(p.field, p.field.h / 2.0, white, 0.1 * a);
-            let query = if let Kind::Search(q) = &self.music.page().kind { Some(q.clone()) } else { None };
-            let (text, shade) = match query {
-                Some(q) => (q, 1.0),
-                None => (format!("Search {}", self.music.service.name()), 0.6),
-            };
-            let (mid, d) = (p.field.y + p.field.h / 2.0, u * 0.016);
-            let x = p.field.x + u * 0.055;
-            self.p.ring(x, mid - d * 0.25, d, u * 0.006, white, 0.7 * a);
-            self.p.line((x + d * 0.75, mid + d * 0.5), (x + d * 1.5, mid + d * 1.25), u * 0.006, white, 0.7 * a);
-            let text = self.cut(&text, u * 0.038, 400, p.field.w - u * 0.15);
-            self.label(&text, p.field.x + u * 0.1, mid, u * 0.038, 400, Align::Left, white, shade * a);
-        }
-        let kind = self.music.page().kind.clone();
-        for (q, tab, name) in self.tabs(&p) {
-            let mid = q.y + q.h / 2.0;
-            if tab == Tab::Back {
-                let (x, d) = (u * 0.07, u * 0.02);
-                self.p.line((x, mid), (x + d, mid - d), u * 0.007, white, 0.9 * a);
-                self.p.line((x, mid), (x + d, mid + d), u * 0.007, white, 0.9 * a);
-                let page = self.music.page();
-                let title = if page.title.is_empty() { "Back".to_string() } else { page.title.clone() };
-                let title = self.cut(&title, u * 0.046, 700, p.tabs.w - u * 0.19);
-                self.label(&title, u * 0.14, mid, u * 0.046, 700, Align::Left, white, a);
-                continue;
-            }
-            let on = match tab {
-                Tab::App => self.outside(),
-                _ if self.outside() => false,
-                Tab::Home => kind == Kind::Home,
-                Tab::Library => kind == Kind::Library,
-                Tab::Queue => kind == Kind::Queue,
-                _ => false,
-            };
-            if on {
-                self.p.fill(q, q.h / 2.0, white, 0.14 * a);
-            }
-            let c = if tab == Tab::SignIn { self.palette.lyric } else { white };
-            self.label(name, q.x + q.w / 2.0, mid, u * 0.034, 600, Align::Center, c, if on || tab == Tab::SignIn { a } else { 0.65 * a });
-        }
-        if self.outside() {
-            return false;
-        }
-
-        self.p.clip(p.list);
+    /// The page itself, which also shows below the bars.
+    fn songs(&mut self, p: &Parts, r: &Room, a: f32) {
+        let u = p.u;
         let playing = self.music.song().map(|s| s.id.clone()).unwrap_or_default();
-        let (low, high) = (p.list.y, p.list.y + p.list.h);
-        for (q, what) in self.places(&p).0 {
+        let (low, high) = (0.0, r.bar.y + r.bar.h);
+        for (q, what) in self.places(p).0 {
             if q.y > high || q.y + q.h < low {
                 continue;
             }
@@ -371,8 +375,8 @@ impl Player {
             match what {
                 What::Heading(n, more) => {
                     let title = self.music.page().shelves[n].title.clone();
-                    let title = self.cut(&title, u * 0.046, 700, q.w - u * if more { 0.33 } else { 0.1 });
-                    self.label(&title, u * 0.05, mid + u * 0.01, u * 0.046, 700, Align::Left, white, a);
+                    let title = self.cut(&title, u * 0.046, 600, q.w - u * if more { 0.33 } else { 0.1 });
+                    self.label(&title, u * 0.05, mid + u * 0.01, u * 0.046, 600, Align::Left, TEXT, a);
                     if more {
                         self.label("Show all", q.w - u * 0.05, mid + u * 0.01, u * 0.034, 600, Align::Right, self.palette.lyric, a);
                     }
@@ -400,7 +404,7 @@ impl Player {
                 }
                 What::Say(s) => {
                     let s = self.cut(&s, u * 0.038, 400, q.w - u * 0.1);
-                    self.label(&s, q.w / 2.0, mid, u * 0.038, 400, Align::Center, white, 0.7 * a);
+                    self.label(&s, q.w / 2.0, mid, u * 0.038, 400, Align::Center, MUTED, a);
                 }
                 What::Retry | What::SignIn => {
                     let label = if what == What::Retry { "Try again" } else { "Sign in" };
@@ -408,25 +412,132 @@ impl Player {
                 }
             }
         }
-        self.p.unclip();
+    }
+
+    /// Returns whether it still moves.
+    pub(super) fn draw_browse(&mut self, r: &Room, a: f32) -> bool {
+        let p = self.parts(r);
+        let u = p.u;
+        let dt = self.browse.last.elapsed().as_secs_f32().min(0.05);
+        self.browse.last = Instant::now();
+        let speed = self.browse.speed;
+        if speed != 0.0 {
+            self.scroll(&p, self.browse.strip, speed * dt);
+            let slower = speed * (-DRAG * dt).exp();
+            self.browse.speed = if slower.abs() < REST { 0.0 } else { slower };
+        }
+        // A page that became shorter pulls its end back into view.
+        self.scroll(&p, None, 0.0);
+
+        if !self.outside() {
+            self.songs(&p, r, a);
+        }
+        // The list fades out below the name and behind Android's own bar.
+        let end = p.tabs.y + p.tabs.h;
+        self.p.fill(r.header, 0.0, BG, a);
+        self.p.gradient(rect(0.0, r.header.h, r.page.w, end - r.header.h), (BG, a), (BG, 0.0));
+        let low = r.bar.y + r.bar.h;
+        self.p.gradient(rect(0.0, r.bar.y, r.page.w, low - r.bar.y), (BG, 0.0), (BG, a));
+        self.p.behind_glass();
+
+        if !self.outside() {
+            self.p.glass(p.field, p.field.h / 2.0, CARD, 0.4, a);
+            let query = if let Kind::Search(q) = &self.music.page().kind { Some(q.clone()) } else { None };
+            let (text, c) = match query {
+                Some(q) => (q, TEXT),
+                None => (format!("Search {}", self.music.service.name()), MUTED),
+            };
+            let (mid, d) = (p.field.y + p.field.h / 2.0, u * 0.016);
+            let x = p.field.x + u * 0.055;
+            self.p.ring(x, mid - d * 0.25, d, u * 0.006, MUTED, a);
+            self.p.line((x + d * 0.75, mid + d * 0.5), (x + d * 1.5, mid + d * 1.25), u * 0.006, MUTED, a);
+            let text = self.cut(&text, u * 0.038, 400, p.field.w - u * 0.15);
+            self.label(&text, p.field.x + u * 0.1, mid, u * 0.038, 400, Align::Left, c, a);
+        }
+        let tabs = self.tabs(&p);
+        // One pane holds all tabs.
+        if let (Some(first), Some(last)) = (tabs.first(), tabs.last()) {
+            let d = u * 0.012;
+            let (x, mut end) = (first.0.x - d, last.0.x + last.0.w + d);
+            let (mut y, mut high) = (first.0.y - d, first.0.h + 2.0 * d);
+            let mut x = x;
+            if first.1 == Tab::Back {
+                let page = self.music.page();
+                let title = if page.title.is_empty() { "Back".to_string() } else { page.title.clone() };
+                let title = self.cut(&title, u * 0.046, 600, p.tabs.w - u * 0.22);
+                (x, y, high) = (u * 0.03, p.tabs.y + u * 0.006, u * 0.098);
+                end = u * 0.14 + self.p.text_width(&title, UI, u * 0.046, 600) + u * 0.045;
+            }
+            self.p.glass(rect(x, y, end - x, high), high / 2.0, RAISED, 0.45, a);
+        }
+        // The drop lies on the chosen tab, or follows the finger along all of them.
+        let mut place = tabs.iter().find(|t| self.chosen(t.1)).map(|t| t.0);
+        if let Some(x) = self.browse.drop.finger() {
+            let stops = self.stops(&p);
+            if let (Some(near), Some(a), Some(b)) = (self.nearest(&p, x), stops.first(), stops.last()) {
+                let w = near.0.w;
+                let left = (x - w / 2.0).clamp(a.0.x, (b.0.x + b.0.w - w).max(a.0.x));
+                place = Some(rect(left, near.0.y, w, near.0.h));
+            }
+        }
+        let (mut sliding, mut drop, mut lift) = (false, None, 0.0);
+        if let Some(q) = place {
+            sliding = self.browse.drop.step(q, u, dt);
+            lift = self.browse.drop.lifted();
+            let s = self.browse.drop.shape(q, u);
+            if lift > 0.01 {
+                self.p.glass(s, s.h / 2.0, TEXT, 0.12, a * lift);
+            }
+            self.p.fill(s, s.h / 2.0, TEXT, a * (1.0 - 0.86 * lift));
+            drop = Some(s);
+        } else {
+            self.browse.drop.hide();
+        }
+        for (q, tab, name) in tabs {
+            let mid = q.y + q.h / 2.0;
+            if tab == Tab::Back {
+                let (x, d) = (u * 0.07, u * 0.02);
+                self.p.line((x, mid), (x + d, mid - d), u * 0.007, TEXT, a);
+                self.p.line((x, mid), (x + d, mid + d), u * 0.007, TEXT, a);
+                let page = self.music.page();
+                let title = if page.title.is_empty() { "Back".to_string() } else { page.title.clone() };
+                let title = self.cut(&title, u * 0.046, 600, p.tabs.w - u * 0.22);
+                self.label(&title, u * 0.14, mid, u * 0.046, 600, Align::Left, TEXT, a);
+                continue;
+            }
+            // Words change colour as the drop passes over them.
+            let under = drop.map_or(0.0, |s| ((s.x + s.w).min(q.x + q.w) - s.x.max(q.x)).max(0.0) / q.w).min(1.0);
+            let c = if tab == Tab::SignIn { self.palette.lyric } else { MUTED.mix(INK.mix(TEXT, lift), under) };
+            self.label(name, q.x + q.w / 2.0, mid, u * 0.034, 500, Align::Center, c, a);
+        }
+        if self.outside() {
+            return sliding;
+        }
 
         if let Some(q) = p.note {
             let s = self.cut(&self.music.note.clone(), u * 0.032, 500, q.w - u * 0.1);
+            let wide = self.p.text_width(&s, UI, u * 0.032, 500) + u * 0.07;
+            let high = q.h - u * 0.014;
+            self.p.glass(rect((q.w - wide) / 2.0, q.y + u * 0.007, wide, high), high / 2.0, RAISED, 0.55, a);
             self.label(&s, q.w / 2.0, q.y + q.h / 2.0, u * 0.032, 500, Align::Center, self.palette.lyric, a);
         }
         if let (Some(q), Some(song)) = (p.mini, self.music.song().cloned()) {
-            self.p.fill(q, 0.0, white, 0.06 * a);
+            let g = floating(q, u);
+            self.p.glass(g, u * 0.034, RAISED, 0.45, a);
             let part = self.music.position() / self.music.length().max(1.0);
-            self.p.fill(rect(0.0, q.y, q.w * part.clamp(0.0, 1.0), u * 0.006), 0.0, self.palette.lyric, a);
+            let (t, x, w) = (u * 0.006, g.x + u * 0.034, g.w - u * 0.068);
+            self.p.fill(rect(x, g.y + g.h - t * 1.5, w, t), t / 2.0, TEXT, 0.14 * a);
+            self.p.fill(rect(x, g.y + g.h - t * 1.5, (w * part.clamp(0.0, 1.0)).max(t), t), t / 2.0, self.palette.lyric, a);
             let (n, mid) = (u * 0.105, q.y + q.h / 2.0);
             self.picture(&song.art, rect(u * 0.05, mid - n / 2.0, n, n), u * 0.014, a);
             let (toggle, next) = mini_buttons(q, u);
             self.words(&song, u * 0.19, mid, toggle.x - u * 0.2, u, false, a);
             let icon = if self.music.playing { Icon::Pause } else { Icon::Play };
-            self.p.icon(icon, toggle.x + toggle.w / 2.0, mid, u * 0.027, white, a);
-            self.p.icon(Icon::Next, next.x + next.w / 2.0, mid, u * 0.024, white, 0.85 * a);
+            self.p.circle(toggle.x + toggle.w / 2.0, mid, u * 0.046, TEXT, a);
+            self.p.icon(icon, toggle.x + toggle.w / 2.0, mid, u * 0.02, INK, a);
+            self.p.icon(Icon::Next, next.x + next.w / 2.0, mid, u * 0.024, TEXT, a);
         }
-        self.browse.speed != 0.0
+        sliding || self.browse.speed != 0.0
     }
 
     // ---- touches ----
@@ -673,6 +784,31 @@ mod tests {
         // Outside the list nothing moves.
         p.press(500.0, 20.0);
         assert!(!p.drag(500.0, 400.0));
+    }
+
+    #[test]
+    fn the_drop_follows_a_finger_and_chooses_where_it_is_let_go() {
+        for (w, h) in SCREENS {
+            let mut p = open(w, h);
+            let q = p.parts(&p.room());
+            let mid = |t: &(Rect, Tab)| (t.0.x + t.0.w / 2.0, t.0.y + t.0.h / 2.0);
+            let stops = p.stops(&q);
+            let ((x0, y), (x1, _)) = (mid(&stops[0]), mid(&stops[1]));
+            // Taken away by Android: nothing is chosen.
+            assert!(!p.press(x0, y) && p.drag(x1, y));
+            p.release(f32::NAN, f32::NAN);
+            assert!(p.music.page().kind == Kind::Home && p.browse.drop.hold.is_none());
+            assert!(!p.press(x0, y) && p.drag(x1, y + 300.0));
+            p.frame(w, h, 0.0, false);
+            assert_eq!(p.release(0.0, 0.0), Tap::Nothing);
+            assert_eq!(p.music.page().kind, Kind::Library);
+            // Without movement it stays a touch.
+            p.press(x0, y);
+            p.release(0.0, 0.0);
+            assert_eq!(p.music.page().kind, Kind::Library);
+            p.tap(x0, y);
+            assert_eq!(p.music.page().kind, Kind::Home);
+        }
     }
 
     #[test]

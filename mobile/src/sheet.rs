@@ -1,11 +1,12 @@
 //! The settings, drawn like the panel of the PC version: live lyric styles, switches, sliders and
 //! colours. Also the light that runs along the edges of the screen.
-use super::shell::{LINE, MUTED, Room, TEXT, BG};
+use super::shell::{BG, LINE, MUTED, RAISED, Room, TEXT};
 use super::{Player, Tap};
 use crate::config::{PRESETS, Rgb, Style};
+use crate::drop::Spring;
 use crate::lyrics::{DEMO_LEN, Song};
 use crate::painter::{Align, Rect, rect};
-use crate::styles::{self, View, smooth};
+use crate::styles::{self, View};
 use std::time::Instant;
 
 const TOGGLES: [&str; 3] = ["Edge lighting", "Icons in lyrics", "Match the album cover"];
@@ -38,10 +39,14 @@ pub(super) struct Sheet {
     hold: Option<Hold>,
     demo: Song,
     began: Instant,
+    /// Where the knobs of the switches and sliders are, 0..1; nothing while the sheet is closed.
+    knobs: Option<([Spring; TOGGLES.len()], [Spring; SLIDERS.len()])>,
+    /// How far each slider's knob has lifted off under a finger.
+    grip: [Spring; SLIDERS.len()],
 }
 impl Sheet {
     pub(super) fn new() -> Sheet {
-        Sheet { scroll: 0.0, speed: 0.0, hold: None, demo: Song::demo(), began: Instant::now() }
+        Sheet { scroll: 0.0, speed: 0.0, hold: None, demo: Song::demo(), began: Instant::now(), knobs: None, grip: Default::default() }
     }
     fn time(&self) -> f32 {
         self.began.elapsed().as_secs_f32()
@@ -133,6 +138,40 @@ impl Player {
         s.scroll = to;
     }
 
+    /// Moves the knobs to where the settings are.
+    fn knobs(&mut self, dt: f32) {
+        let on: [f32; TOGGLES.len()] = std::array::from_fn(|i| *self.switch(i) as u8 as f32);
+        let at: [f32; SLIDERS.len()] = std::array::from_fn(|i| {
+            let (_, low, high) = SLIDERS[i];
+            ((*self.value(i) - low) / (high - low)).clamp(0.0, 1.0)
+        });
+        let s = &mut self.shell.sheet;
+        let held = s.hold.as_ref().filter(|h| h.sliding != Some(false)).and_then(|h| h.slider);
+        let (a, b) = s.knobs.get_or_insert_with(|| (on.map(Spring::at), at.map(Spring::at)));
+        for i in 0..on.len() {
+            a[i].step(on[i], 420.0, 28.0, 0.002, dt);
+        }
+        for i in 0..at.len() {
+            b[i].step(at[i], 900.0, 52.0, 0.001, dt);
+            s.grip[i].step((held == Some(i)) as u8 as f32, 380.0, 24.0, 0.002, dt);
+        }
+    }
+
+    /// A glass knob on a line: the line shows through it, larger, up to `end`.
+    pub(super) fn knob(&mut self, q: Rect, lifted: f32, before: Rgb, after: Rgb, end: f32) {
+        // A little shade keeps the edge visible on bright covers.
+        let (mid, b) = (q.x + q.w / 2.0, q.h * 0.04);
+        self.p.fill(rect(q.x - b, q.y - b, q.w + 2.0 * b, q.h + 2.0 * b), q.h / 2.0 + b, Rgb::BLACK, 0.35);
+        self.p.fill(q, q.h / 2.0, before.mix(after, 0.5).mix(TEXT, 0.45), 0.5 - 0.25 * lifted);
+        let (t, edge) = (q.h * (0.34 + 0.1 * lifted), q.h * 0.16);
+        self.p.fill(rect(q.x + edge, q.y + (q.h - t) / 2.0, q.w / 2.0 - edge, t), t / 2.0, before, 0.95);
+        let right = end.min(q.x + q.w - edge);
+        if right > mid + 1.0 {
+            self.p.fill(rect(mid, q.y + (q.h - t) / 2.0, right - mid, t), t / 2.0, after, 0.8);
+        }
+        self.p.bead(q, 1.0);
+    }
+
     // ---- fingers ----
 
     pub(super) fn press_sheet(&mut self, x: f32, y: f32) -> bool {
@@ -206,16 +245,19 @@ impl Player {
 
     /// Draws the bar, or as much of the sheet as has come up. Returns whether it moves.
     pub(super) fn settings(&mut self, r: &Room, w: f32, h: f32, dt: f32) -> bool {
-        let k = smooth(self.shell.drawer);
-        let (u, pad) = (r.u, r.u * 0.05);
+        // A little below 0 or above 1 while it springs; `k` stays inside.
+        let open = self.shell.drawer.x;
+        let k = open.clamp(0.0, 1.0);
+        let (u, pad) = (r.u, r.u * (0.075 - 0.025 * k));
         if k > 0.0 {
             self.p.fill(rect(0.0, 0.0, w, h), 0.0, Rgb::BLACK, 0.6 * k);
         }
-        let shift = (r.bar.y - r.header.h) * (1.0 - k);
+        let shift = (r.bar.y - r.header.h) * (1.0 - open);
         let y = r.header.h + shift;
-        let back = Rgb(0.086, 0.080, 0.079).mix(BG, k);
-        self.p.fill(rect(0.0, y, w, h - y), 0.0, back, 1.0);
-        self.p.fill(rect(0.0, y, w, (u * 0.003).max(1.0)), 0.0, LINE, 1.0);
+        // A floating bar that grows into the sheet, whose lower corners lie outside the screen.
+        let (side, corner) = (u * 0.03 * (1.0 - k), u * 0.06);
+        let high = u * 0.122 + (h - y + corner - u * 0.122) * (k * 8.0).min(1.0);
+        self.p.glass(rect(side, y + u * 0.004, w - 2.0 * side, high), corner, RAISED.mix(BG, k), 0.45 + 0.3 * k, 1.0);
         let mid = y + u * 0.065;
         self.label("Settings", pad, mid, u * 0.042, 700, Align::Left, TEXT, 1.0);
         // An arrow that turns over as the sheet opens.
@@ -223,8 +265,10 @@ impl Player {
         self.p.line((x - d, mid + t), (x, mid - t), u * 0.007, TEXT, 0.9);
         self.p.line((x, mid - t), (x + d, mid + t), u * 0.007, TEXT, 0.9);
         if k <= 0.0 {
+            self.shell.sheet.knobs = None;
             return false;
         }
+        self.knobs(dt);
         let v = self.shell.sheet.speed;
         if v != 0.0 {
             self.sheet_scroll(v * dt);
@@ -233,6 +277,7 @@ impl Player {
         }
         let mut area = list(r);
         area.y += shift;
+        area.h += (-shift).max(0.0);
         // The screen may have been turned since.
         self.sheet_scroll(0.0);
         let up = self.shell.sheet.scroll;
@@ -261,12 +306,17 @@ impl Player {
             Part::Head(s) => self.label(s, q.x, mid + u * 0.015, u * 0.036, 600, Align::Left, MUTED, 1.0),
             Part::Style(i) => self.card(q, Style::ALL[i], u),
             Part::Toggle(i) => {
-                let on = *self.switch(i);
+                let at = self.shell.sheet.knobs.as_ref().map_or(0.0, |k| k.0[i].x);
                 self.label(TOGGLES[i], q.x, mid, size, 500, Align::Left, TEXT, 1.0);
-                let (sw, sh) = (u * 0.1, u * 0.058);
-                self.p.fill(rect(q.x + q.w - sw, mid - sh / 2.0, sw, sh), sh / 2.0, if on { accent } else { LINE }, 1.0);
-                let x = if on { q.x + q.w - sh / 2.0 } else { q.x + q.w - sw + sh / 2.0 };
-                self.p.circle(x, mid, sh * 0.36, if on { Rgb(0.08, 0.05, 0.05) } else { MUTED }, 1.0);
+                let (sw, sh, edge) = (u * 0.122, u * 0.062, u * 0.006);
+                let track = rect(q.x + q.w - sw, mid - sh / 2.0, sw, sh);
+                self.p.fill(track, sh / 2.0, LINE.mix(accent, at.clamp(0.0, 1.0)), 1.0);
+                // It is longest halfway, like the drop on the tabs.
+                let long = u * (0.066 + 0.024 * (1.0 - (2.0 * at - 1.0).abs()).max(0.0));
+                let x = track.x + edge + (sw - 2.0 * edge - long) * at.clamp(-0.04, 1.04);
+                let drop = rect(x, track.y + edge, long, sh - 2.0 * edge);
+                self.p.fill(drop, drop.h / 2.0, TEXT, 0.42);
+                self.p.bead(drop, 1.0);
             }
             Part::Slider(i) => {
                 let (name, low, high) = SLIDERS[i];
@@ -275,11 +325,17 @@ impl Player {
                 let (top, y) = (q.y + q.h * 0.32, q.y + q.h * 0.72);
                 self.label(name, q.x, top, size, 500, Align::Left, TEXT, 1.0);
                 self.label(&text, q.x + q.w, top, size * 0.9, 500, Align::Right, MUTED, 1.0);
-                let k = ((v - low) / (high - low)).clamp(0.0, 1.0);
-                let t = u * 0.01;
+                let s = &self.shell.sheet;
+                let moved = s.knobs.as_ref().map_or(Spring::at((v - low) / (high - low)), |k| k.1[i]);
+                let (k, lift) = (moved.x.clamp(0.0, 1.0), s.grip[i].x);
+                let t = u * 0.012;
+                // Speed stretches it.
+                let fast = (moved.v.abs() * 0.08).min(0.35);
+                let (kw, kh) = (u * (0.066 + 0.02 * lift) * (1.0 + fast), u * (0.044 + 0.016 * lift) * (1.0 - fast * 0.4));
+                let x = q.x + kw / 2.0 + (q.w - kw) * k;
                 self.p.fill(rect(q.x, y - t / 2.0, q.w, t), t / 2.0, LINE, 1.0);
-                self.p.fill(rect(q.x, y - t / 2.0, (q.w * k).max(t), t), t / 2.0, accent, 1.0);
-                self.p.circle(q.x + u * 0.02 + (q.w - u * 0.04) * k, y, u * 0.02, TEXT, 1.0);
+                self.p.fill(rect(q.x, y - t / 2.0, x - q.x, t), t / 2.0, accent, 1.0);
+                self.knob(rect(x - kw / 2.0, y - kh / 2.0, kw, kh), lift.clamp(0.0, 1.0), accent, LINE, q.x + q.w);
             }
             Part::Preset(i) => {
                 let (name, c) = PRESETS[i];
@@ -445,11 +501,37 @@ mod tests {
     }
 
     #[test]
+    fn knobs_lift_under_a_finger_and_follow_the_settings() {
+        let (w, h) = SCREENS[0];
+        let mut p = open(w, h);
+        p.knobs(0.016);
+        let on = p.cfg.show_glow;
+        let (x, y) = find(&mut p, Part::Toggle(0));
+        p.tap(x, y);
+        let (x, y) = find(&mut p, Part::Slider(0));
+        p.press(x, y);
+        p.drag(w - 2.0, y);
+        p.knobs(0.016);
+        let first = p.shell.sheet.knobs.unwrap().0[0].x;
+        assert!(first > 0.0 && first < 1.0, "the switch jumped");
+        for _ in 0..90 {
+            p.knobs(0.016);
+        }
+        let (a, b) = p.shell.sheet.knobs.unwrap();
+        assert_eq!((a[0].x, b[0].x, p.shell.sheet.grip[0].x), (!on as u8 as f32, 1.0, 1.0));
+        p.release(0.0, 0.0);
+        for _ in 0..90 {
+            p.knobs(0.016);
+        }
+        assert_eq!(p.shell.sheet.grip[0].x, 0.0);
+    }
+
+    #[test]
     fn the_sheet_draws_every_demo() {
         for (w, h) in SCREENS {
             let mut p = open(w, h);
             for _ in 0..3 {
-                p.shell.drawer = 1.0;
+                p.shell.drawer = crate::drop::Spring::at(1.0);
                 assert!(p.frame(w, h, 0.0, false));
             }
             assert!(p.p.out.len() > 300);

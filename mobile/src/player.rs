@@ -18,7 +18,7 @@ use crate::music;
 use crate::thumbs::{self, Thumbs};
 use browse::Browse;
 use night::Night;
-use shell::{Shell, Side};
+use shell::{BG, INK, LINE, MUTED, Shell, Side, TEXT};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -180,6 +180,18 @@ pub fn layout(w: f32, h: f32) -> Layout {
         source: chip(cx + u * 0.37),
         full: rect(w - u * 0.05 - u * 0.25, h * 0.055, u * 0.25, u * 0.08),
     }
+}
+
+/// The sung parts of a song, short pauses included.
+fn sung(lines: &[lyrics::Line]) -> Vec<(f32, f32)> {
+    let mut parts: Vec<(f32, f32)> = Vec::new();
+    for l in lines {
+        match parts.last_mut() {
+            Some(p) if l.start - p.1 < 5.0 => p.1 = p.1.max(l.end),
+            _ => parts.push((l.start, l.end)),
+        }
+    }
+    parts
 }
 
 fn clock(t: f32) -> String {
@@ -376,6 +388,8 @@ impl Player {
             self.p.cover(id, false, l.cover, l.fade, a);
         }
         self.p.gradient(rect(0.0, h * 0.55, w, h * 0.45), (black, 0.0), (black, 0.75));
+        // Before the lyrics, which would only make the glass restless.
+        self.p.behind_glass();
         self.playing(&l, t, playing);
         if playing && self.cfg.show_glow {
             self.edge_light();
@@ -395,15 +409,26 @@ impl Player {
             }
             s = format!("{}…", s.trim_end());
         }
-        self.p.text(&s, UI, l.cx, y, size, weight, Align::Center, Rgb::WHITE, a);
+        self.p.text(&s, UI, l.cx, y, size, weight, Align::Center, TEXT, a);
     }
 
     fn button(&mut self, r: Rect, label: &str, primary: bool) {
-        let (back, a, front) = if primary { (Rgb::WHITE, 1.0, Rgb::BLACK) } else { (Rgb::WHITE, 0.14, Rgb::WHITE) };
-        self.p.fill(r, r.h / 2.0, back, a);
+        let front = if primary { INK } else { TEXT };
+        if primary {
+            self.p.fill(r, r.h / 2.0, TEXT, 1.0);
+        } else {
+            self.edged(r, r.h / 2.0, LINE, BG, 1.0);
+        }
         let size = r.h * 0.34;
         let y = r.y + r.h / 2.0 - size * crate::painter::LINE_H / 2.0;
-        self.p.text(label, UI, r.x + r.w / 2.0, y, size, 600, Align::Center, front, 1.0);
+        self.p.text(label, UI, r.x + r.w / 2.0, y, size, 500, Align::Center, front, 1.0);
+    }
+
+    /// A shape with a hairline around it.
+    fn edged(&mut self, r: Rect, radius: f32, line: Rgb, inside: Rgb, a: f32) {
+        let d = (r.h * 0.025).max(1.0);
+        self.p.fill(r, radius, line, a);
+        self.p.fill(rect(r.x + d, r.y + d, r.w - 2.0 * d, r.h - 2.0 * d), (radius - d).max(0.0), inside, a);
     }
 
     /// Why there are no lyrics to show.
@@ -417,7 +442,6 @@ impl Player {
     }
 
     fn playing(&mut self, l: &Layout, t: f32, playing: bool) {
-        let white = Rgb::WHITE;
         let a = l.lyrics;
         match &self.song {
             Some(song) => {
@@ -441,18 +465,34 @@ impl Player {
             }
         }
         let (title, artist) = (self.track.title.clone(), self.track.artist.clone());
-        self.centred(l, &title, l.title, l.u * 0.058, 700, 1.0);
+        self.centred(l, &title, l.title, l.u * 0.058, 600, 1.0);
         self.centred(l, &artist, l.title + l.u * 0.08, l.u * 0.038, 500, 0.72);
 
         let b = l.bar;
         let long = self.track.duration;
         let at = if long > 1.0 { (t / long).clamp(0.0, 1.0) } else { 0.0 };
-        self.p.fill(b, b.h / 2.0, white, 0.25);
-        self.p.fill(rect(b.x, b.y, (b.w * at).max(b.h), b.h), b.h / 2.0, white, 0.95);
-        self.p.circle(b.x + b.w * at, b.y + b.h / 2.0, b.h * 1.6, white, 1.0);
+        // As on the PC, the bar shows where the song is sung; the rest of it is quieter.
+        let accent = self.palette.lyric;
+        let parts = if long > 1.0 { self.song.as_ref().map(|s| sung(&s.lines)).unwrap_or_default() } else { Vec::new() };
+        let (r, off) = (b.h / 2.0, self.cfg.offset);
+        let to = |t: f32| b.x + b.w * ((t - off) / long.max(1.0)).clamp(0.0, 1.0);
+        let done = b.x + b.w * at;
+        self.p.fill(b, r, TEXT, 0.16);
+        for &(from, end) in &parts {
+            self.p.fill(rect(to(from), b.y, to(end) - to(from), b.h), r, TEXT, 0.2);
+        }
+        self.p.fill(rect(b.x, b.y, (done - b.x).max(b.h), b.h), r, accent, if parts.is_empty() { 1.0 } else { 0.5 });
+        for &(from, end) in &parts {
+            if to(from) < done {
+                self.p.fill(rect(to(from), b.y, to(end).min(done) - to(from), b.h), r, accent, 1.0);
+            }
+        }
+        let (kw, kh) = (l.u * 0.056, l.u * 0.036);
+        let x = b.x + kw / 2.0 + (b.w - kw) * at;
+        self.knob(rect(x - kw / 2.0, b.y + r - kh / 2.0, kw, kh), 0.0, accent, TEXT.mix(BG, 0.65), b.x + b.w);
         let (y, s) = (b.y + b.h * 2.6, l.u * 0.029);
-        self.p.text(&clock(t.min(long.max(0.0))), UI, b.x, y, s, 500, Align::Left, white, 0.7);
-        self.p.text(&clock(long), UI, b.x + b.w, y, s, 500, Align::Right, white, 0.7);
+        self.p.text(&clock(t.min(long.max(0.0))), UI, b.x, y, s, 500, Align::Left, MUTED, 1.0);
+        self.p.text(&clock(long), UI, b.x + b.w, y, s, 500, Align::Right, MUTED, 1.0);
 
         for (r, icon, main) in [
             (l.previous, Icon::Previous, false),
@@ -461,17 +501,16 @@ impl Player {
         ] {
             let (x, y, half) = (r.x + r.w / 2.0, r.y + r.h / 2.0, r.w / 2.0);
             if main {
-                self.p.circle(x, y, half, white, 1.0);
+                self.p.circle(x, y, half, TEXT, 1.0);
             }
-            self.p.icon(icon, x, y, half * if main { 0.4 } else { 0.48 }, if main { Rgb::BLACK } else { white }, 1.0);
+            self.p.icon(icon, x, y, half * if main { 0.4 } else { 0.48 }, if main { INK } else { TEXT }, 1.0);
         }
         let source = if self.access == Access::Spotify { "Spotify" } else { self.music.service.name() };
-        // This one lies on the cover, which can be white.
-        self.p.fill(l.full, l.full.h / 2.0, Rgb(0.09, 0.085, 0.08), 0.72);
         for (r, label) in [(l.style, self.cfg.style.name()), (l.source, source), (l.full, "Full screen")] {
-            self.p.fill(r, r.h / 2.0, white, 0.13);
+            // Dark enough for white covers.
+            self.p.glass(r, r.h / 2.0, BG, 0.5, 1.0);
             let s = l.u * 0.028;
-            self.p.text(label, UI, r.x + r.w / 2.0, r.y + r.h / 2.0 - s * crate::painter::LINE_H / 2.0, s, 600, Align::Center, white, 0.9);
+            self.p.text(label, UI, r.x + r.w / 2.0, r.y + r.h / 2.0 - s * crate::painter::LINE_H / 2.0, s, 500, Align::Center, TEXT, 1.0);
         }
     }
 

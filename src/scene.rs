@@ -160,9 +160,12 @@ pub fn player(
     let size = (h * 0.034).min(h * 0.034 * w * 0.8 / p.text_width(title, UI, h * 0.034, 700).max(1.0));
     p.text(title, UI, w / 2.0, h * 0.735, size, 700, Align::Center, Rgb::WHITE, alpha);
     p.text(artist, UI, w / 2.0, h * 0.778, h * 0.02, 500, Align::Center, Rgb::WHITE, 0.72 * alpha);
+    let r = h * 0.03 * 1.25;
+    p.light(mouse, w, h, (h / 1080.0).max(1.0));
+    p.behind(rect(0.0, h * 0.86 - r * 2.0, w, r * 4.0));
     for (b, x, y, r) in buttons(w, h) {
         let over = (mouse.0 - x).hypot(mouse.1 - y) < r;
-        p.circle(x, y, r, Rgb(0.09, 0.085, 0.08), 0.72 * alpha);
+        p.pane(rect(x - r, y - r, r * 2.0, r * 2.0), r, Rgb(0.09, 0.085, 0.08), 0.35, alpha);
         if over {
             p.circle(x, y, r, Rgb::WHITE, 0.14 * alpha);
         }

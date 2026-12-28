@@ -58,6 +58,7 @@ public class MainActivity extends Activity implements PlayerView.Song {
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         Native.start(getFilesDir().getPath());
+        if (saved == null && android.animation.ValueAnimator.areAnimatorsEnabled()) Native.introduce();
         view = new PlayerView(this, this);
         engine = new Engine(this, () -> { look(); view.invalidate(); });
         all = new FrameLayout(this);
@@ -281,13 +282,13 @@ public class MainActivity extends Activity implements PlayerView.Song {
         typing = e;
         e.setSingleLine();
         e.setHint("Search");
-        e.setTextColor(Color.WHITE);
-        e.setHintTextColor(0xFF9A9A9A);
+        e.setTextColor(0xFFE6E0D9);
+        e.setHintTextColor(0xFF99938B);
         e.setTextSize(16);
         int side = Math.round(r[3] * .4f);
         e.setPadding(side, 0, side, 0);
         android.graphics.drawable.GradientDrawable back = new android.graphics.drawable.GradientDrawable();
-        back.setColor(0xFF2A2A2E);
+        back.setColor(0xFF161414);
         back.setCornerRadius(r[3] / 2);
         e.setBackground(back);
         e.setInputType(InputType.TYPE_CLASS_TEXT);

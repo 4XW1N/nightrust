@@ -12,6 +12,7 @@ mod motion {
 }
 #[path = "../../src/artwork.rs"]
 mod artwork;
+mod drop;
 #[path = "../../src/config.rs"]
 mod config;
 #[path = "../../src/icons.rs"]
@@ -165,6 +166,12 @@ pub extern "system" fn Java_com_nightrust_player_Native_tap(env: JNIEnv, _: JCla
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nightrust_player_Native_back(env: JNIEnv, _: JClass) -> jfloatArray {
     floats(&env, with(|p| p.back().code()).unwrap_or_default())
+}
+
+/// The app was opened: the start screen makes its entrance.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nightrust_player_Native_introduce(_: JNIEnv, _: JClass) {
+    with(|p| p.shell.introduce());
 }
 
 /// Room taken by Android's own bars.
@@ -334,8 +341,8 @@ pub extern "system" fn Java_com_nightrust_player_Native_drag(_: JNIEnv, _: JClas
     with(|p| p.drag(x, y)).unwrap_or(false) as jboolean
 }
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_nightrust_player_Native_release(_: JNIEnv, _: JClass, vx: jfloat, vy: jfloat) {
-    with(|p| p.release(vx, vy));
+pub extern "system" fn Java_com_nightrust_player_Native_release(env: JNIEnv, _: JClass, vx: jfloat, vy: jfloat) -> jfloatArray {
+    floats(&env, with(|p| p.release(vx, vy).code()).unwrap_or_default())
 }
 
 fn floats<const N: usize>(env: &JNIEnv, v: [f32; N]) -> jfloatArray {

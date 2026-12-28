@@ -6,7 +6,7 @@ use crate::media::{self, Command, Cover};
 use crate::motion::{Feel, Motion, ease_out, key};
 use crate::music::{Item, Kind, Load, Player, Shelf};
 use crate::painter::{Align, Painter, rect};
-use crate::panel::{BG, CARD, INK, Input, LINE, MUTED, RAISED, TEXT, UI, Ui};
+use crate::panel::{BG, CARD, INK, Input, LINE, MUTED, RAISED, TEXT, UI, Ui, lamp};
 use crate::scene::ICONS;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, mpsc};
@@ -156,6 +156,8 @@ pub struct Library {
     pub sung: Vec<(f32, f32)>,
     /// The place last shown as chosen at the top.
     tab: usize,
+    /// Where the pointer was last, for the light on the glass.
+    lamp: (f32, f32),
     drag: Option<&'static str>,
     /// Whether typing goes to the search box.
     typing: bool,
@@ -247,6 +249,7 @@ impl Library {
         thumbs.now += 1;
         self.motion.begin();
         p.fill(rect(0.0, 0.0, w * k, h * k), 0.0, BG, 1.0);
+        lamp(p, &mut self.motion, &mut self.lamp, &self.input, w, h, k);
         if !self.input.down {
             if self.drag.take() == Some("progress")
                 && let Some(to) = self.seek.take()
@@ -286,9 +289,12 @@ impl Library {
         let inside = (TOP..h - BOTTOM).contains(&self.input.y) && self.input.x < w - 14.0 && self.drag.is_none();
         let input = Input { x: if inside { self.input.x } else { -1.0 }, y: self.input.y, press: self.input.press, down: self.input.down, ..Input::default() };
         let mut ui = Ui { p, k, pal, input: &input, drag: &mut self.drag, mo: &mut self.motion, a: 1.0 };
-        ui.p.clip(rect(0.0, TOP * k, w * k, view * k));
+        // The page runs on under the glass bars.
         let (end, mut todo) = content(&mut ui, m, thumbs, id, w, h, TOP - scroll + 4.0);
-        ui.p.unclip();
+        for (y, height, a, b) in [(0.0, TOP + 8.0, 0.9, 0.0), (h - BOTTOM - 16.0, BOTTOM + 16.0, 0.0, 0.85)] {
+            ui.p.fill_gradient(rect(0.0, y * k, w * k, height * k), (0.0, y * k), (0.0, (y + height) * k), &[(0.0, BG, a), (1.0, BG, b)]);
+        }
+        ui.p.behind(rect(0.0, 0.0, w * k, h * k));
         self.full = end + scroll - TOP + 20.0;
 
         let mut ui = Ui { p, k, pal, input: &self.input, drag: &mut self.drag, mo: &mut self.motion, a: 1.0 };
@@ -301,6 +307,7 @@ impl Library {
         // ---- top: places, search, account ----
         let mut x = EDGE;
         let deep = m.pages.len() > 1;
+        ui.glass(x - 12.0, 12.0, 36.0, 36.0, 18.0, 0.35);
         if ui.round("\u{E72B}", x + 6.0, 30.0, 16.0, 14.0, deep) {
             m.back();
         }
@@ -311,16 +318,16 @@ impl Library {
         let on = kinds.iter().position(|kind| m.page().kind == *kind);
         self.tab = on.unwrap_or(self.tab);
         // One marker slides from place to place, and fades on pages that are none of them.
-        let left = x + widths[..self.tab].iter().map(|w| w + 4.0).sum::<f32>();
-        let left = ui.mo.to(key("tab"), left, Feel::Glide);
-        let wide = ui.mo.to(key("tab width"), widths[self.tab], Feel::Glide);
+        let places: Vec<_> = (0..3).map(|n| (x + widths[..n].iter().map(|w| w + 4.0).sum::<f32>(), widths[n])).collect();
+        ui.glass(x - 4.0, 11.0, widths.iter().sum::<f32>() + 16.0, 38.0, 19.0, 0.35);
         let shown = ui.mo.to(key("tab shown"), on.is_some() as u8 as f32, Feel::Fade);
-        ui.faded(shown, |ui| ui.fill(left, 13.0, wide, 34.0, 8.0, LINE));
+        let mut under = vec![0.0; 3];
+        ui.faded(shown, |ui| under = ui.drop("tab", &places, self.tab, 15.0, 30.0));
         for (n, kind) in kinds.into_iter().enumerate() {
             let tw = widths[n];
             let over = ui.over(x, 12.0, tw, 36.0);
             let lit = ui.hover(key(("tab", n)), over || on == Some(n));
-            ui.text(TABS[n], x + tw / 2.0, 20.5, 14.0, 600, Align::Center, MUTED.mix(TEXT, lit));
+            ui.text(TABS[n], x + tw / 2.0, 20.5, 14.0, 600, Align::Center, MUTED.mix(TEXT, lit).mix(INK, under[n]));
             if ui.clicked(x, 12.0, tw, 36.0) && (on != Some(n) || m.page().load != Load::Waiting) {
                 todo = Some(Todo::Open(kind));
             }
@@ -343,8 +350,9 @@ impl Library {
         let over = ui.over(bx, 13.0, bw, 34.0);
         let hover = ui.hover(key("search"), over);
         let lit = ui.mo.to(key("typing"), self.typing as u8 as f32, Feel::Fade);
-        ui.fill(bx, 13.0, bw, 34.0, 8.0, CARD);
-        ui.stroke(bx, 13.0, bw, 34.0, 8.0, 1.0, LINE.mix(MUTED, hover * 0.5).mix(pal.lyric, lit));
+        ui.glass(bx, 12.0, bw, 36.0, 18.0, 0.35);
+        ui.faded(hover * 0.05, |ui| ui.fill(bx, 12.0, bw, 36.0, 18.0, Rgb::WHITE));
+        ui.faded(lit, |ui| ui.stroke(bx + 0.5, 12.5, bw - 1.0, 35.0, 17.5, 1.0, pal.lyric));
         ui.icon("\u{E721}", bx + 18.0, 30.0, 13.0, MUTED);
         let (tx, tw) = (bx + 34.0, bw - 44.0);
         ui.p.clip(rect(tx * k, 13.0 * k, tw * k, 34.0 * k));
@@ -370,8 +378,7 @@ impl Library {
 
         // ---- bottom: what is playing ----
         let y = h - BOTTOM;
-        ui.fill(0.0, y, w, BOTTOM, 0.0, RAISED);
-        ui.fill(0.0, y, w, 1.0, 0.0, LINE);
+        ui.glass(8.0, y + 6.0, w - 16.0, 76.0, 22.0, 0.45);
         let side = ((w - 300.0) / 2.0).clamp(120.0, 300.0);
         let song = m.song().cloned();
         if let Some(s) = &song {
@@ -432,7 +439,7 @@ impl Library {
             for &(from, end) in sung.iter().filter(|s| s.0 < at) {
                 ui.fill(to(from), top, to(end.min(at)) - to(from), thick, r, pal.lyric);
             }
-            ui.faded(grown.clamp(0.0, 1.0), |ui| ui.circle(px + pw * u, y + 66.0, 4.0 + 3.0 * grown, TEXT));
+            ui.faded(grown.clamp(0.0, 1.0), |ui| ui.knob(px + pw * u, y + 66.0, grown, pal.lyric));
             ui.text(&clock(at), px - 10.0, y + 58.0, 12.0, 400, Align::Right, MUTED);
             ui.text(&clock(length), px + pw + 10.0, y + 58.0, 12.0, 400, Align::Left, MUTED);
         }
@@ -453,7 +460,7 @@ impl Library {
         let grown = ui.mo.to(key("volume"), near as u8 as f32, Feel::Snappy);
         ui.fill(vx, y + 42.0, vw, 4.0, 2.0, LINE);
         ui.fill(vx, y + 42.0, vw * m.volume, 4.0, 2.0, MUTED.mix(TEXT, grown.clamp(0.0, 1.0)));
-        ui.circle(vx + vw * m.volume, y + 44.0, 5.0 + 2.0 * grown, TEXT);
+        ui.knob(vx + vw * m.volume, y + 44.0, grown, MUTED.mix(TEXT, grown.clamp(0.0, 1.0)));
 
         match todo {
             Some(Todo::Song(i)) => m.play_song(i),
@@ -583,7 +590,7 @@ fn content(ui: &mut Ui, m: &Player, thumbs: &mut Thumbs, id: u64, w: f32, h: f32
     // Parts come in one after another, counted as they are drawn.
     let mut nth = 0;
     let playing = m.song().map_or("", |s| &s.id);
-    let visible = |y: f32, height: f32| y < h - BOTTOM && y + height > TOP;
+    let visible = |y: f32, height: f32| y < h && y + height > 0.0;
 
     if page.kind == Kind::Queue {
         ui.text("Queue", EDGE, y, 22.0, 600, Align::Left, TEXT);

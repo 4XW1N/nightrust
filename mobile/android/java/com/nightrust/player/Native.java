@@ -16,6 +16,8 @@ final class Native {
     static native int[] picture(int id);
     static native float[] tap(float x, float y);
     static native float[] back();
+    /** Plays the opening of the start screen. */
+    static native void introduce();
     static native void edges(float top, float bottom);
     static native float[] hole();
     static native boolean through(float x, float y);
@@ -46,7 +48,8 @@ final class Native {
     /** True if the touch only stopped a moving list. */
     static native boolean press(float x, float y);
     static native boolean drag(float x, float y);
-    static native void release(float vx, float vy);
+    /** What to do next, as from `tap`. NaN when Android took the touch away. */
+    static native float[] release(float vx, float vy);
 
     /** In the order of `Face` in painter.rs. */
     static final Paint[] FACES = {

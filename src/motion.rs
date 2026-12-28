@@ -14,6 +14,9 @@ pub enum Feel {
     Snappy,
     /// Distances in pixels, without overshoot.
     Glide,
+    /// The front and back edge of a drop that travels, in pixels: it stretches, then gathers itself.
+    Lead,
+    Trail,
 }
 
 struct Value {
@@ -86,6 +89,8 @@ impl Motion {
             }
             Feel::Snappy => (320.0, 20.0, 0.001, 0.01),
             Feel::Glide => (420.0, 36.0, 0.1, 2.0),
+            Feel::Lead => (520.0, 34.0, 0.1, 2.0),
+            Feel::Trail => (230.0, 25.0, 0.1, 2.0),
         };
         let steps = (dt * 240.0).ceil().max(1.0);
         let h = dt / steps;
@@ -99,6 +104,11 @@ impl Motion {
             self.busy = true;
         }
         v.x
+    }
+
+    /// Where a value is now, before asking for another place.
+    pub fn at(&self, key: u64) -> Option<f32> {
+        self.values.get(&key).filter(|_| self.on).map(|v| v.x)
     }
 
     /// Seconds since `key` was first drawn, for things that come in.
@@ -129,7 +139,7 @@ mod tests {
 
     #[test]
     fn everything_arrives_and_rests() {
-        for (feel, to, past) in [(Feel::Fade, 1.0, false), (Feel::Open, 1.0, false), (Feel::Snappy, 1.0, true), (Feel::Glide, 300.0, false)] {
+        for (feel, to, past) in [(Feel::Fade, 1.0, false), (Feel::Open, 1.0, false), (Feel::Snappy, 1.0, true), (Feel::Glide, 300.0, false), (Feel::Lead, 300.0, true), (Feel::Trail, 300.0, true)] {
             // Also at the few frames a second of a busy computer.
             for dt in [1.0 / 144.0, 1.0 / 60.0, 0.1] {
                 let mut m = Motion { on: true, ..Motion::default() };

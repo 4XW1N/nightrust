@@ -2,9 +2,14 @@ package com.nightrust.player;
 
 import android.content.Context;
 import android.graphics.*;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
 import android.os.Build;
 import android.util.LruCache;
 import android.view.MotionEvent;
+import android.view.Surface;
 import android.view.VelocityTracker;
 import android.view.View;
 import android.view.ViewConfiguration;
@@ -13,7 +18,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 
 /** Replays the drawing recorded by painter.rs. */
-class PlayerView extends View {
+class PlayerView extends View implements SensorEventListener {
     interface Song {
         float position();
         boolean playing();
@@ -47,6 +52,7 @@ class PlayerView extends View {
     private final LruCache<String, Mask> masks = new LruCache<String, Mask>(40 << 20) {
         @Override protected int sizeOf(String key, Mask m) { return m.picture.getByteCount() + 200; }
     };
+    private final Glass glass;
     private int era;
     private int[] ops;
     private int at;
@@ -55,6 +61,7 @@ class PlayerView extends View {
     PlayerView(Context c, Song song) {
         super(c);
         this.song = song;
+        glass = new Glass(c.getResources().getDisplayMetrics().density);
         emoji.setColorFilter(TINTABLE);
         fade.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_IN));
     }
@@ -86,7 +93,69 @@ class PlayerView extends View {
         while (texts.size() < ops[2]) texts.add(Native.text(texts.size()));
         ArrayList<Integer> used = new ArrayList<>();
         at = 3;
-        while (at < ops.length) {
+        glass.begin();
+        replay(c, ops.length, used, false);
+        pictures.keySet().retainAll(used);
+        // When paused only new lyrics or covers can change the picture.
+        // Only one redraw may wait, or every touch and tilt would add another one for good.
+        removeCallbacks(again);
+        if (moving) postInvalidateOnAnimation(); else postDelayed(again, 250);
+    }
+
+    private final Runnable again = this::invalidate;
+
+    // ---- the lean of the phone, for the reflections ----
+
+    private float leanX, leanY, drawnX, drawnY;
+    private boolean leaning;
+
+    @Override protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        SensorManager m = (SensorManager) getContext().getSystemService(Context.SENSOR_SERVICE);
+        if (m == null) return;
+        m.unregisterListener(this);
+        // Those who turned animations off get still reflections.
+        if (visibility != VISIBLE || !android.animation.ValueAnimator.areAnimatorsEnabled()) return;
+        Sensor s = m.getDefaultSensor(Sensor.TYPE_GRAVITY);
+        if (s == null) s = m.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+        leaning = false;
+        if (s != null) m.registerListener(this, s, SensorManager.SENSOR_DELAY_GAME);
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        SensorManager m = (SensorManager) getContext().getSystemService(Context.SENSOR_SERVICE);
+        if (m != null) m.unregisterListener(this);
+        super.onDetachedFromWindow();
+    }
+
+    @Override public void onAccuracyChanged(Sensor s, int accuracy) {}
+
+    @Override public void onSensorChanged(SensorEvent e) {
+        float x = e.values[0], y = e.values[1];
+        // The sensor doesn't turn with the screen.
+        switch (getDisplay() == null ? Surface.ROTATION_0 : getDisplay().getRotation()) {
+            case Surface.ROTATION_90: { float t = x; x = -y; y = t; break; }
+            case Surface.ROTATION_180: x = -x; y = -y; break;
+            case Surface.ROTATION_270: { float t = x; x = y; y = -t; break; }
+        }
+        // 0 is a phone held upright and leaning back a little.
+        x = Math.max(-1, Math.min(1, x / SensorManager.GRAVITY_EARTH));
+        y = Math.max(-1, Math.min(1, y / SensorManager.GRAVITY_EARTH)) - .6f;
+        float k = leaning ? .22f : 1;
+        leaning = true;
+        leanX += (x - leanX) * k;
+        leanY += (y - leanY) * k;
+        // A hand is never still; less than this can't be seen.
+        if (Math.hypot(leanX - drawnX, leanY - drawnY) < .006) return;
+        drawnX = leanX;
+        drawnY = leanY;
+        glass.lean(leanX, leanY);
+        if (glass.shown) invalidate();
+    }
+
+    /** Draws up to `end`. The scene `below` glass has no glass of its own. */
+    private void replay(Canvas c, int end, ArrayList<Integer> used, boolean below) {
+        while (at < end) {
             paint.setShader(null);
             paint.setStyle(Paint.Style.FILL);
             switch (ops[at++]) {
@@ -136,12 +205,33 @@ class PlayerView extends View {
                     break;
                 }
                 case 12: glow(c); break;
+                case 13: {
+                    RectF r = area();
+                    float radius = f();
+                    int tint = ops[at++];
+                    float a = f();
+                    if (!below) glass.pane(c, r, radius, tint, a);
+                    break;
+                }
+                case 14: {
+                    if (below) break;
+                    int here = at;
+                    glass.behind(c, getWidth(), getHeight(), b -> {
+                        at = 3;
+                        replay(b, here, used, true);
+                    });
+                    at = here;
+                    break;
+                }
+                case 15: {
+                    RectF r = area();
+                    float radius = f(), a = f();
+                    if (!below) glass.bead(c, r, radius, a);
+                    break;
+                }
                 default: throw new IllegalStateException("unknown drawing " + ops[at - 1]);
             }
         }
-        pictures.keySet().retainAll(used);
-        // When paused only new lyrics or covers can change the picture.
-        if (moving) postInvalidateOnAnimation(); else postInvalidateDelayed(250);
     }
 
     /** Light along one edge of the screen: its colours run along the edge, and it fades inwards. */
@@ -385,13 +475,17 @@ class PlayerView extends View {
                 break;
             case MotionEvent.ACTION_UP: {
                 float vx = 0, vy = 0;
+                // A quick swipe can end far from the last movement that was reported.
+                if (!moved) moved = Math.hypot(e.getX() - downX, e.getY() - downY) > ViewConfiguration.get(getContext()).getScaledTouchSlop();
+                if (moved && Native.drag(e.getX(), e.getY())) dragged = true;
                 if (speed != null) {
                     speed.addMovement(e);
                     speed.computeCurrentVelocity(1000);
                     vx = speed.getXVelocity();
                     vy = speed.getYVelocity();
                 }
-                Native.release(dragged ? vx : 0, dragged ? vy : 0);
+                float[] then = Native.release(dragged ? vx : 0, dragged ? vy : 0);
+                if (dragged) song.tapped((int) then[0], then[1]);
                 // A swipe from the edge is Android's, not a touch on a button.
                 float far = (float) Math.hypot(e.getX() - downX, e.getY() - downY);
                 if (!dragged && !stopped && far < 24 * getResources().getDisplayMetrics().density) {
@@ -403,7 +497,7 @@ class PlayerView extends View {
                 break;
             }
             case MotionEvent.ACTION_CANCEL:
-                Native.release(0, 0);
+                Native.release(Float.NaN, Float.NaN);
                 rest();
                 break;
         }

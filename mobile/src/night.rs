@@ -98,10 +98,11 @@ impl Player {
             self.edge_light();
         }
         if a > 0.0 {
+            self.p.behind_glass();
             let icons = [Icon::Previous, if playing { Icon::Pause } else { Icon::Play }, Icon::Next];
             for (i, b) in l.buttons.into_iter().enumerate() {
                 let (x, y, r) = (b.x + b.w / 2.0, b.y + b.h / 2.0, b.w / 2.0);
-                self.p.circle(x, y, r, Rgb(0.13, 0.125, 0.12), a);
+                self.p.glass(b, r, Rgb(0.2, 0.19, 0.185), 0.55, a);
                 match icons.get(i) {
                     Some(icon) => self.p.icon(*icon, x, y, r * 0.42, TEXT, a),
                     None => {
