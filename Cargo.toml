@@ -1,6 +1,6 @@
 [package]
 name = "nightrust"
-version = "2.0.1"
+version = "3.0.0"
 edition = "2024"
 description = "Spotify and YouTube Music player with animated word-by-word lyrics for Windows"
 

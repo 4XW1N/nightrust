@@ -229,6 +229,77 @@ class PlayerView extends View implements SensorEventListener {
                     if (!below) glass.bead(c, r, radius, a);
                     break;
                 }
+                case 16: {
+                    RectF r = area();
+                    float radius = f(), x = f(), y = f(), spread = f();
+                    paint.setColor(ops[at++]);
+                    c.save();
+                    path.reset();
+                    path.addRoundRect(r, radius, radius, Path.Direction.CW);
+                    c.clipPath(path);
+                    c.drawCircle(x, y, spread, paint);
+                    c.restore();
+                    break;
+                }
+                case 17: {
+                    float x = f(), y = f(), r = f(), n1 = f(), d1 = f(), n2 = f(), d2 = f(), turn = f();
+                    paint.setColor(ops[at++]);
+                    path.reset();
+                    for (int i = 0; i < 120; i++) {
+                        double t = i * Math.PI / 60;
+                        double q = r * (1 + d1 * Math.cos(n1 * t) + d2 * Math.cos(n2 * t));
+                        float px = x + (float) (q * Math.cos(t + turn)), py = y + (float) (q * Math.sin(t + turn));
+                        if (i == 0) path.moveTo(px, py); else path.lineTo(px, py);
+                    }
+                    path.close();
+                    c.drawPath(path, paint);
+                    break;
+                }
+                case 18: {
+                    float x0 = f(), x1 = f(), y = f(), high = f(), length = f(), phase = f();
+                    paint.setStyle(Paint.Style.STROKE);
+                    paint.setStrokeWidth(f());
+                    paint.setStrokeCap(Paint.Cap.ROUND);
+                    paint.setStrokeJoin(Paint.Join.ROUND);
+                    paint.setColor(ops[at++]);
+                    path.reset();
+                    float step = Math.max(2, length / 16);
+                    for (float x = x0; ; x = Math.min(x + step, x1)) {
+                        // Flat at both ends, so that it meets the handle in the middle.
+                        float near = Math.min(1, Math.min(x - x0, x1 - x) / (length / 2));
+                        float py = y + high * near * (float) Math.sin(2 * Math.PI * ((x - x0) / length - phase));
+                        if (x == x0) path.moveTo(x, py); else path.lineTo(x, py);
+                        if (x >= x1) break;
+                    }
+                    c.drawPath(path, paint);
+                    break;
+                }
+                case 19: {
+                    RectF r = area();
+                    float radius = f();
+                    c.save();
+                    path.reset();
+                    path.addRoundRect(r, radius, radius, Path.Direction.CW);
+                    c.clipPath(path);
+                    break;
+                }
+                case 20: {
+                    RectF r = area();
+                    float radius = f();
+                    int across = ops[at++], down = ops[at++];
+                    Bitmap b = Bitmap.createBitmap(ops, at, across, across, down, Bitmap.Config.ARGB_8888);
+                    at += across * down;
+                    BitmapShader s = new BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+                    Matrix m = new Matrix();
+                    m.setScale(r.width() / across, r.height() / down);
+                    m.postTranslate(r.left, r.top);
+                    s.setLocalMatrix(m);
+                    paint.setColor(Color.BLACK);
+                    paint.setShader(s);
+                    c.drawRoundRect(r, radius, radius, paint);
+                    paint.setShader(null);
+                    break;
+                }
                 default: throw new IllegalStateException("unknown drawing " + ops[at - 1]);
             }
         }

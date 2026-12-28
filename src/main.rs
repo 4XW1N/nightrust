@@ -5,6 +5,7 @@ mod config;
 mod icons;
 mod keys;
 mod library;
+mod look;
 mod lyrics;
 mod media;
 mod motion;
@@ -1179,6 +1180,7 @@ impl App {
             ui.input.x = -1.0;
         }
         ui.motion.on = self.cfg.animations;
+        ui.design = self.cfg.design;
         ui.sung = {
             let s = self.media.state.lock().unwrap();
             match (&s.song, &s.track, self.player.track()) {
@@ -1293,7 +1295,7 @@ impl App {
                 Mode::Player => {
                     let (title, artist) = s.track.as_ref().map_or(("", ""), |t| (&t.title, &t.artist));
                     let art = self.cover.as_ref().map(|c| &c.1);
-                    scene::player(&mut self.p, w, h, art, title, artist, s.playing, mouse, styles::smooth(self.veil), curtain);
+                    scene::player(&mut self.p, w, h, art, title, artist, s.playing, mouse, styles::smooth(self.veil), &look::Look::of(self.cfg.design, self.palette), curtain);
                 }
                 Mode::Night => {
                     let hint = 0.8 * (1.0 - styles::smooth(self.mode_since.elapsed().as_secs_f32() - 4.0));
@@ -1305,7 +1307,7 @@ impl App {
                 Mode::Desktop => {}
             }
             if glow_on {
-                scene::glow(&mut self.p, w, h, time, level, self.cfg.thickness, self.cfg.glow, self.palette, 1.0);
+                scene::glow(&mut self.p, w, h, time, level, self.cfg.thickness, self.cfg.glow, self.cfg.edge, self.palette, 1.0);
             }
             if let Some((song, t)) = &song
                 && lyrics_on

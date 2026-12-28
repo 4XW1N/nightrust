@@ -1,12 +1,11 @@
 //! The full-screen player: a black screen with the time on the left and the lyrics on the right.
-use super::shell::{MUTED, TEXT};
+use super::material::Aim;
 use super::{Command, Player, Tap, UI};
 use crate::config::Rgb;
 use crate::painter::{Align, Icon, Rect, rect};
 use crate::styles::{self, View, smooth};
 use std::time::Instant;
 
-const CLOCK: Rgb = Rgb(0.60, 0.575, 0.535);
 /// Seconds the buttons stay after a touch.
 const STAY: f32 = 4.0;
 
@@ -48,6 +47,7 @@ impl Player {
     pub fn set_night(&mut self, on: bool) {
         self.night.on = on;
         self.night.touched = on.then(Instant::now);
+        self.forget_touch();
     }
     /// The time of day, as this phone writes it.
     pub fn set_clock(&mut self, time: String, date: String) {
@@ -66,11 +66,11 @@ impl Player {
         let mid = c.y + c.h * 0.36;
         let small = c.h * 0.06;
         let date = self.night.date.clone();
-        self.label(&date, cx, mid - size * 0.5 - small, small, 600, Align::Center, CLOCK, 0.8);
-        self.label(&time, cx, mid, size, 700, Align::Center, CLOCK, 1.0);
+        self.label(&date, cx, mid - size * 0.5 - small, small, 600, Align::Center, self.look.clock, 0.8);
+        self.label(&time, cx, mid, size, 700, Align::Center, self.look.clock, 1.0);
         let a = self.night.buttons();
         let y = mid + size * 0.5 + small * 1.1;
-        for (s, y, size, c1) in [(self.track.title.clone(), y, small, TEXT), (self.track.artist.clone(), y + small * 1.4, small * 0.8, MUTED)] {
+        for (s, y, size, c1) in [(self.track.title.clone(), y, small, self.look.text), (self.track.artist.clone(), y + small * 1.4, small * 0.8, self.look.muted)] {
             let s = self.cut(&s, size, 600, c.w);
             self.label(&s, cx, y, size, 600, Align::Center, c1, 0.9);
         }
@@ -92,28 +92,44 @@ impl Player {
             self.p.unclip();
         } else if let Some(s) = self.no_lyrics() {
             let q = l.lyrics;
-            self.label(s, q.x + q.w / 2.0, q.y + q.h / 2.0, small, 500, Align::Center, MUTED, 1.0);
+            self.label(s, q.x + q.w / 2.0, q.y + q.h / 2.0, small, 500, Align::Center, self.look.muted, 1.0);
         }
         if self.cfg.show_glow {
             self.edge_light();
         }
         if a > 0.0 {
-            self.p.behind_glass();
+            self.behind();
             let icons = [Icon::Previous, if playing { Icon::Pause } else { Icon::Play }, Icon::Next];
             for (i, b) in l.buttons.into_iter().enumerate() {
                 let (x, y, r) = (b.x + b.w / 2.0, b.y + b.h / 2.0, b.w / 2.0);
-                self.p.glass(b, r, Rgb(0.2, 0.19, 0.185), 0.55, a);
+                if i == 1 && self.look.you {
+                    self.play_button(b, playing, a);
+                    continue;
+                }
+                let round = self.corner(b);
+                self.pane(b, round, self.look.high, 0.55, a);
                 match icons.get(i) {
-                    Some(icon) => self.p.icon(*icon, x, y, r * 0.42, TEXT, a),
+                    Some(icon) => self.p.icon(*icon, x, y, r * 0.42, self.look.text, a),
                     None => {
                         let d = r * 0.3;
-                        self.p.line((x - d, y - d), (x + d, y + d), r * 0.1, TEXT, a);
-                        self.p.line((x - d, y + d), (x + d, y - d), r * 0.1, TEXT, a);
+                        self.p.line((x - d, y - d), (x + d, y + d), r * 0.1, self.look.text, a);
+                        self.p.line((x - d, y + d), (x + d, y - d), r * 0.1, self.look.text, a);
                     }
                 }
             }
         }
         playing || a > 0.0 || self.cfg.show_glow
+    }
+
+    /// What a finger is on, for the ripple.
+    pub(super) fn aim_night(&mut self, x: f32, y: f32) -> Option<Aim> {
+        if self.night.buttons() <= 0.0 {
+            return None;
+        }
+        let buttons = places(self.size.0, self.size.1, self.shell.edges).buttons;
+        let i = buttons.iter().position(|b| b.has(x, y))?;
+        let r = buttons[i];
+        Some(Aim { r, radius: r.h / 2.0, c: if i == 1 { self.look.on_main } else { self.look.text } })
     }
 
     pub(super) fn tap_night(&mut self, x: f32, y: f32) -> Tap {

@@ -282,13 +282,14 @@ public class MainActivity extends Activity implements PlayerView.Song {
         typing = e;
         e.setSingleLine();
         e.setHint("Search");
-        e.setTextColor(0xFFE6E0D9);
-        e.setHintTextColor(0xFF99938B);
+        int[] look = Native.look();
+        e.setTextColor(look[0]);
+        e.setHintTextColor(look[1]);
         e.setTextSize(16);
         int side = Math.round(r[3] * .4f);
         e.setPadding(side, 0, side, 0);
         android.graphics.drawable.GradientDrawable back = new android.graphics.drawable.GradientDrawable();
-        back.setColor(0xFF161414);
+        back.setColor(look[2]);
         back.setCornerRadius(r[3] / 2);
         e.setBackground(back);
         e.setInputType(InputType.TYPE_CLASS_TEXT);

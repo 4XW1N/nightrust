@@ -161,6 +161,60 @@ impl Style {
     }
 }
 
+/// The looks of the interface.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Design {
+    #[default]
+    Glass,
+    /// Material 3 Expressive, with colours from the cover.
+    Expressive,
+    /// Flat, as before there was glass.
+    Legacy,
+}
+#[allow(dead_code)] // The setup shares this file but has no use for them.
+impl Design {
+    pub const ALL: [Design; 3] = [Design::Glass, Design::Expressive, Design::Legacy];
+    pub fn name(self) -> &'static str {
+        match self {
+            Design::Glass => "Liquid glass",
+            Design::Expressive => "Expressive",
+            Design::Legacy => "Legacy",
+        }
+    }
+}
+
+/// How the light along the edges of the screen moves.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Edge {
+    /// Two bright stretches chasing each other.
+    #[default]
+    Chase,
+    /// All of it rises and fades together.
+    Breathe,
+    /// Two short lights with long tails.
+    Comet,
+    /// Crests flowing around.
+    Waves,
+    /// Points that twinkle, each in its own time.
+    Sparkle,
+    /// Lights running both ways, brightest where they meet.
+    Cross,
+}
+#[allow(dead_code)] // The setup shares this file but has no use for them.
+impl Edge {
+    pub const ALL: [Edge; 6] = [Edge::Chase, Edge::Breathe, Edge::Comet, Edge::Waves, Edge::Sparkle, Edge::Cross];
+    pub fn name(self) -> &'static str {
+        match self {
+            Edge::Chase => "Chase",
+            Edge::Breathe => "Breathe",
+            Edge::Comet => "Comet",
+            Edge::Waves => "Waves",
+            Edge::Sparkle => "Sparkle",
+            Edge::Cross => "Cross",
+        }
+    }
+}
+
 /// The music service shown in the window.
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Service {
@@ -206,6 +260,12 @@ pub struct Config {
     pub match_album: bool,
     pub pulse: bool,
     pub icons: bool,
+    /// How the interface looks.
+    pub design: Design,
+    pub edge: Edge,
+    /// How `design` was saved before there were three; only read.
+    #[serde(skip_serializing)]
+    material_you: bool,
     pub keep_awake: bool,
     /// Open the full-screen player after `idle_minutes` without input while music plays.
     pub auto_player: bool,
@@ -244,6 +304,9 @@ impl Default for Config {
             match_album: true,
             pulse: true,
             icons: true,
+            design: Design::Glass,
+            edge: Edge::Chase,
+            material_you: false,
             keep_awake: true,
             auto_player: true,
             idle_minutes: 5,
@@ -273,6 +336,9 @@ impl Config {
         let Ok(text) = std::fs::read_to_string(&path) else { return Config::default() };
         match serde_json::from_str::<Config>(&text) {
             Ok(mut c) => {
+                if std::mem::take(&mut c.material_you) {
+                    c.design = Design::Expressive;
+                }
                 c.volume = c.volume.clamp(0.0, 1.0);
                 c.size = c.size.clamp(0.5, 1.8);
                 c.position = c.position.clamp(0.1, 0.9);
@@ -313,6 +379,17 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_design_is_kept() {
+        for d in Design::ALL {
+            let text = serde_json::to_string(&Config { design: d, ..Config::default() }).unwrap();
+            assert!(!text.contains("material_you"));
+            assert_eq!(serde_json::from_str::<Config>(&text).unwrap().design, d);
+        }
+        let old: Config = serde_json::from_str(r#"{"material_you":true}"#).unwrap();
+        assert!(old.material_you && old.design == Design::Glass);
+    }
 
     #[test]
     fn colours_come_from_the_cover() {

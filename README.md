@@ -1,6 +1,6 @@
 # NightRust
 
-**Your music, with words that move.** NightRust is a music player for Windows that draws animated, word-by-word lyrics over your desktop, in the colours of the album cover. It is written in Rust.
+**Your music, with words that move.** NightRust is a music player for Windows and Android with animated, word-by-word lyrics in the colours of the album cover. On Windows it draws them over your desktop. It is written in Rust.
 
 [Website](https://4xw1n.github.io/nightrust/) · [Download](https://github.com/4XW1N/nightrust/releases/latest) · [Privacy policy](https://4xw1n.github.io/nightrust/privacy.html) · [Terms of service](https://4xw1n.github.io/nightrust/terms.html)
 
@@ -14,12 +14,26 @@
 | **Wall** | **Constellation** | **Code** |
 | ![Wall style](docs/img/wall.jpg) | ![Constellation style](docs/img/constellation.jpg) | ![Code style](docs/img/code.jpg) |
 
+## Three looks
+
+| Liquid glass | Expressive | Legacy |
+| :---: | :---: | :---: |
+| ![Settings in the Liquid glass look](docs/img/look-glass.jpg) | ![Settings in the Expressive look](docs/img/look-expressive.jpg) | ![Settings in the Legacy look](docs/img/look-legacy.jpg) |
+
+Both apps have all three. Expressive follows Material 3 and takes its colours from the album cover.
+
 ## What it does
 
-- Plays YouTube Music or Spotify in its own window, with your own account.
-- Follows music playing in your browser or another app.
-- Lights the screen edges, following the loudness of the song.
+On Windows and Android:
+
+- Plays YouTube Music or Spotify with your own account.
+- Lights the screen edges in one of six ways: Chase, Breathe, Comet, Waves, Sparkle or Cross.
 - Shows a night screen with a clock, or a full-screen player with the album cover.
+
+On Windows:
+
+- Follows music playing in your browser or another app.
+- Makes the edge light follow the loudness of the song.
 - Opens the full-screen player by itself when the computer is idle, after 1 to 60 minutes.
 - Blocks ads in the player with uBlock Origin Lite. Some may still get through, and you can switch it off.
 - Lets clicks pass straight through the lyrics to whatever is behind them.
@@ -28,9 +42,9 @@ Lyrics come from [LRCLIB](https://lrclib.net). Not every song has them, and some
 
 ## Settings
 
-![The settings: player, lyrics styles, switches, sliders and colours](docs/img/settings.jpg)
+![The settings: player, lyrics styles, switches, sliders, edge lights and colours](docs/img/settings.jpg)
 
-## Install
+## Install on Windows
 
 ![The animated setup, half way through installing](docs/img/setup.jpg)
 
@@ -39,6 +53,14 @@ Lyrics come from [LRCLIB](https://lrclib.net). Not every song has them, and some
 3. Pick a folder if you want a different one, then press **Install**. No administrator rights needed.
 
 You need 64-bit Windows 10 (1809 or later) or Windows 11. The player uses Microsoft Edge WebView2, which most PCs already have.
+
+## Install on Android
+
+1. On your phone, download the APK from the [latest release](https://github.com/4XW1N/nightrust/releases/latest) and open it.
+2. Allow your browser or file app to install apps if Android asks.
+3. Press **Install**. It also updates an older NightRust.
+
+You need Android 8 or later.
 
 ## Shortcuts
 

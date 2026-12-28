@@ -76,7 +76,8 @@ pub struct Painter {
     widths: HashMap<(String, String, u32, i32), f32>,
     /// Height of what is being drawn on.
     bottom: f32,
-    edge: Option<(u32, u32, ID2D1Bitmap1)>,
+    /// Fall-off of edge light, by width of the bright line and reach.
+    edges: HashMap<(u32, u32), ID2D1Bitmap1>,
     font: String,
     glass: glass::Glass,
 }
@@ -120,7 +121,7 @@ impl Painter {
                 formats: HashMap::new(),
                 widths: HashMap::new(),
                 bottom: 0.0,
-                edge: None,
+                edges: HashMap::new(),
                 font: "Segoe UI Variable Display".into(),
                 glass: Default::default(),
             })
@@ -571,7 +572,7 @@ impl Painter {
     /// `stops` colour it lengthwise. Position it with `transform`.
     pub fn glow_edge(&mut self, len: f32, core: f32, reach: f32, stops: &[(f32, Rgb, f32)]) {
         let key = (core.max(0.5) as u32, reach.max(4.0) as u32);
-        if self.edge.as_ref().is_none_or(|e| (e.0, e.1) != key) {
+        if !self.edges.contains_key(&key) {
             let (core, reach) = (key.0 as f32, key.1 as f32);
             let h = (core + reach).ceil() as u32;
             let mut px = Vec::with_capacity(h as usize * 16);
@@ -581,9 +582,13 @@ impl Painter {
                 px.extend([(v * 255.0) as u8; 16]);
             }
             let Ok(b) = self.image(4, h, &px) else { return };
-            self.edge = Some((key.0, key.1, b));
+            // Moving a slider asks for many sizes.
+            if self.edges.len() >= 8 {
+                self.edges.clear();
+            }
+            self.edges.insert(key, b);
         }
-        let Some((_, _, mask)) = &self.edge else { return };
+        let Some(mask) = self.edges.get(&key) else { return };
         let Ok(brush) = self.gradient((0.0, 0.0), (len, 0.0), stops) else { return };
         unsafe {
             let h = mask.GetPixelSize().height as f32;

@@ -35,6 +35,8 @@ pub struct Motion {
     pub busy: bool,
     last: Option<Instant>,
     dt: f32,
+    /// Seconds of movement so far, for what never rests.
+    clock: f32,
     frame: u64,
     values: HashMap<u64, Value>,
     timers: HashMap<u64, (f32, u64)>,
@@ -60,6 +62,7 @@ impl Motion {
     }
     fn step(&mut self, dt: f32) {
         (self.dt, self.busy) = (dt, false);
+        self.clock = (self.clock + dt) % 3600.0;
         let last = self.frame;
         self.values.retain(|_, v| v.seen == last);
         self.timers.retain(|_, t| t.1 == last);
@@ -104,6 +107,13 @@ impl Motion {
             self.busy = true;
         }
         v.x
+    }
+
+    /// The time for something that keeps moving while it is drawn.
+    #[allow(dead_code)] // Not used by the setup.
+    pub fn flow(&mut self) -> f32 {
+        self.busy |= self.on;
+        self.clock
     }
 
     /// Where a value is now, before asking for another place.

@@ -1,8 +1,10 @@
 //! `nightrust --shot <what> <seconds> <out.bmp> [lyricsfile.json [style]]`: renders one frame without
 //! opening a window. `what` is a style name, `night`, `desktop`, `player:<image>`, `panel` or
 //! `library:<items.json>`, whose songs and lists are shown as a search with the first song playing;
-//! `library:<items.json>#<pixels>` scrolls down first.
-use crate::config::{Config, Palette, Rgb, Style};
+//! `library:<items.json>#<pixels>` scrolls down first. NIGHTRUST_DESIGN and NIGHTRUST_EDGE choose
+//! the look and the edge light by name.
+use crate::config::{Config, Design, Edge, Palette, Rgb, Style};
+use crate::look::Look;
 use crate::lyrics::{Song, Status};
 use crate::painter::{Painter, rect};
 use crate::panel::{self, Info, Panel};
@@ -26,21 +28,28 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     };
     let mut p = Painter::new()?;
     let mut cfg = Config::default();
+    let named = |key: &str| std::env::var(key).unwrap_or_default();
+    if let Some(d) = Design::ALL.into_iter().find(|d| d.name().eq_ignore_ascii_case(&named("NIGHTRUST_DESIGN"))) {
+        cfg.design = d;
+    }
+    if let Some(e) = Edge::ALL.into_iter().find(|e| e.name().eq_ignore_ascii_case(&named("NIGHTRUST_EDGE"))) {
+        cfg.edge = e;
+    }
     let pal = cfg.palette();
     let k = 1.5;
-    let (w, h) = if what == "panel" { (panel::W * k, 1480.0 * k) } else if what.starts_with("library:") { (1200.0 * k, 760.0 * k) } else { (1920.0, 1080.0) };
+    let (w, h) = if what == "panel" { (panel::W * k, 1700.0 * k) } else if what.starts_with("library:") { (1200.0 * k, 760.0 * k) } else { (1920.0, 1080.0) };
     let target = p.offscreen(w as u32, h as u32)?;
     let night = View {
         cx: w / 2.0, cy: h * scene::NIGHT_LYRICS, w, h: h * 0.8, size: h * 0.085, alpha: 1.0, icons: true, shadow: false,
     };
-    let glow = |p: &mut Painter, pal: Palette| scene::glow(p, w, h, t, 0.7, cfg.thickness, cfg.glow, pal, 1.0);
+    let glow = |p: &mut Painter, pal: Palette| scene::glow(p, w, h, t, 0.7, cfg.thickness, cfg.glow, cfg.edge, pal, 1.0);
     if let Some(path) = what.strip_prefix("player:") {
         let c = crate::media::decode(&std::fs::read(path)?)?;
         let sharp = p.image(c.w, c.h, &c.bgra)?;
         let soft = p.blurred(&sharp, c.w.min(c.h) as f32 * 0.035)?;
         let pal = Palette::from_cover(&c.bgra);
         p.begin(&target);
-        scene::player(&mut p, w, h, Some(&CoverArt { sharp, soft }), "Title", "Artist", true, (0.0, 0.0), 1.0, 1.0);
+        scene::player(&mut p, w, h, Some(&CoverArt { sharp, soft }), "Title", "Artist", true, (0.0, 0.0), 1.0, &Look::of(cfg.design, pal), 1.0);
         glow(&mut p, pal);
         let style = rest.get(1).and_then(|n| Style::ALL.into_iter().find(|s| s.name().eq_ignore_ascii_case(n)));
         p.clip(rect(0.0, 0.0, w, h * scene::PLAYER_LYRICS_END));
@@ -48,7 +57,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         p.unclip();
         p.end()?;
     } else if let Some(path) = what.strip_prefix("library:") {
-        library(&mut p, &target, w / k, h / k, k, t, pal, path, &song)?;
+        library(&mut p, &target, w / k, h / k, k, t, pal, cfg.design, path, &song)?;
     } else {
         p.begin(&target);
         match what.as_str() {
@@ -100,7 +109,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
 #[allow(clippy::too_many_arguments)]
 fn library(
     p: &mut Painter, target: &windows::Win32::Graphics::Direct2D::ID2D1Bitmap1, w: f32, h: f32, k: f32, t: f32, pal: Palette,
-    path: &str, song: &Song,
+    design: Design, path: &str, song: &Song,
 ) -> Result<(), Box<dyn Error>> {
     use crate::library::{Library, Thumbs, sung};
     use crate::music::{Kind, Load, Player, Shelf};
@@ -116,6 +125,7 @@ fn library(
     let page = m.page_mut();
     (page.kind, page.load, page.shelves) = (Kind::Search("night".into()), Load::Done, shelves);
     let (mut l, mut thumbs) = (Library::default(), Thumbs::new());
+    l.design = design;
     l.sung = sung(&song.lines);
     (l.input.x, l.input.y) = (400.0, 184.0);
     // Covers arrive while drawing.

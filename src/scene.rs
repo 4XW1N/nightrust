@@ -1,5 +1,6 @@
 //! Whole-screen pictures: edge glow, night screen, and the album-art player.
-use crate::config::{Palette, Rgb};
+use crate::config::{Edge, Palette, Rgb};
+use crate::look::{EDGE_STEPS, Look, edge_light};
 use crate::media::Command;
 use crate::painter::{Align, Painter, rect};
 use crate::styles::View;
@@ -12,27 +13,26 @@ const UI: &str = "Segoe UI Variable Display";
 pub const ICONS: &str = "Segoe Fluent Icons";
 const CLOCK: Rgb = Rgb(0.60, 0.575, 0.535);
 
-/// Light running around the screen border: two bright stretches chasing each other, with dark
-/// between them. `level` (0..1) is the current loudness.
+/// Light around the screen border, moving as `edge` says. `level` (0..1) is the current loudness.
 #[allow(clippy::too_many_arguments)]
-pub fn glow(p: &mut Painter, w: f32, h: f32, t: f32, level: f32, thickness: f32, reach: f32, pal: Palette, alpha: f32) {
+pub fn glow(p: &mut Painter, w: f32, h: f32, t: f32, level: f32, thickness: f32, reach: f32, edge: Edge, pal: Palette, alpha: f32) {
     let unit = h / 1080.0;
     let core = (1.0 + thickness * 9.0) * unit;
     let fall = (20.0 + reach * 130.0) * unit;
+    glow_in(p, rect(0.0, 0.0, w, h), t, level, core, fall, edge, pal, alpha);
+}
+
+/// The same light inside any box, with its bright line `core` wide and fading over `fall`.
+#[allow(clippy::too_many_arguments)]
+pub fn glow_in(p: &mut Painter, area: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, t: f32, level: f32, core: f32, fall: f32, edge: Edge, pal: Palette, alpha: f32) {
+    let (left, top, w, h) = (area.left, area.top, area.right - area.left, area.bottom - area.top);
     let total = 2.0 * (w + h);
     let around = |d: f32| {
-        let u = d / total;
-        let wave = |speed: f32, phase: f32, width: f32| {
-            let x = (u - t * speed + phase).rem_euclid(1.0) - 0.5;
-            (-(x / width).powi(4)).exp()
-        };
-        let (a, b) = (wave(0.055, 0.0, 0.24), wave(0.085, 0.45, 0.15));
-        let mix = 0.5 + 0.5 * ((u * 2.0 - t * 0.07) * std::f32::consts::TAU).sin();
-        let on = (a.max(b * 0.8) * (0.55 + 0.6 * level)).min(1.0);
+        let (mix, on) = edge_light(edge, d / total, t, level);
         (pal.glow_a.mix(pal.glow_b, mix), on * alpha)
     };
     // Each edge is drawn along +x with the glow falling inwards; the walk is clockwise.
-    let m = |a, b, c, d, x, y| Matrix3x2 { M11: a, M12: b, M21: c, M22: d, M31: x, M32: y };
+    let m = |a, b, c, d, x, y| Matrix3x2 { M11: a, M12: b, M21: c, M22: d, M31: left + x, M32: top + y };
     let edges = [
         (w, 0.0, m(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)),
         (h, w, m(0.0, 1.0, -1.0, 0.0, w, 0.0)),
@@ -40,7 +40,7 @@ pub fn glow(p: &mut Painter, w: f32, h: f32, t: f32, level: f32, thickness: f32,
         (h, 2.0 * w + h, m(0.0, -1.0, 1.0, 0.0, 0.0, h)),
     ];
     for (len, from, matrix) in edges {
-        const N: usize = 24;
+        const N: usize = EDGE_STEPS;
         let stops: Vec<_> = (0..=N)
             .map(|i| {
                 let u = i as f32 / N as f32;
@@ -129,6 +129,7 @@ pub fn player(
     playing: bool,
     mouse: (f32, f32),
     veil: f32,
+    look: &Look,
     alpha: f32,
 ) {
     p.fill(rect(0.0, 0.0, w, h), 0.0, Rgb::BLACK, alpha);
@@ -161,13 +162,31 @@ pub fn player(
     p.text(title, UI, w / 2.0, h * 0.735, size, 700, Align::Center, Rgb::WHITE, alpha);
     p.text(artist, UI, w / 2.0, h * 0.778, h * 0.02, 500, Align::Center, Rgb::WHITE, 0.72 * alpha);
     let r = h * 0.03 * 1.25;
-    p.light(mouse, w, h, (h / 1080.0).max(1.0));
-    p.behind(rect(0.0, h * 0.86 - r * 2.0, w, r * 4.0));
+    if !look.you && !look.flat {
+        p.light(mouse, w, h, (h / 1080.0).max(1.0));
+        p.behind(rect(0.0, h * 0.86 - r * 2.0, w, r * 4.0));
+    }
     for (b, x, y, r) in buttons(w, h) {
         let over = (mouse.0 - x).hypot(mouse.1 - y) < r;
-        p.pane(rect(x - r, y - r, r * 2.0, r * 2.0), r, Rgb(0.09, 0.085, 0.08), 0.35, alpha);
+        let area = rect(x - r, y - r, r * 2.0, r * 2.0);
+        let ground = Rgb(0.09, 0.085, 0.08);
+        let main = matches!(b, Button::Media(Command::Toggle));
+        // Expressive's play button is squarer while a song plays.
+        let corner = if look.you && main && playing { r * 0.56 } else { r };
+        let ink = match (look.you, main) {
+            (true, true) => look.on_main,
+            (true, false) => look.on_pick,
+            _ => Rgb::WHITE,
+        };
+        if look.you {
+            p.fill(area, corner, if main { look.main } else { look.pick }, alpha);
+        } else if look.flat {
+            p.circle(x, y, r, ground, 0.72 * alpha);
+        } else {
+            p.pane(area, r, ground, 0.35, alpha);
+        }
         if over {
-            p.circle(x, y, r, Rgb::WHITE, 0.14 * alpha);
+            p.fill(area, corner, ink, 0.14 * alpha);
         }
         let icon = match b {
             Button::Media(Command::Previous) => "\u{E892}",
@@ -179,6 +198,6 @@ pub fn player(
         };
         let s = r * 0.8;
         // Icon glyphs span the em box: baseline sits at 1.02 em, their middle half an em above.
-        p.text(icon, ICONS, x, y - s * 0.52, s, 400, Align::Center, Rgb::WHITE, 0.95 * alpha);
+        p.text(icon, ICONS, x, y - s * 0.52, s, 400, Align::Center, ink, 0.95 * alpha);
     }
 }

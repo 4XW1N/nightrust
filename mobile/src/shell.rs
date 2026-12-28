@@ -1,5 +1,6 @@
 //! The start screen: two halves, one for each music service. The one that is touched grows over the
 //! whole screen and gets a header and a settings bar.
+use super::material::Aim;
 use super::sheet::Sheet;
 use super::{Access, Player, Tap, UI};
 use crate::config::{Rgb, Service};
@@ -9,16 +10,6 @@ use crate::painter::{Align, Icon, LINE_H, Rect, rect};
 use crate::styles::smooth;
 use std::time::Instant;
 
-const MOON: Rgb = Rgb(0.96, 0.55, 0.60);
-// The colours of the PC version's panel.
-pub(super) const BG: Rgb = Rgb(0.055, 0.051, 0.051);
-pub(super) const RAISED: Rgb = Rgb(0.086, 0.080, 0.079);
-/// Text on ivory, and the inside of fields.
-pub(super) const INK: Rgb = Rgb(0.08, 0.05, 0.05);
-pub(super) const CARD: Rgb = Rgb::BLACK;
-pub(super) const LINE: Rgb = Rgb(0.17, 0.16, 0.155);
-pub(super) const TEXT: Rgb = Rgb(0.90, 0.88, 0.85);
-pub(super) const MUTED: Rgb = Rgb(0.60, 0.575, 0.545);
 /// Seconds for a half to fill the screen and for its page to appear.
 const GROW: f32 = 0.42;
 const REVEAL: f32 = 0.25;
@@ -57,9 +48,6 @@ impl Side {
     }
     fn icon(self) -> Icon {
         if self == Side::Spotify { Icon::Spotify } else { Icon::YouTubeMusic }
-    }
-    fn colour(self) -> Rgb {
-        if self == Side::Spotify { RAISED } else { BG }
     }
 }
 
@@ -241,8 +229,8 @@ impl Player {
 
     /// The moon and the name, with their left end at `x`.
     fn brand(&mut self, x: f32, y: f32, size: f32) {
-        self.p.icon(Icon::Moon, x + size * 0.5, y, size * 0.5, MOON, 1.0);
-        self.label("NightRust", x + size * 1.3, y, size, 600, Align::Left, TEXT, 1.0);
+        self.p.icon(Icon::Moon, x + size * 0.5, y, size * 0.5, self.look.moon, 1.0);
+        self.label("NightRust", x + size * 1.3, y, size, 600, Align::Left, self.look.text, 1.0);
     }
 
     /// Rings of light that spread from the moon.
@@ -250,7 +238,7 @@ impl Player {
         for (from, a) in [(0.5, 0.6), (0.66, 0.3)] {
             let k = self.shell.part(from, 0.85);
             if k > 0.0 && k < 1.0 {
-                self.p.ring(w / 2.0, y, mix(big, u * 0.8, glide(k)), mix(u * 0.014, 1.0, k), MOON, a * (1.0 - k));
+                self.p.ring(w / 2.0, y, mix(big, u * 0.8, glide(k)), mix(u * 0.014, 1.0, k), self.look.moon, a * (1.0 - k));
             }
         }
     }
@@ -260,9 +248,10 @@ impl Player {
         let whole = (self.p.text_width("NightRust", UI, 1.0, 600) + 1.3) * big;
         let (rise, land) = (self.shell.part(0.1, 0.6), smooth(self.shell.part(0.7, 0.5)));
         let glass = smooth(self.shell.part(0.55, 0.3));
+        let ground = if self.look.you { self.look.card } else { Rgb::BLACK };
         if glass > 0.0 {
             let long = mix(pill, whole + 1.6 * big, land);
-            self.p.glass(rect((w - long) / 2.0, y - pill / 2.0, long, pill), pill / 2.0, Rgb::BLACK, 0.45, glass);
+            self.pane(rect((w - long) / 2.0, y - pill / 2.0, long, pill), pill / 2.0, ground, 0.45, glass);
         }
         if rise > 0.0 {
             let up = 1.0 - glide(rise);
@@ -270,16 +259,16 @@ impl Player {
             let (my, r) = (y + u * 0.32 * up, mix(big * 0.8, big * 0.5, land) * pop(rise).max(0.0));
             let a = smooth(rise * 2.0);
             for k in [2.6, 2.0, 1.5] {
-                self.p.circle(x, my, r * k, MOON, 0.05 * a * (1.0 - land));
+                self.p.circle(x, my, r * k, self.look.moon, 0.05 * a * (1.0 - land));
             }
-            self.p.icon(Icon::Moon, x, my, r, MOON, a);
+            self.p.icon(Icon::Moon, x, my, r, self.look.moon, a);
         }
         let left = (w - whole) / 2.0 + big * 1.3;
         for (i, c) in "NightRust".char_indices() {
             let k = glide(self.shell.part(0.86 + i as f32 * 0.045, 0.35));
             if k > 0.0 {
                 let x = left + self.p.text_width(&"NightRust"[..i], UI, big, 600);
-                self.label(&c.to_string(), x - big * 0.4 * (1.0 - k), y, big, 600, Align::Left, TEXT, k);
+                self.label(&c.to_string(), x - big * 0.4 * (1.0 - k), y, big, 600, Align::Left, self.look.text, k);
             }
         }
     }
@@ -299,10 +288,10 @@ impl Player {
         if g < 1.0 {
             self.side(other, 0.0, w, h, &r, pill);
             let seam = w * glide(self.shell.part(0.7, 0.7));
-            self.p.fill(rect((w - seam) / 2.0, half - 1.0, seam, 2.0), 0.0, LINE, 1.0);
+            self.p.fill(rect((w - seam) / 2.0, half - 1.0, seam, 2.0), 0.0, self.look.line, 1.0);
         }
         // Once open, the page shows through the middle.
-        let c = blend(top.colour(), BG, g);
+        let c = blend(self.half(top), self.look.bg, g);
         if reveal > 0.0 {
             self.p.fill(r.header, 0.0, c, 1.0);
             self.p.fill(r.bar, 0.0, c, 1.0);
@@ -320,7 +309,7 @@ impl Player {
             moving |= self.draw_browse(&r, self.shell.reveal);
         } else {
             self.rings(w, half, u, big);
-            self.p.behind_glass();
+            self.behind();
         }
         // The corner shows the other service, because a touch there switches to it.
         if g > 0.0 {
@@ -338,7 +327,8 @@ impl Player {
         }
         if g < 1.0 {
             let pad = big * 0.8;
-            self.p.glass(rect(x - pad, y - pill / 2.0, name * size + 2.0 * pad, pill), pill / 2.0, Rgb::BLACK, 0.45, 1.0 - g);
+            let ground = if self.look.you { self.look.card } else { Rgb::BLACK };
+            self.pane(rect(x - pad, y - pill / 2.0, name * size + 2.0 * pad, pill), pill / 2.0, ground, 0.45, 1.0 - g);
         }
         self.brand(x, y, size);
 
@@ -356,6 +346,10 @@ impl Player {
         moving
     }
 
+    /// The ground of a service's half.
+    fn half(&self, s: Side) -> Rgb {
+        if s == Side::Spotify { self.look.raised } else { self.look.bg }
+    }
     /// A half with its logo and name; `g` is how far it has grown.
     fn side(&mut self, s: Side, g: f32, w: f32, h: f32, r: &Room, pill: f32) {
         let (half, u) = (h / 2.0, r.u);
@@ -363,7 +357,7 @@ impl Player {
         // In the opening the halves come in from the top and the bottom.
         let come = glide(self.shell.part(0.75, 0.8));
         if g == 0.0 {
-            self.p.fill(rect(0.0, if s == Side::YouTubeMusic { 0.0 } else { half }, w, half), 0.0, blend(Rgb::BLACK, s.colour(), come), 1.0);
+            self.p.fill(rect(0.0, if s == Side::YouTubeMusic { 0.0 } else { half }, w, half), 0.0, blend(Rgb::BLACK, self.half(s), come), 1.0);
         }
         let k = (u * 0.12).min((y1 - y0) * 0.2);
         let away = u * 0.3 * (1.0 - come);
@@ -371,8 +365,8 @@ impl Player {
         let a = (1.0 - g * 2.5) * come;
         if a > 0.0 {
             self.p.icon(s.icon(), w / 2.0, mid - k * 0.75, k * (1.0 + g), Rgb::WHITE, a);
-            self.label(s.name(), w / 2.0, mid + k * 0.95, k * 0.56, 600, Align::Center, TEXT, a);
-            self.label(s.hint(), w / 2.0, mid + k * 1.6, k * 0.32, 400, Align::Center, TEXT, a * 0.75);
+            self.label(s.name(), w / 2.0, mid + k * 0.95, k * 0.56, 600, Align::Center, self.look.text, a);
+            self.label(s.hint(), w / 2.0, mid + k * 1.6, k * 0.32, 400, Align::Center, self.look.text, a * 0.75);
         }
     }
 
@@ -392,14 +386,14 @@ impl Player {
             (&["Pick a song in Spotify, then come back.", "Its lyrics fill this screen."], ("Open Spotify", "Open player"))
         };
         for (i, s) in text.iter().enumerate() {
-            self.label(s, r.page.w / 2.0, y + line * (i as f32 + 0.5), line * 0.66, 400, Align::Center, TEXT, 1.0);
+            self.label(s, r.page.w / 2.0, y + line * (i as f32 + 0.5), line * 0.66, 400, Align::Center, self.look.text, 1.0);
         }
         self.button(first, buttons.0, true);
         self.button(second, buttons.1, false);
         if self.access == Access::Denied {
             for (i, s) in ["Greyed out? In App info, tap ⋮ at the top,", "then “Allow restricted settings”."].iter().enumerate() {
                 let y = second.y + second.h + line * (0.7 + i as f32 * 0.9);
-                self.label(s, r.page.w / 2.0, y, line * 0.58, 400, Align::Center, MUTED, 1.0);
+                self.label(s, r.page.w / 2.0, y, line * 0.58, 400, Align::Center, self.look.muted, 1.0);
             }
         }
     }
@@ -443,6 +437,46 @@ impl Player {
             return Tap::Nothing;
         }
         if self.signing { Tap::Nothing } else { self.tap_browse(&r, x, y) }
+    }
+
+    /// What a finger is on, for the ripple.
+    pub(super) fn aim_shell(&mut self, x: f32, y: f32) -> Option<Aim> {
+        let ((w, h), r, k) = (self.size, self.room(), self.look);
+        let u = r.u;
+        let aim = |r: Rect, radius: f32| Some(Aim { r, radius, c: k.text });
+        if self.shell.side.is_none() {
+            let y0 = if y < h / 2.0 { 0.0 } else { h / 2.0 };
+            return aim(rect(0.0, y0, w, h / 2.0), 0.0).filter(|_| self.shell.intro >= READY);
+        }
+        if !self.shell.grown() {
+            return None;
+        }
+        if self.shell.settings {
+            return self.aim_sheet(x, y);
+        }
+        if r.bar.has(x, y) {
+            return aim(rect(u * 0.03, r.bar.y + u * 0.004, w - u * 0.06, u * 0.122), u * 0.06);
+        }
+        if r.header.has(x, y) {
+            let (mid, d) = (self.shell.edges.0 + u * 0.075, u * 0.055);
+            let name = (self.p.text_width("NightRust", UI, 1.0, 600) + 1.3) * u * 0.052;
+            return match () {
+                _ if x < w / 2.0 => aim(rect(u * 0.02, mid - d, name + u * 0.06, 2.0 * d), d),
+                _ if x > w - u * 0.2 => aim(rect(w - u * 0.088 - d, mid - d, 2.0 * d, 2.0 * d), d),
+                _ => None,
+            };
+        }
+        if self.signing {
+            return None;
+        }
+        if let Some(a) = self.aim_browse(&r, x, y) {
+            return Some(a);
+        }
+        if !self.outside() {
+            return None;
+        }
+        let (_, _, first, second) = r.below_tabs().page(self.lines());
+        [(first, k.on_main), (second, k.on_pick)].into_iter().find(|q| q.0.has(x, y)).map(|(r, c)| Aim { r, radius: r.h / 2.0, c })
     }
 
     /// Spotify's page about its own app.

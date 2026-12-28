@@ -89,20 +89,22 @@ pub struct Painter {
     pub texts: Vec<String>,
     /// Goes up when `texts` starts over, so the other side forgets its copies.
     pub era: i32,
+    /// How many pieces of glass were asked for, for the tests.
+    pub panes: usize,
     ids: HashMap<String, i32>,
     runs: HashMap<String, Rc<Run>>,
     widths: HashMap<(String, Face), f32>,
     measure: Measure,
 }
 
-fn argb(c: Rgb, a: f32) -> i32 {
+pub fn argb(c: Rgb, a: f32) -> i32 {
     let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
     (b(a) << 24 | b(c.0) << 16 | b(c.1) << 8 | b(c.2)) as i32
 }
 
 impl Painter {
     pub fn new(measure: Measure) -> Painter {
-        Painter { out: vec![], texts: vec![], era: 0, ids: HashMap::new(), runs: HashMap::new(), widths: HashMap::new(), measure }
+        Painter { out: vec![], texts: vec![], era: 0, panes: 0, ids: HashMap::new(), runs: HashMap::new(), widths: HashMap::new(), measure }
     }
 
     pub fn begin(&mut self) {
@@ -245,19 +247,54 @@ impl Painter {
 
     /// Takes what is drawn so far as the view through the glass that follows. Not inside a clip.
     pub fn behind_glass(&mut self) {
+        self.panes += 1;
         self.out.push(14);
     }
     /// A pane of glass, coloured by `tint` as strongly as `strength`.
     pub fn glass(&mut self, r: Rect, radius: f32, tint: Rgb, strength: f32, a: f32) {
+        self.panes += 1;
         self.op(13, &[r.x, r.y, r.w, r.h, radius]);
         self.out.extend([argb(tint, strength), a.to_bits() as i32]);
     }
 
     /// The light on a small clear drop. Whatever shows through it is drawn before.
     pub fn bead(&mut self, r: Rect, a: f32) {
+        self.panes += 1;
         self.op(15, &[r.x, r.y, r.w, r.h, r.h / 2.0, a]);
     }
 
+    /// A circle of `spread` around a touch, seen only inside the rounded shape `r`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ripple(&mut self, r: Rect, radius: f32, x: f32, y: f32, spread: f32, c: Rgb, a: f32) {
+        self.op(16, &[r.x, r.y, r.w, r.h, radius, x, y, spread]);
+        self.out.push(argb(c, a));
+    }
+
+    /// A round shape with soft corners: how many, and how deep the dents between them are. Two sets
+    /// add up, so that one shape can turn into another.
+    pub fn blob(&mut self, at: (f32, f32), r: f32, one: (f32, f32), two: (f32, f32), angle: f32, c: Rgb, a: f32) {
+        self.op(17, &[at.0, at.1, r, one.0, one.1, two.0, two.1, angle]);
+        self.out.push(argb(c, a));
+    }
+
+    /// A line in waves `high` to each side and `long` from top to top; `phase` counts whole waves.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wave(&mut self, x0: f32, x1: f32, y: f32, high: f32, long: f32, phase: f32, width: f32, c: Rgb, a: f32) {
+        self.op(18, &[x0, x1, y, high, long, phase.fract(), width]);
+        self.out.push(argb(c, a));
+    }
+
+    /// A small picture given pixel by pixel, row by row, stretched over a box with round corners.
+    pub fn pixels(&mut self, r: Rect, radius: f32, across: usize, colours: &[Rgb]) {
+        self.op(20, &[r.x, r.y, r.w, r.h, radius]);
+        self.out.extend([across as i32, (colours.len() / across) as i32]);
+        self.out.extend(colours.iter().map(|c| argb(*c, 1.0)));
+    }
+
+    /// Like `clip`, with round corners.
+    pub fn clip_round(&mut self, r: Rect, radius: f32) {
+        self.op(19, &[r.x, r.y, r.w, r.h, radius]);
+    }
     pub fn clip(&mut self, r: Rect) {
         self.op(8, &[r.x, r.y, r.w, r.h]);
     }

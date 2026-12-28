@@ -1,24 +1,17 @@
 //! The settings column on the right of the window: music service, live style previews and controls.
 //! It scrolls when the window is too short to show it all.
 //! Immediate mode: every frame draws all controls and reports what was changed.
-use crate::config::{Config, FONTS, PRESETS, Palette, Rgb, SERVICES, Service, Style};
+use crate::config::{Config, Design, Edge, FONTS, PRESETS, Palette, Rgb, SERVICES, Service, Style};
+use crate::look::Look;
 use crate::lyrics::{Song, Status};
 use crate::motion::{Feel, Motion, ease_out, key};
 use crate::painter::{Align, Painter, rect};
+use crate::scene;
 use crate::styles::{self, View};
 use crate::update;
 
 pub const W: f32 = 372.0;
 pub const UI: &str = "Segoe UI Variable Text";
-pub const BG: Rgb = Rgb(0.055, 0.051, 0.051);
-/// A step above the background, for bars and quiet surfaces.
-pub const RAISED: Rgb = Rgb(0.086, 0.080, 0.079);
-/// Text on light buttons.
-pub const INK: Rgb = Rgb(0.08, 0.05, 0.05);
-pub const CARD: Rgb = Rgb(0.0, 0.0, 0.0);
-pub const LINE: Rgb = Rgb(0.17, 0.16, 0.155);
-pub const TEXT: Rgb = Rgb(0.90, 0.88, 0.85);
-pub const MUTED: Rgb = Rgb(0.60, 0.575, 0.545);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Action {
@@ -66,8 +59,35 @@ pub struct Panel {
     scroll: f32,
     /// Where the pointer was last, for the light on the glass.
     lamp: (f32, f32),
+    shift: Shift,
     /// Height of everything, measured by the previous frame.
     full: f32,
+}
+
+/// The colours in use, gliding over when another design is chosen.
+#[derive(Default)]
+pub struct Shift {
+    design: Option<Design>,
+    from: Option<Look>,
+    shown: Option<Look>,
+    /// How often the design has changed.
+    count: f32,
+}
+impl Shift {
+    pub fn look(&mut self, mo: &mut Motion, design: Design, pal: Palette) -> Look {
+        if self.design.is_some_and(|d| d != design) {
+            (self.from, self.count) = (self.shown, self.count + 1.0);
+        }
+        self.design = Some(design);
+        let k = 1.0 - (self.count - mo.to(key("design shift"), self.count, Feel::Open));
+        let to = Look::of(design, pal);
+        let now = match self.from {
+            Some(from) if k < 1.0 => from.mix(to, k),
+            _ => to,
+        };
+        self.shown = Some(now);
+        now
+    }
 }
 
 /// Shared by the settings and the music library.
@@ -75,6 +95,7 @@ pub struct Ui<'a> {
     pub p: &'a mut Painter,
     pub k: f32,
     pub pal: Palette,
+    pub look: Look,
     pub input: &'a Input,
     pub drag: &'a mut Option<&'static str>,
     pub mo: &'a mut Motion,
@@ -116,30 +137,127 @@ impl Ui<'_> {
         }
     }
     /// Floating glass; `tint` is how much of the dark colour lies over what is behind it.
+    /// The ground of a floating bar or button: glass, a tinted surface, or a plain one.
     pub fn glass(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, tint: f32) {
+        let look = self.look;
+        if look.you {
+            return self.fill(x, y, w, h, r, look.card);
+        }
+        if look.flat {
+            return self.fill(x, y, w, h, r.min(10.0), look.raised);
+        }
         let k = self.k;
         if self.p.in_view(y * k, (y + h) * k) {
-            self.p.pane(rect(x * k, y * k, w * k, h * k), r * k, RAISED, tint, self.a);
+            self.p.pane(rect(x * k, y * k, w * k, h * k), r * k, look.raised, tint, self.a);
         }
     }
     pub fn bead(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        if self.look.you || self.look.flat {
+            return;
+        }
         let k = self.k;
         if self.p.in_view(y * k, (y + h) * k) {
             self.p.bead(rect(x * k, y * k, w * k, h * k), self.a);
         }
     }
-    /// The glass knob of a slider around `x`, `y`; `grown` (0..1) while pointed at or held.
+    /// The knob of a slider around `x`, `y`; `grown` (0..1) while pointed at or held.
     pub fn knob(&mut self, x: f32, y: f32, grown: f32, c: Rgb) {
+        let look = self.look;
+        if look.flat {
+            return self.circle(x, y, 5.0 + 2.0 * grown, look.text);
+        }
         let (w, h) = (20.0 + 6.0 * grown, 13.0 + 4.0 * grown);
-        self.fill(x - w / 2.0, y - h / 2.0, w, h, h / 2.0, RAISED.mix(c, 0.35));
+        self.fill(x - w / 2.0, y - h / 2.0, w, h, h / 2.0, look.raised.mix(c, 0.35));
         // The filled part of the bar, seen through the glass.
         self.fill(x - w / 2.0 + 3.0, y - 2.5, w / 2.0, 5.0, 2.5, c);
         self.bead(x - w / 2.0, y - h / 2.0, w, h);
     }
+    /// Material's slider: a bar for a handle, with a gap on both sides. `t` is how thick the track is.
+    /// While `wave` (0..1) is up, the part before the handle runs along as a wave.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bar(&mut self, x: f32, y: f32, w: f32, u: f32, t: f32, grown: f32, wave: f32) {
+        let look = self.look;
+        let at = x + 2.0 + (w - 4.0) * u.clamp(0.0, 1.0);
+        let (left, right) = (at - 6.0 - x, x + w - at - 6.0);
+        if right > 1.0 {
+            self.fill(at + 6.0, y - t / 2.0, right, t, t.min(right) / 2.0, look.pick);
+        }
+        if left > 1.0 && wave > 0.01 {
+            let (k, a, time) = (self.k, self.a, self.mo.flow());
+            let end = x + left - t / 2.0;
+            let place = |px: f32| {
+                // The wave dies down towards the handle.
+                let high = 3.0 * wave * ((end - px) / 14.0).clamp(0.0, 1.0);
+                (px * k, (y + high * ((px - x) / 24.0 - time * 0.7).mul_add(std::f32::consts::TAU, 0.0).sin()) * k)
+            };
+            let mut px = x + t / 2.0;
+            let mut last = place(px);
+            self.p.circle(last.0, last.1, t / 2.0 * k, look.main, a);
+            while px < end {
+                px = (px + 1.5).min(end);
+                let next = place(px);
+                self.p.line(last, next, t * k, look.main, a);
+                self.p.circle(next.0, next.1, t / 2.0 * k, look.main, a);
+                last = next;
+            }
+        } else if left > 1.0 {
+            self.fill(x, y - t / 2.0, left, t, t.min(left) / 2.0, look.main);
+        }
+        let (wide, tall) = (4.0 - 1.0 * grown.clamp(0.0, 1.0), t + 10.0 + 3.0 * grown);
+        self.fill(at - wide / 2.0, y - tall / 2.0, wide, tall, wide / 2.0, look.main);
+    }
+    /// A row of choices with a marker that moves between them. Returns another one that was clicked.
+    fn choices(&mut self, id: &'static str, names: &[&str], chosen: usize, x: f32, y: f32, w: f32) -> Option<usize> {
+        let look = self.look;
+        self.glass(x, y, w, 36.0, 18.0, 0.5);
+        let each = (w - 4.0) / names.len() as f32;
+        let places: Vec<_> = (0..names.len()).map(|n| (x + 2.0 + n as f32 * each, each)).collect();
+        // Scrolling moves the row up and down only, so the drop follows sideways changes alone.
+        let under = self.drop(id, &places, chosen, y + 2.0, 32.0);
+        let mut hit = None;
+        for (n, name) in names.iter().enumerate() {
+            let fx = places[n].0;
+            let over = self.over(fx, y, each, 36.0);
+            let lit = self.hover(key((id, n)), over || n == chosen);
+            self.text(name, fx + each / 2.0, y + 9.0, 13.5, 600, Align::Center, look.muted.mix(look.text, lit).mix(look.on_pick, under[n]));
+            if self.clicked(fx, y, each, 36.0) && n != chosen {
+                hit = Some(n);
+            }
+        }
+        hit
+    }
+    /// One of several choices in a grid. Returns whether it was clicked.
+    fn chip(&mut self, name: &str, family: &str, on: bool, x: f32, y: f32) -> bool {
+        let (look, k) = (self.look, self.k);
+        let id = key(("chip", name));
+        let over = self.over(x, y, 108.0, 32.0);
+        let hover = self.hover(id, over);
+        let lit = self.mo.to(key((id, "on")), on as u8 as f32, Feel::Fade);
+        let s = self.press(id, over, 0.05);
+        self.grow(x, y, 108.0, 32.0, s);
+        if look.you {
+            // The chosen one is rounder.
+            self.fill(x, y, 108.0, 32.0, 9.0 + 7.0 * lit, look.card.mix(look.high, hover).mix(look.pick, lit));
+        } else {
+            self.fill(x, y, 108.0, 32.0, 8.0, look.bg.mix(look.line, lit.max(hover * 0.6)));
+            self.stroke(x, y, 108.0, 32.0, 8.0, 1.0, look.line.mix(look.accent, lit));
+        }
+        let c = look.muted.mix(if look.you { look.on_pick } else { look.text }, lit);
+        self.p.text(name, family, (x + 54.0) * k, (y + 7.5) * k, 12.5 * k, 600, Align::Center, c, self.a);
+        self.p.reset();
+        self.clicked(x, y, 108.0, 32.0)
+    }
     /// The marker of a row of choices: a light pill that lifts into a drop of glass and stretches on
     /// its way to another one. Returns how much of it lies under each of `places` (left, width).
     pub fn drop(&mut self, id: &str, places: &[(f32, f32)], on: usize, y: f32, h: f32) -> Vec<f32> {
+        let look = self.look;
         let (left, wide) = places[on];
+        if look.flat {
+            let l = self.mo.to(key((id, "left")), left, Feel::Glide);
+            let r = self.mo.to(key((id, "right")), left + wide, Feel::Glide);
+            self.fill(l, y, r - l, h, 8.0, look.pick);
+            return places.iter().map(|&(x, w)| ((r.min(x + w) - l.max(x)) / w.min(wide)).clamp(0.0, 1.0) * self.a).collect();
+        }
         let (a, b) = (key((id, "left")), key((id, "right")));
         let right = left + wide;
         let onward = self.mo.at(a).is_some_and(|x| left > x);
@@ -151,8 +269,8 @@ impl Ui<'_> {
         let thin = ((r - l) / wide - 1.0).clamp(0.0, 1.0) * 0.16;
         let tall = h * (1.0 - thin) + 5.0 * lift;
         let top = y + (h - tall) / 2.0;
-        let solid = 1.0 - 0.88 * lift.min(1.0);
-        self.faded(solid, |ui| ui.fill(l, top, r - l, tall, tall / 2.0, TEXT));
+        let solid = if look.you { 1.0 } else { 1.0 - 0.88 * lift.min(1.0) };
+        self.faded(solid, |ui| ui.fill(l, top, r - l, tall, tall / 2.0, look.pick));
         self.faded(lift.min(1.0), |ui| ui.bead(l, top, r - l, tall));
         let shown = solid * self.a;
         places.iter().map(|&(x, w)| ((r.min(x + w) - l.max(x)) / w.min(wide)).clamp(0.0, 1.0).powi(2) * shown).collect()
@@ -180,6 +298,7 @@ impl Ui<'_> {
         self.p.grow((x + w / 2.0) * self.k, (y + h / 2.0) * self.k, s);
     }
     pub fn toggle(&mut self, x: f32, y: f32, w: f32, label: &str, on: &mut bool) -> bool {
+        let look = self.look;
         let hit = self.clicked(x, y, w, TOGGLE);
         if hit {
             *on = !*on;
@@ -191,16 +310,32 @@ impl Ui<'_> {
         let lit = self.mo.to(key((id, "lit")), *on as u8 as f32, Feel::Fade);
         // The knob gets wider while it is held.
         let wide = (1.0 - self.press(id, over, 1.0)).clamp(0.0, 1.2) * 3.0;
-        self.text(label, x, y + 7.0, 13.5, 400, Align::Left, TEXT);
+        self.text(label, x, y + 7.0, 13.5, 400, Align::Left, look.text);
+        if look.you {
+            let (tx, my) = (x + w - 40.0, y + TOGGLE / 2.0);
+            self.fill(tx, my - 12.0, 40.0, 24.0, 12.0, look.card.mix(look.high, hover).mix(look.main, lit));
+            self.faded(1.0 - lit, |ui| ui.stroke(tx + 0.75, my - 11.25, 38.5, 22.5, 11.25, 1.5, look.muted));
+            // The thumb is larger when on, and larger still while held.
+            let r = 6.0 + 3.0 * u.clamp(0.0, 1.1) + 0.5 * wide;
+            let cx = tx + 12.0 + 16.0 * u;
+            self.circle(cx, my, r, look.muted.mix(look.on_main, lit));
+            let (k, a) = (self.k, self.a * lit);
+            let at = |dx: f32, dy: f32| ((cx + dx) * k, (my + dy) * k);
+            self.p.line(at(-3.6, 0.2), at(-1.1, 2.8), 1.7 * k, look.main, a);
+            self.p.line(at(-1.6, 2.8), at(3.8, -2.8), 1.7 * k, look.main, a);
+            return hit;
+        }
         let tx = x + w - 36.0;
-        self.fill(tx, y + 6.0, 36.0, 20.0, 10.0, LINE.mix(Rgb::WHITE, hover * 0.08).mix(self.pal.accent, lit));
+        self.fill(tx, y + 6.0, 36.0, 20.0, 10.0, look.line.mix(Rgb::WHITE, hover * 0.08).mix(self.pal.accent, lit));
         let left = tx + 3.0 + u * 16.0 - wide * lit;
-        self.fill(left, y + 9.0, 14.0 + wide, 14.0, 7.0, MUTED.mix(self.pal.accent.mix(Rgb::WHITE, 0.45), lit));
+        let on = if look.flat { Rgb::WHITE } else { self.pal.accent.mix(Rgb::WHITE, 0.45) };
+        self.fill(left, y + 9.0, 14.0 + wide, 14.0, 7.0, look.muted.mix(on, lit));
         self.bead(left, y + 9.0, 14.0 + wide, 14.0);
         hit
     }
     #[allow(clippy::too_many_arguments)]
     pub fn slider(&mut self, x: f32, y: f32, w: f32, label: &'static str, shown: &str, v: &mut f32, lo: f32, hi: f32) -> bool {
+        let look = self.look;
         if self.clicked(x - 6.0, y + 16.0, w + 12.0, 24.0) {
             *self.drag = Some(label);
         }
@@ -211,29 +346,44 @@ impl Ui<'_> {
             changed = to != *v;
             *v = to;
         }
-        self.text(label, x, y, 13.0, 400, Align::Left, TEXT);
-        self.text(shown, x + w, y, 13.0, 400, Align::Right, MUTED);
+        self.text(label, x, y, 13.0, 400, Align::Left, look.text);
+        self.text(shown, x + w, y, 13.0, 400, Align::Right, look.muted);
         let u = ((*v - lo) / (hi - lo)).clamp(0.0, 1.0);
-        self.fill(x, y + 26.0, w, 4.0, 2.0, LINE);
-        self.fill(x, y + 26.0, (w * u).max(4.0), 4.0, 2.0, self.pal.lyric);
         let near = held || (self.drag.is_none() && self.over(x - 6.0, y + 16.0, w + 12.0, 24.0));
         let size = if held { 1.0 } else if near { 0.5 } else { 0.0 };
         let grown = self.mo.to(key(("knob", label)), size, Feel::Snappy);
-        self.knob(x + w * u, y + 28.0, grown, self.pal.lyric);
+        if look.you {
+            self.bar(x, y + 29.0, w, u, 8.0, grown, 0.0);
+            return changed;
+        }
+        self.fill(x, y + 26.0, w, 4.0, 2.0, look.line);
+        self.fill(x, y + 26.0, (w * u).max(4.0), 4.0, 2.0, look.accent);
+        self.knob(x + w * u, y + 28.0, grown, look.accent);
         changed
     }
     pub fn button(&mut self, x: f32, y: f32, w: f32, label: &str, primary: bool) -> bool {
+        let look = self.look;
         let id = key(("button", label));
         let over = self.over(x, y, w, 34.0);
         let hover = self.hover(id, over);
         let s = self.press(id, over, 0.05);
         let (bg, fg) = if primary {
-            (self.pal.lyric.mix(Rgb::WHITE, hover * 0.25), INK)
+            (look.accent.mix(Rgb::WHITE, hover * 0.25), look.on_main)
         } else {
-            (LINE, TEXT)
+            (look.line, look.text)
         };
+        if look.you {
+            // Pressing squares the corners instead of shrinking it.
+            let r = 17.0 - 9.0 * ((1.0 - s) / 0.05).clamp(0.0, 1.1);
+            let (bg, fg) = if primary { (look.main, look.on_main) } else { (look.pick, look.on_pick) };
+            self.fill(x, y, w, 34.0, r, bg.mix(fg, 0.1 * hover));
+            self.text(label, x + w / 2.0, y + 8.0, 13.5, 600, Align::Center, fg);
+            return self.clicked(x, y, w, 34.0);
+        }
         self.grow(x, y, w, 34.0, s);
-        if primary {
+        if look.flat {
+            self.fill(x, y, w, 34.0, 8.0, if primary { bg } else { bg.mix(Rgb::WHITE, hover * 0.08) });
+        } else if primary {
             self.fill(x, y, w, 34.0, 17.0, bg);
         } else {
             self.glass(x, y, w, 34.0, 17.0, 0.45);
@@ -244,16 +394,18 @@ impl Ui<'_> {
         self.clicked(x, y, w, 34.0)
     }
     fn heading(&mut self, s: &str, y: f32) {
-        self.text(s, X, y, 13.0, 600, Align::Left, TEXT);
+        let look = self.look;
+        self.text(s, X, y, 13.0, 600, Align::Left, look.text);
     }
     /// Keycaps, ending at `right`.
     fn keys(&mut self, keys: &str, mut right: f32, y: f32) {
+        let look = self.look;
         for name in keys.split('+').rev() {
             let w = (self.p.text_width(name, UI, 11.0 * self.k, 600) / self.k + 12.0).max(22.0);
             right -= w;
-            self.fill(right, y, w, 20.0, 5.0, RAISED);
-            self.stroke(right, y, w, 20.0, 5.0, 1.0, LINE);
-            self.text(name, right + w / 2.0, y + 2.5, 11.0, 600, Align::Center, MUTED);
+            self.fill(right, y, w, 20.0, 5.0, look.raised);
+            self.stroke(right, y, w, 20.0, 5.0, 1.0, look.line);
+            self.text(name, right + w / 2.0, y + 2.5, 11.0, 600, Align::Center, look.muted);
             right -= 4.0;
         }
     }
@@ -290,12 +442,13 @@ impl Panel {
             self.scroll = (self.input.y - bar / 2.0) / (h - bar).max(1.0) * hidden;
         }
         self.scroll = self.scroll.clamp(0.0, hidden);
-        p.fill(rect(0.0, 0.0, W * k, h * k), 0.0, BG, 1.0);
         let scrolling = self.drag == Some("scroll");
         self.motion.begin();
+        let look = self.shift.look(&mut self.motion, cfg.design, pal);
+        p.fill(rect(0.0, 0.0, W * k, h * k), 0.0, look.bg, 1.0);
         let scroll = self.motion.to(key("scroll"), self.scroll, Feel::Glide);
         lamp(p, &mut self.motion, &mut self.lamp, &self.input, W, h, k);
-        let mut ui = Ui { p, k, pal, input: &self.input, drag: &mut self.drag, mo: &mut self.motion, a: 1.0 };
+        let mut ui = Ui { p, k, pal, look, input: &self.input, drag: &mut self.drag, mo: &mut self.motion, a: 1.0 };
         let mut changed = false;
         let (x, w) = (X, 332.0);
         let mut y = 20.0 - scroll;
@@ -308,7 +461,7 @@ impl Panel {
             _ => None,
         };
         if let Some(news) = news {
-            ui.text(&news, x, y + 8.0, 13.5, 600, Align::Left, pal.lyric);
+            ui.text(&news, x, y + 8.0, 13.5, 600, Align::Left, look.accent);
             if matches!(info.update, update::State::Available(_)) && ui.button(x + w - 96.0, y, 96.0, "Update", true) {
                 out.push(Action::InstallUpdate);
             }
@@ -318,22 +471,11 @@ impl Panel {
         // ---- music service ----
         ui.heading("Music player", y);
         y += 24.0;
-        ui.glass(x, y, w, 36.0, 18.0, 0.5);
         let chosen = SERVICES.iter().position(|s| s.1 == cfg.service).unwrap_or(0);
-        let each = (w - 4.0) / SERVICES.len() as f32;
-        let places: Vec<_> = (0..SERVICES.len()).map(|n| (x + 2.0 + n as f32 * each, each)).collect();
-        // Scrolling moves the row up and down only, so the drop follows sideways changes alone.
-        let under = ui.drop("service", &places, chosen, y + 2.0, 32.0);
-        for (n, (name, service)) in SERVICES.into_iter().enumerate() {
-            let fx = x + 2.0 + n as f32 * each;
-            let over = ui.over(fx, y, each, 36.0);
-            let lit = ui.hover(key(("service", n)), over || n == chosen);
-            ui.text(name, fx + each / 2.0, y + 9.0, 13.5, 600, Align::Center, MUTED.mix(TEXT, lit).mix(INK, under[n]));
-            if ui.clicked(fx, y, each, 36.0) && n != chosen {
-                cfg.service = service;
-                changed = true;
-                out.push(Action::Service);
-            }
+        if let Some(n) = ui.choices("service", &SERVICES.map(|s| s.0), chosen, x, y, w) {
+            cfg.service = SERVICES[n].1;
+            changed = true;
+            out.push(Action::Service);
         }
         y += 56.0;
 
@@ -342,8 +484,8 @@ impl Panel {
         let new = ease_out(ui.mo.age(key(("now", info.title, info.artist))) / 0.28);
         let sy = y + 6.0 * (1.0 - new);
         ui.faded(new, |ui| {
-            ui.short(if playing { info.title } else { "Nothing playing" }, x, sy, w, 17.0, 600, TEXT);
-            ui.short(if playing { info.artist } else { "Previews use built-in lines" }, x, sy + 24.0, w, 13.0, 400, MUTED);
+            ui.short(if playing { info.title } else { "Nothing playing" }, x, sy, w, 17.0, 600, look.text);
+            ui.short(if playing { info.artist } else { "Previews use built-in lines" }, x, sy + 24.0, w, 13.0, 400, look.muted);
         });
         let status = match info.status {
             Status::Idle => "Play a song on the left to see its lyrics",
@@ -355,7 +497,7 @@ impl Panel {
             Status::Offline => "Can't reach LRCLIB, retrying",
         };
         let new = ease_out(ui.mo.age(key(("status", status))) / 0.28);
-        ui.faded(new, |ui| ui.short(status, x, y + 44.0, w, 12.5, 400, if playing { pal.lyric } else { MUTED }));
+        ui.faded(new, |ui| ui.short(status, x, y + 44.0, w, 12.5, 400, if playing { look.accent } else { look.muted }));
         y += 76.0;
         if ui.button(x, y, 162.0, "Night screen", true) {
             out.push(Action::Night);
@@ -364,6 +506,16 @@ impl Panel {
             out.push(Action::Player);
         }
         y += 58.0;
+
+        // ---- design ----
+        ui.heading("Design", y);
+        y += 24.0;
+        let chosen = Design::ALL.iter().position(|d| *d == cfg.design).unwrap_or(0);
+        if let Some(n) = ui.choices("design", &Design::ALL.map(Design::name), chosen, x, y, w) {
+            cfg.design = Design::ALL[n];
+            changed = true;
+        }
+        y += 56.0;
 
         // ---- styles ----
         ui.heading("Lyrics style", y);
@@ -379,7 +531,7 @@ impl Panel {
             let over = ui.over(x, y, cw, ch);
             let hover = ui.hover(id, over);
             let lit = ui.mo.to(key((id, "on")), on as u8 as f32, Feel::Fade);
-            ui.fill(x, y, cw, ch, 10.0, CARD);
+            ui.fill(x, y, cw, ch, 10.0, Rgb::BLACK);
             ui.p.clip(rect(x * k, y * k, cw * k, ch * k));
             let view = View {
                 cx: (x + cw / 2.0) * k,
@@ -397,10 +549,10 @@ impl Panel {
                 rect((x + 2.0) * k, (y + ch - 34.0) * k, (cw - 4.0) * k, 31.0 * k),
                 (0.0, (y + ch - 34.0) * k),
                 (0.0, (y + ch - 18.0) * k),
-                &[(0.0, CARD, 0.0), (1.0, CARD, 1.0)],
+                &[(0.0, Rgb::BLACK, 0.0), (1.0, Rgb::BLACK, 1.0)],
             );
-            ui.text(style.name(), x + 12.0, y + ch - 24.0, 12.0, 600, Align::Left, MUTED.mix(TEXT, lit.max(hover)));
-            ui.stroke(x, y, cw, ch, 10.0, 1.0 + lit, LINE.mix(MUTED, hover).mix(pal.lyric, lit));
+            ui.text(style.name(), x + 12.0, y + ch - 24.0, 12.0, 600, Align::Left, look.muted.mix(look.text, lit.max(hover)));
+            ui.stroke(x, y, cw, ch, 10.0, 1.0 + lit, look.line.mix(look.muted, hover).mix(look.accent, lit));
             if ui.clicked(x, y, cw, ch) {
                 cfg.style = style;
                 changed = true;
@@ -477,6 +629,34 @@ impl Panel {
         }
         y += 56.0;
 
+        ui.heading("Edge light", y);
+        y += 24.0;
+        for (n, edge) in Edge::ALL.into_iter().enumerate() {
+            // A small screen with its light at work, and the name below.
+            let (x, y, cw, ch) = (x + (n % 3) as f32 * 112.0, y + (n / 3) as f32 * 92.0, 108.0, 62.0);
+            if y > h || y + 84.0 < 0.0 {
+                continue;
+            }
+            let id = key(("edge", n));
+            let over = ui.over(x, y, cw, 84.0);
+            let hover = ui.hover(id, over);
+            let lit = ui.mo.to(key((id, "on")), (cfg.edge == edge) as u8 as f32, Feel::Fade);
+            ui.fill(x + 4.0, y + 4.0, cw - 8.0, ch - 8.0, 0.0, Rgb::BLACK);
+            // Quicker than the real one, to show the movement at a glance.
+            let t = ui.mo.flow() * 2.0 + 1.3;
+            let screen = rect((x + 4.0) * k, (y + 4.0) * k, (cw - 8.0) * k, (ch - 8.0) * k);
+            let (core, fall) = ((1.0 + cfg.thickness * 2.0) * k, (6.0 + cfg.glow * 14.0) * k);
+            scene::glow_in(ui.p, screen, t, 0.5, core, fall, edge, pal, 1.0);
+            ui.stroke(x, y, cw, ch, 6.0, 1.0 + lit, look.line.mix(look.muted, hover).mix(look.accent, lit));
+            ui.text(edge.name(), x + cw / 2.0, y + ch + 4.0, 12.0, 600, Align::Center, look.muted.mix(look.text, lit.max(hover)));
+            if ui.clicked(x, y, cw, 84.0) {
+                // Choosing one is asking to see it.
+                (cfg.edge, cfg.show_glow) = (edge, true);
+                changed = true;
+            }
+        }
+        y += Edge::ALL.len().div_ceil(3) as f32 * 92.0 + 16.0;
+
         ui.heading("Colour", y);
         y += 28.0;
         for (n, (name, c)) in PRESETS.iter().enumerate() {
@@ -489,7 +669,7 @@ impl Panel {
             let lit = ui.mo.to(key(("preset", n)), on as u8 as f32, Feel::Snappy);
             // The ring closes in around the chosen one.
             let out = 3.0 + 3.0 * (1.0 - lit);
-            ui.faded(lit.clamp(0.0, 1.0), |ui| ui.stroke(sx - out, y - out, 44.0 + out * 2.0, 26.0 + out * 2.0, 6.0 + out, 1.5, TEXT));
+            ui.faded(lit.clamp(0.0, 1.0), |ui| ui.stroke(sx - out, y - out, 44.0 + out * 2.0, 26.0 + out * 2.0, 6.0 + out, 1.5, look.text));
             if ui.clicked(sx, y, 44.0, 26.0) {
                 [&mut cfg.lyric_color, &mut cfg.accent_color, &mut cfg.glow_a, &mut cfg.glow_b]
                     .into_iter()
@@ -499,7 +679,7 @@ impl Panel {
                 changed = true;
             }
             if ui.over(sx, y, 44.0, 26.0) {
-                ui.text(name, x + w, y - 28.0, 12.5, 400, Align::Right, MUTED);
+                ui.text(name, x + w, y - 28.0, 12.5, 400, Align::Right, look.muted);
             }
         }
         y += 36.0;
@@ -510,18 +690,7 @@ impl Panel {
         y += 24.0;
         for (n, (name, family)) in FONTS.iter().enumerate() {
             let (fx, fy) = (x + (n % 3) as f32 * 112.0, y + (n / 3) as f32 * 36.0);
-            let on = cfg.font == *family;
-            let id = key(("font", n));
-            let over = ui.over(fx, fy, 108.0, 32.0);
-            let hover = ui.hover(id, over);
-            let lit = ui.mo.to(key((id, "on")), on as u8 as f32, Feel::Fade);
-            let s = ui.press(id, over, 0.05);
-            ui.grow(fx, fy, 108.0, 32.0, s);
-            ui.fill(fx, fy, 108.0, 32.0, 8.0, BG.mix(LINE, lit.max(hover * 0.6)));
-            ui.stroke(fx, fy, 108.0, 32.0, 8.0, 1.0, LINE.mix(pal.lyric, lit));
-            ui.p.text(name, family, (fx + 54.0) * k, (fy + 7.5) * k, 12.5 * k, 600, Align::Center, MUTED.mix(TEXT, lit), 1.0);
-            ui.p.reset();
-            if ui.clicked(fx, fy, 108.0, 32.0) {
+            if ui.chip(name, family, cfg.font == *family, fx, fy) {
                 cfg.font = family.to_string();
                 changed = true;
             }
@@ -533,7 +702,7 @@ impl Panel {
             if ui.clicked(x, y, w, 20.0) {
                 out.push(Action::NextDisplay);
             }
-            ui.text(&label, x, y, 12.5, 400, Align::Left, MUTED);
+            ui.text(&label, x, y, 12.5, 400, Align::Left, look.muted);
             y += 28.0;
         }
         ui.heading("Shortcuts", y);
@@ -545,7 +714,7 @@ impl Panel {
             ("Ctrl+Alt+S", "Next style"),
         ].into_iter().enumerate() {
             let line = y + n as f32 * 28.0;
-            ui.text(what, x, line + 1.5, 12.5, 400, Align::Left, MUTED);
+            ui.text(what, x, line + 1.5, 12.5, 400, Align::Left, look.muted);
             ui.keys(keys, x + w, line);
         }
         y += 4.0 * 28.0 + 12.0;
@@ -559,8 +728,8 @@ impl Panel {
             update::State::Failed(why) => why,
             _ => "",
         };
-        ui.text(&format!("Version {}", update::VERSION), x, y, 12.5, 400, Align::Left, TEXT);
-        ui.text(state, x, y + 18.0, 12.0, 400, Align::Left, MUTED);
+        ui.text(&format!("Version {}", update::VERSION), x, y, 12.5, 400, Align::Left, look.text);
+        ui.text(state, x, y + 18.0, 12.0, 400, Align::Left, look.muted);
         if ui.button(x + w - 96.0, y, 96.0, "Check now", false) {
             out.push(Action::CheckUpdate);
         }
@@ -569,7 +738,7 @@ impl Panel {
             let top = scroll / hidden * (h - bar);
             let near = scrolling || ui.over(W - 14.0, 0.0, 14.0, h);
             let lit = ui.hover(key("scrollbar"), near);
-            ui.fill(W - 9.0, top + 3.0, 5.0, bar - 6.0, 2.5, LINE.mix(MUTED, lit));
+            ui.fill(W - 9.0, top + 3.0, 5.0, bar - 6.0, 2.5, look.line.mix(look.muted, lit));
         }
         self.full = y + scroll;
         if changed {
@@ -609,24 +778,48 @@ mod tests {
     }
 
     #[test]
+    fn choosing_a_design() {
+        let mut p = crate::painter::Painter::new().unwrap();
+        let mut cfg = Config::default();
+        let target = p.offscreen(W as u32, 1900).unwrap();
+        let song = Song::demo();
+        let mut ui = Panel::default();
+        for (x, design) in [(180.0, Design::Expressive), (300.0, Design::Legacy), (80.0, Design::Glass)] {
+            let info =
+                Info { title: "", artist: "", status: Status::Idle, song: &song, t: 6.0, displays: 1, autostart: false, update: update::State::Unknown };
+            // The second time it is drawn in the new design.
+            for press in [true, false] {
+                (ui.input.x, ui.input.y, ui.input.press) = (x, 276.0, press);
+                p.begin(&target);
+                let pal = cfg.palette();
+                let out = ui.draw(&mut p, 1.0, 1900.0, &mut cfg, pal, &info);
+                p.end().unwrap();
+                assert_eq!(out.contains(&Action::Changed), press);
+            }
+            assert_eq!(cfg.design, design);
+        }
+    }
+
+    #[test]
     fn idle_time_can_be_changed() {
         let mut p = crate::painter::Painter::new().unwrap();
-        let target = p.offscreen(W as u32, 1600).unwrap();
+        let target = p.offscreen(W as u32, 1900).unwrap();
         let song = Song::demo();
         let mut press = |x: f32, y: f32, auto_player: bool| {
             let info =
                 Info { title: "", artist: "", status: Status::Idle, song: &song, t: 6.0, displays: 1, autostart: false, update: update::State::Unknown };
-            let mut cfg = Config { auto_player, ..Config::default() };
+            let mut cfg = Config::default();
+            cfg.auto_player = auto_player;
             let mut ui = Panel::default();
             (ui.input.x, ui.input.y, ui.input.press, ui.input.down) = (x, y, true, true);
             p.begin(&target);
             let pal = cfg.palette();
-            let out = ui.draw(&mut p, 1.0, 1600.0, &mut cfg, pal, &info);
+            let out = ui.draw(&mut p, 1.0, 1900.0, &mut cfg, pal, &info);
             p.end().unwrap();
             (cfg.idle_minutes, out.iter().any(|a| matches!(a, Action::Changed)))
         };
         // Find the slider, then press both of its ends.
-        let y = (600..1100).step_by(10).map(|y| y as f32).find(|&y| press(352.0, y, true).0 != 5).unwrap();
+        let y = (600..1400).step_by(10).map(|y| y as f32).find(|&y| press(352.0, y, true).0 != 5).unwrap();
         assert_eq!(press(352.0, y, true), (60, true));
         assert_eq!(press(20.0, y, true), (1, true));
         assert_eq!(press(352.0, y, false).0, 5);

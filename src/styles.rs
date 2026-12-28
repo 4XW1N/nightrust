@@ -444,7 +444,8 @@ fn code(p: &mut Painter, song: &Song, t: f32, v: View, pal: Palette) {
         let number = format!("{:>3}  ", k + 1);
         let close = if done { "\");" } else { "" };
         let mut x = left;
-        // Overlong lines are typed smaller instead of running off.
+        // Overlong lines are typed smaller instead of running off. They start at `left`, so the room
+        // for them ends at the right edge, with everything around the words and the caret inside.
         let mut whole = String::new();
         for w in &l.words {
             whole.extend((!whole.is_empty() && !w.glued).then_some(' '));
@@ -454,7 +455,8 @@ fn code(p: &mut Painter, song: &Song, t: f32, v: View, pal: Palette) {
         let mark = |s: String| if l.rtl { format!("\u{202B}{s}\u{202C}") } else { s };
         let (typed, whole) = (mark(typed), mark(whole));
         let sung = p.text_width(&whole, FONT, size, 400);
-        let s = size * (v.w * 0.92 / (sung + 14.0 * cell)).min(1.0);
+        let rest = p.text_width(&format!("{number}{call}(\"\");"), FONT, size, 400) + cell;
+        let s = size * ((v.cx + v.w * 0.47 - left) / (sung + rest)).min(1.0);
         let mut caret = None;
         for (text, c, al) in [
             (number.as_str(), dim, 0.45),

@@ -19,6 +19,8 @@ mod config;
 mod icons;
 #[path = "../../src/lyrics.rs"]
 mod lyrics;
+#[path = "../../src/look.rs"]
+mod look;
 mod media;
 #[path = "../../src/music.rs"]
 mod music;
@@ -319,6 +321,12 @@ pub extern "system" fn Java_com_nightrust_player_Native_search(mut env: JNIEnv, 
 pub extern "system" fn Java_com_nightrust_player_Native_field(env: JNIEnv, _: JClass) -> jfloatArray {
     let r = with(|p| p.field()).unwrap_or(painter::rect(0.0, 0.0, 0.0, 0.0));
     floats(&env, [r.x, r.y, r.w, r.h])
+}
+/// Colours of the field while typing: text, hint and ground.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nightrust_player_Native_look(mut env: JNIEnv, _: JClass) -> jintArray {
+    let v = with(|p| p.field_look()).unwrap_or([-1, -1, 0]);
+    ints(&mut env, &v.to_vec())
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nightrust_player_Native_signing(_: JNIEnv, _: JClass) -> jboolean {

@@ -43,6 +43,8 @@ final class Native {
     static native void full(boolean on);
     static native void search(String text);
     static native float[] field();
+    /** Colours of the field: text, hint and ground. */
+    static native int[] look();
     static native boolean signing();
     static native void setSigning(boolean on);
     /** True if the touch only stopped a moving list. */

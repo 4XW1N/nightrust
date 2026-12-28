@@ -1,9 +1,11 @@
 //! The settings, drawn like the panel of the PC version: live lyric styles, switches, sliders and
 //! colours. Also the light that runs along the edges of the screen.
-use super::shell::{BG, LINE, MUTED, RAISED, Room, TEXT};
+use super::material::{Aim, thirds};
+use super::shell::Room;
 use super::{Player, Tap};
-use crate::config::{PRESETS, Rgb, Style};
+use crate::config::{Design, Edge, PRESETS, Rgb, Style};
 use crate::drop::Spring;
+use crate::look::{EDGE_STEPS, edge_light};
 use crate::lyrics::{DEMO_LEN, Song};
 use crate::painter::{Align, Rect, rect};
 use crate::styles::{self, View};
@@ -13,15 +15,20 @@ const TOGGLES: [&str; 3] = ["Edge lighting", "Icons in lyrics", "Match the album
 /// Name, lowest and highest value.
 const SLIDERS: [(&str, f32, f32); 4] =
     [("Text size", 0.5, 1.8), ("Edge thickness", 0.0, 1.0), ("Glow spread", 0.0, 1.0), ("Lyrics timing", -2.0, 2.0)];
-const STEPS: usize = 24;
+/// Kinds of edge light in a row.
+const EDGES: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Part {
     Full,
+    /// The design.
+    Look,
     Head(&'static str),
     Style(usize),
     Toggle(usize),
     Slider(usize),
+    /// How the edge light moves.
+    Edge(usize),
     Preset(usize),
 }
 
@@ -72,6 +79,7 @@ pub(super) fn parts(r: &Room) -> (Vec<(Rect, Part)>, f32) {
         y
     };
     row(&mut v, u * 0.12, Part::Full);
+    row(&mut v, u * 0.13, Part::Look);
     let top = row(&mut v, u * 0.12, Part::Head("Lyrics style"));
     let gap = u * 0.03;
     let (cw, ch) = ((w - gap) / 2.0, (w - gap) / 2.0 * 0.57);
@@ -87,6 +95,13 @@ pub(super) fn parts(r: &Room) -> (Vec<(Rect, Part)>, f32) {
         v.push((rect(x, y, w, u * 0.16), Part::Slider(i)));
         y += u * 0.16;
     }
+    v.push((rect(x, y, w, u * 0.12), Part::Head("Edge light")));
+    y += u * 0.12;
+    let (ew, eh, eg) = ((w - u * 0.02 * (EDGES - 1) as f32) / EDGES as f32, u * 0.2, u * 0.02);
+    for i in 0..Edge::ALL.len() {
+        v.push((rect(x + (i % EDGES) as f32 * (ew + eg), y + (i / EDGES) as f32 * (eh + eg), ew, eh), Part::Edge(i)));
+    }
+    y += Edge::ALL.len().div_ceil(EDGES) as f32 * (eh + eg);
     v.push((rect(x, y, w, u * 0.12), Part::Head("Colours")));
     y += u * 0.12;
     let pw = w / PRESETS.len() as f32;
@@ -95,6 +110,15 @@ pub(super) fn parts(r: &Room) -> (Vec<(Rect, Part)>, f32) {
     }
     // Android's own bar lies over the end.
     (v, y + u * 0.17 + u * 0.05 + (r.bar.h - u * 0.13))
+}
+
+fn full_button(q: Rect, u: f32) -> Rect {
+    rect(q.x, q.y + u * 0.01, q.w, u * 0.1)
+}
+
+/// Which of the three designs a finger is on.
+fn third(q: Rect, x: f32) -> usize {
+    (((x - q.x) / q.w * 3.0).max(0.0) as usize).min(2)
 }
 
 impl Player {
@@ -159,10 +183,13 @@ impl Player {
 
     /// A glass knob on a line: the line shows through it, larger, up to `end`.
     pub(super) fn knob(&mut self, q: Rect, lifted: f32, before: Rgb, after: Rgb, end: f32) {
+        if self.look.flat {
+            return self.p.circle(q.x + q.w / 2.0, q.y + q.h / 2.0, q.h * (0.38 + 0.06 * lifted), self.look.text, 1.0);
+        }
         // A little shade keeps the edge visible on bright covers.
         let (mid, b) = (q.x + q.w / 2.0, q.h * 0.04);
         self.p.fill(rect(q.x - b, q.y - b, q.w + 2.0 * b, q.h + 2.0 * b), q.h / 2.0 + b, Rgb::BLACK, 0.35);
-        self.p.fill(q, q.h / 2.0, before.mix(after, 0.5).mix(TEXT, 0.45), 0.5 - 0.25 * lifted);
+        self.p.fill(q, q.h / 2.0, before.mix(after, 0.5).mix(self.look.text, 0.45), 0.5 - 0.25 * lifted);
         let (t, edge) = (q.h * (0.34 + 0.1 * lifted), q.h * 0.16);
         self.p.fill(rect(q.x + edge, q.y + (q.h - t) / 2.0, q.w / 2.0 - edge, t), t / 2.0, before, 0.95);
         let right = end.min(q.x + q.w - edge);
@@ -218,19 +245,25 @@ impl Player {
             return Tap::Nothing;
         }
         let at = y - area.y + self.shell.sheet.scroll;
-        let Some((_, part)) = parts(&r).0.into_iter().find(|(q, _)| q.has(x, at)) else { return Tap::Nothing };
+        let Some((q, part)) = parts(&r).0.into_iter().find(|(q, _)| q.has(x, at)) else { return Tap::Nothing };
         match part {
             Part::Head(_) => return Tap::Nothing,
             Part::Full => {
                 self.set_night(true);
                 return Tap::Full;
             }
+            Part::Look => self.cfg.design = Design::ALL[third(q, x)],
             Part::Style(i) => self.cfg.style = Style::ALL[i],
             Part::Toggle(i) => {
                 let s = self.switch(i);
                 *s = !*s;
             }
             Part::Slider(i) => self.slide(i, x),
+            Part::Edge(i) => {
+                self.cfg.edge = Edge::ALL[i];
+                // Choosing one is asking to see it.
+                self.cfg.show_glow = true;
+            }
             Part::Preset(i) => {
                 let c = PRESETS[i].1.map(String::from);
                 [self.cfg.lyric_color, self.cfg.accent_color, self.cfg.glow_a, self.cfg.glow_b] = c;
@@ -239,6 +272,30 @@ impl Player {
         }
         self.cfg.save();
         Tap::Nothing
+    }
+
+    /// What a finger is on, for the ripple.
+    pub(super) fn aim_sheet(&mut self, x: f32, y: f32) -> Option<Aim> {
+        let (r, look) = (self.room(), self.look);
+        let (u, area) = (r.u, list(&r));
+        let up = area.y - self.shell.sheet.scroll;
+        if !area.has(x, y) {
+            return None;
+        }
+        let (mut q, part) = parts(&r).0.into_iter().find(|(q, _)| q.has(x, y - up))?;
+        q.y += up;
+        let (r, radius, c) = match part {
+            Part::Full => (full_button(q, u), u * 0.05, look.on_main),
+            Part::Look => {
+                let h = thirds(q, u)[third(q, x)];
+                (h, h.h / 2.0, look.text)
+            }
+            Part::Style(_) => (q, u * 0.028, look.text),
+            Part::Edge(_) => (q, u * 0.028, look.text),
+            Part::Toggle(_) | Part::Preset(_) => (q, u * 0.036, look.text),
+            Part::Head(_) | Part::Slider(_) => return None,
+        };
+        Some(Aim { r, radius, c })
     }
 
     // ---- drawing ----
@@ -257,13 +314,17 @@ impl Player {
         // A floating bar that grows into the sheet, whose lower corners lie outside the screen.
         let (side, corner) = (u * 0.03 * (1.0 - k), u * 0.06);
         let high = u * 0.122 + (h - y + corner - u * 0.122) * (k * 8.0).min(1.0);
-        self.p.glass(rect(side, y + u * 0.004, w - 2.0 * side, high), corner, RAISED.mix(BG, k), 0.45 + 0.3 * k, 1.0);
+        let tint = if self.look.you { self.look.raised } else { self.look.raised.mix(self.look.bg, k) };
+        self.pane(rect(side, y + u * 0.004, w - 2.0 * side, high), corner, tint, 0.45 + 0.3 * k, 1.0);
+        if self.look.you {
+            self.p.fill(rect(w / 2.0 - u * 0.039, y + u * 0.02, u * 0.078, u * 0.0097), u * 0.005, self.look.muted, 0.6 * k);
+        }
         let mid = y + u * 0.065;
-        self.label("Settings", pad, mid, u * 0.042, 700, Align::Left, TEXT, 1.0);
+        self.label("Settings", pad, mid, u * 0.042, 700, Align::Left, self.look.text, 1.0);
         // An arrow that turns over as the sheet opens.
         let (x, d, t) = (w - pad - u * 0.025, u * 0.02, u * 0.012 * (1.0 - 2.0 * k));
-        self.p.line((x - d, mid + t), (x, mid - t), u * 0.007, TEXT, 0.9);
-        self.p.line((x, mid - t), (x + d, mid + t), u * 0.007, TEXT, 0.9);
+        self.p.line((x - d, mid + t), (x, mid - t), u * 0.007, self.look.text, 0.9);
+        self.p.line((x, mid - t), (x + d, mid + t), u * 0.007, self.look.text, 0.9);
         if k <= 0.0 {
             self.shell.sheet.knobs = None;
             return false;
@@ -295,47 +356,76 @@ impl Player {
 
     fn part(&mut self, q: Rect, part: Part, u: f32) {
         let mid = q.y + q.h / 2.0;
-        let accent = self.palette.lyric;
+        let accent = self.look.accent;
         let size = u * 0.038;
         match part {
             Part::Full => {
-                let b = rect(q.x, q.y + u * 0.01, q.w, u * 0.1);
-                self.p.fill(b, u * 0.025, accent, 1.0);
-                self.label("Full-screen player", q.x + q.w / 2.0, mid, size, 600, Align::Center, Rgb(0.08, 0.05, 0.05), 1.0);
+                let b = full_button(q, u);
+                let (radius, fill, front) = if self.look.you { (self.corner(b), self.look.main, self.look.on_main) } else { (u * 0.025, accent, Rgb(0.08, 0.05, 0.05)) };
+                self.p.fill(b, radius, fill, 1.0);
+                self.label("Full-screen player", q.x + q.w / 2.0, mid, size, 600, Align::Center, front, 1.0);
             }
-            Part::Head(s) => self.label(s, q.x, mid + u * 0.015, u * 0.036, 600, Align::Left, MUTED, 1.0),
+            Part::Look => self.designs(q, u),
+            Part::Head(s) => self.label(s, q.x, mid + u * 0.015, u * 0.036, 600, Align::Left, self.look.muted, 1.0),
             Part::Style(i) => self.card(q, Style::ALL[i], u),
             Part::Toggle(i) => {
                 let at = self.shell.sheet.knobs.as_ref().map_or(0.0, |k| k.0[i].x);
-                self.label(TOGGLES[i], q.x, mid, size, 500, Align::Left, TEXT, 1.0);
+                self.label(TOGGLES[i], q.x, mid, size, 500, Align::Left, self.look.text, 1.0);
+                if self.look.you {
+                    return self.switch_you(q.x + q.w, mid, u, at, q);
+                }
                 let (sw, sh, edge) = (u * 0.122, u * 0.062, u * 0.006);
                 let track = rect(q.x + q.w - sw, mid - sh / 2.0, sw, sh);
-                self.p.fill(track, sh / 2.0, LINE.mix(accent, at.clamp(0.0, 1.0)), 1.0);
+                self.p.fill(track, sh / 2.0, self.look.line.mix(accent, at.clamp(0.0, 1.0)), 1.0);
                 // It is longest halfway, like the drop on the tabs.
                 let long = u * (0.066 + 0.024 * (1.0 - (2.0 * at - 1.0).abs()).max(0.0));
                 let x = track.x + edge + (sw - 2.0 * edge - long) * at.clamp(-0.04, 1.04);
                 let drop = rect(x, track.y + edge, long, sh - 2.0 * edge);
-                self.p.fill(drop, drop.h / 2.0, TEXT, 0.42);
-                self.p.bead(drop, 1.0);
+                self.p.fill(drop, drop.h / 2.0, self.look.text, if self.look.flat { 1.0 } else { 0.42 });
+                if !self.look.flat {
+                    self.p.bead(drop, 1.0);
+                }
             }
             Part::Slider(i) => {
                 let (name, low, high) = SLIDERS[i];
                 let v = *self.value(i);
                 let text = if i == 3 { format!("{v:+.2} s") } else { format!("{:.0}%", v * 100.0) };
                 let (top, y) = (q.y + q.h * 0.32, q.y + q.h * 0.72);
-                self.label(name, q.x, top, size, 500, Align::Left, TEXT, 1.0);
-                self.label(&text, q.x + q.w, top, size * 0.9, 500, Align::Right, MUTED, 1.0);
+                self.label(name, q.x, top, size, 500, Align::Left, self.look.text, 1.0);
+                self.label(&text, q.x + q.w, top, size * 0.9, 500, Align::Right, self.look.muted, 1.0);
                 let s = &self.shell.sheet;
                 let moved = s.knobs.as_ref().map_or(Spring::at((v - low) / (high - low)), |k| k.1[i]);
                 let (k, lift) = (moved.x.clamp(0.0, 1.0), s.grip[i].x);
+                if self.look.you {
+                    return self.slider_you(q, y, u, k, lift.clamp(0.0, 1.0));
+                }
                 let t = u * 0.012;
+                if self.look.flat {
+                    let half = u * (0.02 + 0.006 * lift.clamp(0.0, 1.0));
+                    let x = q.x + half + (q.w - 2.0 * half) * k;
+                    self.p.fill(rect(q.x, y - t / 2.0, q.w, t), t / 2.0, self.look.line, 1.0);
+                    self.p.fill(rect(q.x, y - t / 2.0, x - q.x, t), t / 2.0, accent, 1.0);
+                    return self.p.circle(x, y, half, self.look.text, 1.0);
+                }
                 // Speed stretches it.
                 let fast = (moved.v.abs() * 0.08).min(0.35);
                 let (kw, kh) = (u * (0.066 + 0.02 * lift) * (1.0 + fast), u * (0.044 + 0.016 * lift) * (1.0 - fast * 0.4));
                 let x = q.x + kw / 2.0 + (q.w - kw) * k;
-                self.p.fill(rect(q.x, y - t / 2.0, q.w, t), t / 2.0, LINE, 1.0);
+                self.p.fill(rect(q.x, y - t / 2.0, q.w, t), t / 2.0, self.look.line, 1.0);
                 self.p.fill(rect(q.x, y - t / 2.0, x - q.x, t), t / 2.0, accent, 1.0);
-                self.knob(rect(x - kw / 2.0, y - kh / 2.0, kw, kh), lift.clamp(0.0, 1.0), accent, LINE, q.x + q.w);
+                self.knob(rect(x - kw / 2.0, y - kh / 2.0, kw, kh), lift.clamp(0.0, 1.0), accent, self.look.line, q.x + q.w);
+            }
+            Part::Edge(i) => {
+                let (k, on) = (self.look, self.cfg.edge == Edge::ALL[i]);
+                // A small screen with its light at work. A larger box behind makes the border.
+                let (radius, b) = (u * 0.028, if on { u * 0.007 } else { u * 0.003 });
+                self.p.fill(rect(q.x - b, q.y - b, q.w + 2.0 * b, q.h + 2.0 * b), radius + b, if on { k.accent } else { k.line }, 1.0);
+                let core = u * (0.004 + 0.008 * self.cfg.thickness);
+                let deep = core + u * (0.025 + 0.045 * self.cfg.glow);
+                // Quicker than the real one, to show the movement at a glance.
+                let t = self.shell.sheet.time() * 2.0;
+                self.small_light(q, radius, Edge::ALL[i], t, core, deep, u / 270.0);
+                self.label(Edge::ALL[i].name(), q.x + q.w / 2.0, mid, u * 0.034, 600, Align::Center, if on { k.accent } else { k.text }, 1.0);
             }
             Part::Preset(i) => {
                 let (name, c) = PRESETS[i];
@@ -344,9 +434,9 @@ impl Player {
                 self.p.circle(x, y, rad, Rgb::hex(c[0]).unwrap_or(accent), 1.0);
                 self.p.circle(x, y, rad * 0.45, Rgb::hex(c[2]).unwrap_or(accent), 1.0);
                 if on {
-                    self.p.ring(x, y, rad * 1.25, u * 0.006, TEXT, 1.0);
+                    self.p.ring(x, y, rad * 1.25, u * 0.006, self.look.text, 1.0);
                 }
-                self.label(name, x, q.y + q.h * 0.82, u * 0.029, 500, Align::Center, if on { TEXT } else { MUTED }, 1.0);
+                self.label(name, x, q.y + q.h * 0.82, u * 0.029, 500, Align::Center, if on { self.look.text } else { self.look.muted }, 1.0);
             }
         }
     }
@@ -360,7 +450,7 @@ impl Player {
         let on = self.cfg.style == style;
         // A larger box behind makes the border.
         let b = if on { u * 0.007 } else { u * 0.003 };
-        self.p.fill(rect(q.x - b, q.y - b, q.w + 2.0 * b, q.h + 2.0 * b), radius + b, if on { self.palette.lyric } else { LINE }, 1.0);
+        self.p.fill(rect(q.x - b, q.y - b, q.w + 2.0 * b, q.h + 2.0 * b), radius + b, if on { self.look.accent } else { self.look.line }, 1.0);
         self.p.fill(q, radius, Rgb::BLACK, 1.0);
         let (song, t) = match &self.song {
             Some(s) if own => (s, at),
@@ -382,7 +472,7 @@ impl Player {
         self.p.unclip();
         let low = rect(q.x + radius * 0.3, q.y + q.h * 0.6, q.w - radius * 0.6, q.h * 0.4 - radius * 0.3);
         self.p.gradient(low, (Rgb::BLACK, 0.0), (Rgb::BLACK, 0.95));
-        self.label(style.name(), q.x + u * 0.025, q.y + q.h - u * 0.036, u * 0.031, 600, Align::Left, if on { self.palette.lyric } else { TEXT }, 1.0);
+        self.label(style.name(), q.x + u * 0.025, q.y + q.h - u * 0.036, u * 0.031, 600, Align::Left, if on { self.look.accent } else { self.look.text }, 1.0);
     }
 
     /// Light running around the edges of the screen, as on the PC.
@@ -392,17 +482,13 @@ impl Player {
         let unit = w.min(h) / 1080.0;
         let core = (1.0 + self.cfg.thickness * 9.0) * unit;
         let deep = core + (20.0 + self.cfg.glow * 130.0) * unit;
+        let edge = self.cfg.edge;
         let around = 2.0 * (w + h);
         let pal = self.palette;
         let at = |d: f32| {
-            let u = d / around;
-            let wave = |speed: f32, phase: f32, width: f32| {
-                let x = (u - t * speed + phase).rem_euclid(1.0) - 0.5;
-                (-(x / width).powi(4)).exp()
-            };
-            let on = wave(0.055, 0.0, 0.24).max(wave(0.085, 0.45, 0.15) * 0.8) * 0.85;
-            let mix = 0.5 + 0.5 * ((u * 2.0 - t * 0.07) * std::f32::consts::TAU).sin();
-            (pal.glow_a.mix(pal.glow_b, mix), on.min(1.0))
+            // The loudness is not known here.
+            let (mix, on) = edge_light(edge, d / around, t, 0.5);
+            (pal.glow_a.mix(pal.glow_b, mix), on)
         };
         // Colours are given from the left or the top; the way around is clockwise.
         let edges = [
@@ -412,14 +498,44 @@ impl Player {
             (rect(0.0, 0.0, deep, h), 2.0 * w + h, h, true),
         ];
         for (i, (r, from, long, back)) in edges.into_iter().enumerate() {
-            let colours: Vec<_> = (0..=STEPS)
+            let colours: Vec<_> = (0..=EDGE_STEPS)
                 .map(|n| {
-                    let k = n as f32 / STEPS as f32;
+                    let k = n as f32 / EDGE_STEPS as f32;
                     at(from + long * if back { 1.0 - k } else { k })
                 })
                 .collect();
             self.p.glow(i as i32, r, core / deep, &colours);
         }
+    }
+
+    /// The same light in a small box, worked out here in pixels of size `cell`. Six of these with
+    /// `glow` are too much for some graphics drivers.
+    #[allow(clippy::too_many_arguments)]
+    fn small_light(&mut self, q: Rect, radius: f32, edge: Edge, t: f32, core: f32, deep: f32, cell: f32) {
+        let (nx, ny) = (((q.w / cell) as usize).max(2), ((q.h / cell) as usize).max(2));
+        let (dx, dy) = (q.w / nx as f32, q.h / ny as f32);
+        let pal = self.palette;
+        let at = |d: f32| {
+            let (mix, on) = edge_light(edge, d / (2.0 * (q.w + q.h)), t, 0.5);
+            (pal.glow_a.mix(pal.glow_b, mix), on)
+        };
+        let fall = |d: f32| {
+            let k = ((d - core) / (deep - core)).clamp(0.0, 1.0);
+            if d <= core { 1.0 } else { 0.62 * (-5.0 * k).exp() * (1.0 - k) }
+        };
+        let (xs, ys): (Vec<f32>, Vec<f32>) = ((0..nx).map(|n| (n as f32 + 0.5) * dx).collect(), (0..ny).map(|n| (n as f32 + 0.5) * dy).collect());
+        let top: Vec<_> = xs.iter().map(|x| at(*x)).collect();
+        let right: Vec<_> = ys.iter().map(|y| at(q.w + y)).collect();
+        let low: Vec<_> = xs.iter().map(|x| at(2.0 * q.w + q.h - x)).collect();
+        let left: Vec<_> = ys.iter().map(|y| at(2.0 * (q.w + q.h) - y)).collect();
+        let mut all = Vec::with_capacity(nx * ny);
+        for (j, y) in ys.iter().enumerate() {
+            for (i, x) in xs.iter().enumerate() {
+                let sides = [(top[i], *y), (right[j], q.w - x), (low[i], q.h - y), (left[j], *x)];
+                all.push(sides.into_iter().fold(Rgb::BLACK, |c, ((light, on), d)| c.mix(light, on * fall(d))));
+            }
+        }
+        self.p.pixels(q, radius, nx, &all);
     }
 }
 
@@ -465,6 +581,41 @@ mod tests {
     }
 
     #[test]
+    fn long_code_lyrics_stay_on_the_screen() {
+        let long = "every single word of this very long line has to stay where people can read it on any screen at all";
+        let hindi = "दिल को सुकूँ आए कहीं जो तू मिल जाए तो ये सारी दुनिया है क्या है क्या दिल को सुकूँ आए कहीं";
+        let arabic = "كل كلمة في هذا السطر الطويل جدا يجب أن تبقى على الشاشة حتى يقرأها الناس في كل مكان";
+        let lrc = format!("[00:00.00]{long}\n[00:05.00]{hindi}\n[00:10.00]{arabic}\n[00:15.00]{long}\n[00:20.00]end");
+        let song = crate::lyrics::Song::from_lrc(&lrc).unwrap();
+        for (w, h) in SCREENS.into_iter().chain([(1920.0, 1080.0), (2400.0, 1080.0)]) {
+            for size in [0.5, 1.0, 1.8] {
+                let mut p = player();
+                let v = styles::View { cx: w / 2.0, cy: h / 2.0, w: w * 0.96, h, size: w.min(h) * 0.115 * size, alpha: 1.0, icons: true, shadow: false };
+                for t in [2.0, 4.9, 9.9, 14.9, 19.9] {
+                    p.p.begin();
+                    styles::draw(crate::config::Style::Code, &mut p.p, &song, t, v, p.palette);
+                    let (out, mut i, mut seen) = (p.p.out.clone(), 0, 0);
+                    let f = |n: usize| f32::from_bits(out[n] as u32);
+                    while i < out.len() {
+                        let (left, right) = match out[i] {
+                            2 => (f(i + 1), f(i + 1) + f(i + 3)),
+                            4 => {
+                                let text = p.p.texts[out[i + 1] as usize].clone();
+                                (f(i + 4), f(i + 4) + p.p.text_width(&text, "Consolas", f(i + 6), 400))
+                            }
+                            n => panic!("unexpected drawing {n}"),
+                        };
+                        assert!(left >= -0.5 && right <= w + 0.5, "{left}..{right} on {w}x{h}, size {size}, {t} s");
+                        i += 7;
+                        seen += 1;
+                    }
+                    assert!(seen > 3);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn touches_change_the_settings() {
         let (w, h) = SCREENS[0];
         let mut p = open(w, h);
@@ -478,6 +629,10 @@ mod tests {
         let (x, y) = find(&mut p, Part::Preset(2));
         p.tap(x, y);
         assert!(p.preset_chosen(2));
+        p.cfg.show_glow = false;
+        let (x, y) = find(&mut p, Part::Edge(4));
+        p.tap(x, y);
+        assert!(p.cfg.edge == Edge::ALL[4] && p.cfg.show_glow);
         let (x, y) = find(&mut p, Part::Full);
         assert_eq!(p.tap(x, y), Tap::Full);
         p.tap(w / 2.0, 5.0);

@@ -7,6 +7,8 @@ use crate::painter::{Align, Fade, Icon, Measure, Painter, Rect, rect};
 use crate::styles::{self, View, smooth};
 #[path = "browse.rs"]
 mod browse;
+#[path = "material.rs"]
+mod material;
 #[path = "night.rs"]
 mod night;
 #[path = "sheet.rs"]
@@ -18,7 +20,9 @@ use crate::music;
 use crate::thumbs::{self, Thumbs};
 use browse::Browse;
 use night::Night;
-use shell::{BG, INK, LINE, MUTED, Shell, Side, TEXT};
+use crate::look::Look;
+use material::Motion;
+use shell::{Shell, Side};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -126,6 +130,9 @@ pub struct Player {
     art_since: Instant,
     arts: i32,
     palette: Palette,
+    /// Colours of the chosen design, and its movements.
+    look: Look,
+    motion: Motion,
     size: (f32, f32),
     send: Sender<(u32, News)>,
     news: Receiver<(u32, News)>,
@@ -194,6 +201,12 @@ fn sung(lines: &[lyrics::Line]) -> Vec<(f32, f32)> {
     parts
 }
 
+/// The largest difference between two sets of colours.
+fn far(a: Palette, b: Palette) -> f32 {
+    let d = |a: Rgb, b: Rgb| (a.0 - b.0).abs().max((a.1 - b.1).abs()).max((a.2 - b.2).abs());
+    d(a.lyric, b.lyric).max(d(a.accent, b.accent)).max(d(a.glow_a, b.glow_a)).max(d(a.glow_b, b.glow_b))
+}
+
 fn clock(t: f32) -> String {
     let t = t.max(0.0) as u32;
     format!("{}:{:02}", t / 60, t % 60)
@@ -206,6 +219,8 @@ impl Player {
         Player {
             p: Painter::new(measure),
             palette: cfg.palette(),
+            look: Look::glass(cfg.palette()),
+            motion: Motion::new(),
             cfg,
             access: Access::Nothing,
             shell: Shell::new(),
@@ -361,15 +376,23 @@ impl Player {
         self.size = (w, h);
         self.p.begin();
         let l = layout(w, h);
-        let black = Rgb::BLACK;
         let own = self.cfg.palette();
         let want = self.art.as_ref().filter(|_| self.cfg.match_album).map_or(own, |a| a.palette);
         self.palette = self.palette.mix(want, 0.08);
-        if self.starting() {
-            return self.draw_shell(w, h);
+        let mut moving = self.step_look(playing || self.music.playing);
+        moving |= self.look.you && far(self.palette, want) > 0.004;
+        if self.starting() || self.night.on {
+            moving |= if self.starting() { self.draw_shell(w, h) } else { self.draw_night(t, playing) };
+            self.ripple();
+            return moving;
         }
-        if self.night.on {
-            return self.draw_night(t, playing);
+        let you = self.look.you;
+        let black = if you { self.look.bg } else { Rgb::BLACK };
+        // In Material the player grows out of the small one.
+        let window = self.window();
+        if let Some((r, radius, k)) = window {
+            self.p.fill(rect(0.0, 0.0, w, h), 0.0, black, 1.0);
+            self.p.clip_round(r, radius * (1.0 - k));
         }
         self.p.fill(rect(0.0, 0.0, w, h), 0.0, black, 1.0);
 
@@ -382,19 +405,23 @@ impl Player {
         for (id, a) in old.into_iter().chain(new) {
             self.p.cover(id, true, rect(0.0, 0.0, w, h), Fade::No, a);
         }
-        self.p.fill(rect(0.0, 0.0, w, h), 0.0, black, 0.5);
+        self.p.fill(rect(0.0, 0.0, w, h), 0.0, black, if you { 0.72 } else { 0.5 });
         let leaving = old.map(|(id, _)| (id, 1.0 - if new.is_some() { 0.0 } else { k }));
         for (id, a) in leaving.into_iter().chain(new) {
             self.p.cover(id, false, l.cover, l.fade, a);
         }
         self.p.gradient(rect(0.0, h * 0.55, w, h * 0.45), (black, 0.0), (black, 0.75));
         // Before the lyrics, which would only make the glass restless.
-        self.p.behind_glass();
+        self.behind();
         self.playing(&l, t, playing);
         if playing && self.cfg.show_glow {
             self.edge_light();
         }
-        playing || k < 1.0 || self.status == Status::Searching
+        if window.is_some() {
+            self.p.unclip();
+        }
+        self.ripple();
+        moving || window.is_some() || playing || k < 1.0 || self.status == Status::Searching
     }
 
     fn centred(&mut self, l: &Layout, s: &str, y: f32, size: f32, weight: i32, a: f32) {
@@ -409,15 +436,17 @@ impl Player {
             }
             s = format!("{}…", s.trim_end());
         }
-        self.p.text(&s, UI, l.cx, y, size, weight, Align::Center, TEXT, a);
+        self.p.text(&s, UI, l.cx, y, size, weight, Align::Center, self.look.text, a);
     }
 
     fn button(&mut self, r: Rect, label: &str, primary: bool) {
-        let front = if primary { INK } else { TEXT };
-        if primary {
-            self.p.fill(r, r.h / 2.0, TEXT, 1.0);
+        let k = self.look;
+        let front = if primary { k.on_main } else if k.you { k.on_pick } else { self.look.text };
+        let round = self.corner(r);
+        if primary || k.you {
+            self.p.fill(r, round, if primary { k.main } else { k.pick }, 1.0);
         } else {
-            self.edged(r, r.h / 2.0, LINE, BG, 1.0);
+            self.edged(r, r.h / 2.0, self.look.line, self.look.bg, 1.0);
         }
         let size = r.h * 0.34;
         let y = r.y + r.h / 2.0 - size * crate::painter::LINE_H / 2.0;
@@ -468,6 +497,9 @@ impl Player {
         self.centred(l, &title, l.title, l.u * 0.058, 600, 1.0);
         self.centred(l, &artist, l.title + l.u * 0.08, l.u * 0.038, 500, 0.72);
 
+        if self.look.you {
+            return self.controls(l, t, playing);
+        }
         let b = l.bar;
         let long = self.track.duration;
         let at = if long > 1.0 { (t / long).clamp(0.0, 1.0) } else { 0.0 };
@@ -477,9 +509,9 @@ impl Player {
         let (r, off) = (b.h / 2.0, self.cfg.offset);
         let to = |t: f32| b.x + b.w * ((t - off) / long.max(1.0)).clamp(0.0, 1.0);
         let done = b.x + b.w * at;
-        self.p.fill(b, r, TEXT, 0.16);
+        self.p.fill(b, r, self.look.text, 0.16);
         for &(from, end) in &parts {
-            self.p.fill(rect(to(from), b.y, to(end) - to(from), b.h), r, TEXT, 0.2);
+            self.p.fill(rect(to(from), b.y, to(end) - to(from), b.h), r, self.look.text, 0.2);
         }
         self.p.fill(rect(b.x, b.y, (done - b.x).max(b.h), b.h), r, accent, if parts.is_empty() { 1.0 } else { 0.5 });
         for &(from, end) in &parts {
@@ -489,10 +521,10 @@ impl Player {
         }
         let (kw, kh) = (l.u * 0.056, l.u * 0.036);
         let x = b.x + kw / 2.0 + (b.w - kw) * at;
-        self.knob(rect(x - kw / 2.0, b.y + r - kh / 2.0, kw, kh), 0.0, accent, TEXT.mix(BG, 0.65), b.x + b.w);
+        self.knob(rect(x - kw / 2.0, b.y + r - kh / 2.0, kw, kh), 0.0, accent, self.look.text.mix(self.look.bg, 0.65), b.x + b.w);
         let (y, s) = (b.y + b.h * 2.6, l.u * 0.029);
-        self.p.text(&clock(t.min(long.max(0.0))), UI, b.x, y, s, 500, Align::Left, MUTED, 1.0);
-        self.p.text(&clock(long), UI, b.x + b.w, y, s, 500, Align::Right, MUTED, 1.0);
+        self.p.text(&clock(t.min(long.max(0.0))), UI, b.x, y, s, 500, Align::Left, self.look.muted, 1.0);
+        self.p.text(&clock(long), UI, b.x + b.w, y, s, 500, Align::Right, self.look.muted, 1.0);
 
         for (r, icon, main) in [
             (l.previous, Icon::Previous, false),
@@ -501,21 +533,28 @@ impl Player {
         ] {
             let (x, y, half) = (r.x + r.w / 2.0, r.y + r.h / 2.0, r.w / 2.0);
             if main {
-                self.p.circle(x, y, half, TEXT, 1.0);
+                self.p.circle(x, y, half, self.look.text, 1.0);
             }
-            self.p.icon(icon, x, y, half * if main { 0.4 } else { 0.48 }, if main { INK } else { TEXT }, 1.0);
+            self.p.icon(icon, x, y, half * if main { 0.4 } else { 0.48 }, if main { self.look.on_main } else { self.look.text }, 1.0);
         }
         let source = if self.access == Access::Spotify { "Spotify" } else { self.music.service.name() };
         for (r, label) in [(l.style, self.cfg.style.name()), (l.source, source), (l.full, "Full screen")] {
             // Dark enough for white covers.
-            self.p.glass(r, r.h / 2.0, BG, 0.5, 1.0);
+            if self.look.flat {
+                self.p.fill(r, r.h / 2.0, self.look.bg, 0.72);
+            } else {
+                self.p.glass(r, r.h / 2.0, self.look.bg, 0.5, 1.0);
+            }
             let s = l.u * 0.028;
-            self.p.text(label, UI, r.x + r.w / 2.0, r.y + r.h / 2.0 - s * crate::painter::LINE_H / 2.0, s, 500, Align::Center, TEXT, 1.0);
+            self.p.text(label, UI, r.x + r.w / 2.0, r.y + r.h / 2.0 - s * crate::painter::LINE_H / 2.0, s, 500, Align::Center, self.look.text, 1.0);
         }
     }
 
     pub fn tap(&mut self, x: f32, y: f32) -> Tap {
-        let l = layout(self.size.0, self.size.1);
+        let mut l = layout(self.size.0, self.size.1);
+        if self.look.you {
+            [l.previous, l.toggle, l.next] = material::transport(&l);
+        }
         if self.starting() {
             return self.tap_shell(x, y);
         }
