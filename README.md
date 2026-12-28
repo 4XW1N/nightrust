@@ -92,6 +92,7 @@ It ends up in `target\installer`.
 
 ## Credits
 
+- Contributors: [4XW1N](https://github.com/4XW1N), [advik1710](https://github.com/advik1710)
 - Lyrics: [LRCLIB](https://lrclib.net), and [NetEase Cloud Music](https://music.163.com) as a backup for word timings
 - Large album covers: Apple's iTunes Search
 - Ad blocking: [uBlock Origin Lite](https://github.com/uBlockOrigin/uBOL-home), included unmodified under the GPL-3.0
