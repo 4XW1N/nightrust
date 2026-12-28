@@ -94,7 +94,8 @@ enum Event {
     /// Typed into the library.
     Char(u16),
     Key(u16),
-    MediaKey(usize),
+    /// The code from `keys`, and for a jump the place in milliseconds.
+    MediaKey(usize, isize),
     WindowClose,
     WindowShown(bool),
     Web(web::Notice),
@@ -165,7 +166,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_MOUSEWHEEL if drawn => push(Event::Wheel(kind, (wp.0 >> 16) as i16 as f32 / 120.0 * 90.0)),
             WM_CHAR if kind == Kind::Library => push(Event::Char(wp.0 as u16)),
             WM_KEYDOWN if kind == Kind::Library => push(Event::Key(wp.0 as u16)),
-            WM_MEDIA => push(Event::MediaKey(wp.0)),
+            WM_MEDIA => push(Event::MediaKey(wp.0, lp.0)),
             WM_LBUTTONDOWN if kind == Kind::Overlay => push(Event::Click(x, y)),
             WM_SIZE if kind == Kind::Main => {
                 let shown = wp.0 as u32 != SIZE_MINIMIZED;
@@ -1062,7 +1063,10 @@ impl App {
             Event::TrayMenu => self.tray_menu(),
             Event::Escape => self.set_mode(Mode::Desktop),
             Event::Space => self.media_command(media::Command::Toggle),
-            Event::MediaKey(code) => {
+            Event::MediaKey(keys::SEEK, to) => {
+                self.player.seek((to.max(0) as f32 / 1000.0).min(self.player.length()));
+            }
+            Event::MediaKey(code, _) => {
                 if let Some(c) = keys::command(code, self.player.playing) {
                     self.player.command(c);
                 }
@@ -1148,6 +1152,7 @@ impl App {
         if let Some(k) = &mut self.keys {
             let song = self.player.song().filter(|_| ours).map(|s| (&*s.title, &*s.artist, &*s.art));
             let _ = k.tell(song, self.player.playing);
+            let _ = k.tell_place(self.player.position(), self.player.length(), self.player.playing);
         }
     }
 

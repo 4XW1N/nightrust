@@ -38,7 +38,7 @@ On Windows:
 - Blocks ads in the player with uBlock Origin Lite. Some may still get through, and you can switch it off.
 - Lets clicks pass straight through the lyrics to whatever is behind them.
 
-Lyrics come from [LRCLIB](https://lrclib.net). Not every song has them, and some are timed by line instead of by word.
+Lyrics come from [LRCLIB](https://lrclib.net), with [NetEase Cloud Music](https://music.163.com) as a backup for word timings. Not every song has them, and some are timed by line instead of by word.
 
 ## Settings
 
@@ -92,8 +92,8 @@ It ends up in `target\installer`.
 
 ## Credits
 
-- Lyrics: [LRCLIB](https://lrclib.net)
+- Lyrics: [LRCLIB](https://lrclib.net), and [NetEase Cloud Music](https://music.163.com) as a backup for word timings
 - Large album covers: Apple's iTunes Search
 - Ad blocking: [uBlock Origin Lite](https://github.com/uBlockOrigin/uBOL-home), included unmodified under the GPL-3.0
 
-NightRust is not affiliated with YouTube, Google, Spotify or Apple.
+NightRust is not affiliated with YouTube, Google, Spotify, Apple or NetEase.

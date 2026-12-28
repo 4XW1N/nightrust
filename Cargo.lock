@@ -429,7 +429,7 @@ dependencies = [
 
 [[package]]
 name = "nightrust"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "icu_segmenter",
  "serde",
