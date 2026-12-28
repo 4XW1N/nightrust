@@ -4,6 +4,8 @@ use super::material::Aim;
 use super::shell::{Room, Side};
 use super::{Access, Player, Tap, UI};
 use crate::drop::Drop;
+use crate::config::Rgb;
+use crate::menu::{Act, Menu};
 use crate::music::{Item, Kind, Load};
 use crate::painter::{Align, Icon, Rect, rect};
 use crate::thumbs::SMALL;
@@ -54,12 +56,15 @@ pub struct Browse {
     strip: Option<usize>,
     last: Instant,
     pub(super) drop: Drop,
+    /// The menu of a song, while it is open, and where a finger on it was last.
+    pub(super) menu: Option<Menu>,
+    menu_hold: Option<f32>,
     /// Texts cut to fit, by text, size and room.
     cut: HashMap<(String, u32, u32), String>,
 }
 impl Browse {
     pub fn new() -> Browse {
-        Browse { across: HashMap::new(), hold: None, speed: 0.0, strip: None, last: Instant::now(), drop: Drop::default(), cut: HashMap::new() }
+        Browse { across: HashMap::new(), hold: None, speed: 0.0, strip: None, last: Instant::now(), drop: Drop::default(), menu: None, menu_hold: None, cut: HashMap::new() }
     }
     pub fn rest(&mut self) {
         self.across.clear();
@@ -124,7 +129,10 @@ impl Player {
 
     fn tabs(&mut self, p: &Parts) -> Vec<(Rect, Tab, &'static str)> {
         let u = p.u;
-        if !self.outside() && matches!(self.music.page().kind, Kind::List(_) | Kind::Shelf | Kind::Search(_)) {
+        if self.outside() && !self.cfg.spotify_here {
+            return Vec::new();
+        }
+        if !self.outside() && matches!(self.music.page().kind, Kind::List(_) | Kind::Artist(_) | Kind::Shelf | Kind::Search(_)) {
             return vec![(rect(0.0, p.tabs.y, p.tabs.w * 0.8, p.tabs.h), Tab::Back, "")];
         }
         let mut names = vec![(Tab::Home, "Home"), (Tab::Library, "Libraries")];
@@ -197,7 +205,7 @@ impl Player {
         } else if page.shelves.iter().all(|s| s.items.is_empty()) {
             add(u * 0.3, What::Say("Nothing here".into()));
         } else {
-            let whole = matches!(page.kind, Kind::List(_) | Kind::Shelf | Kind::Library);
+            let whole = matches!(page.kind, Kind::List(_) | Kind::Artist(_) | Kind::Shelf | Kind::Library);
             for (n, s) in page.shelves.iter().enumerate().filter(|s| !s.1.items.is_empty()) {
                 let lists = s.items.iter().all(|i| i.id.is_empty());
                 let few = !whole && !lists && s.items.len() > FEW;
@@ -259,6 +267,118 @@ impl Player {
         self.release_on(vx, vy)
     }
 
+    /// A finger rests in one place. On a song it opens the song's menu; says whether it did.
+    pub fn hold(&mut self, x: f32, y: f32) -> bool {
+        if !self.browsing() || self.browse.menu.is_some() {
+            return false;
+        }
+        // Signed out of Spotify a touch says what to do first.
+        if self.music.service == crate::config::Service::Spotify && !self.music.signed_in {
+            return false;
+        }
+        let p = self.parts(&self.room());
+        let Some(song) = self.song_at(&p, x, y) else { return false };
+        self.let_go(true);
+        self.browse.hold = None;
+        self.browse.menu = Some(Menu::new(song, x, y));
+        true
+    }
+    fn song_at(&self, p: &Parts, x: f32, y: f32) -> Option<Item> {
+        if let Some(q) = p.mini.filter(|q| q.has(x, y)) {
+            return self.music.song().filter(|_| x < mini_buttons(q, p.u).0.x).cloned();
+        }
+        if !p.list.has(x, y) {
+            return None;
+        }
+        let page = self.music.page();
+        let item = match self.places(p).0.into_iter().find(|q| q.0.has(x, y))?.1 {
+            What::Song(n, i) => page.shelves[n].items.get(i),
+            What::Queued(i) => self.music.queue.get(i),
+            What::Strip(n) => {
+                let from = x - p.u * 0.05 + self.browse.across.get(&n).copied().unwrap_or(0.0);
+                let i = (from / card(p.u).0).floor();
+                page.shelves[n].items.get(i as usize).filter(|_| i >= 0.0)
+            }
+            _ => None,
+        };
+        item.filter(|i| !i.id.is_empty()).cloned()
+    }
+
+    /// The whole menu, the part with its lines, how tall a line is, and the lines.
+    fn menu_place(&mut self, r: &Room) -> Option<(Rect, Rect, f32, Vec<(String, Option<Act>)>)> {
+        let u = r.u;
+        let menu = self.browse.menu.as_mut()?;
+        let rows = menu.rows(&self.music);
+        let (w, head, row, end, gap) = (u * 0.64, u * 0.155, u * 0.125, u * 0.02, u * 0.03);
+        let (top, low) = (r.header.y + r.header.h, r.bar.y);
+        let whole = row * rows.len() as f32;
+        let view = whole.min((low - top - 2.0 * gap - head - end).clamp(row, row * 6.5));
+        menu.scroll = menu.scroll.clamp(0.0, whole - view);
+        let h = head + view + end;
+        let x = (menu.x - w / 2.0).min(r.page.w - w - gap).max(gap);
+        let y = menu.y.min(low - h - gap).max(top + gap);
+        Some((rect(x, y, w, h), rect(x, y + head, w, view), row, rows))
+    }
+    pub(super) fn song_menu(&mut self, r: &Room) {
+        if !self.browsing() {
+            self.browse.menu = None;
+        }
+        let Some((all, lines, row, rows)) = self.menu_place(r) else { return };
+        let (u, k) = (r.u, self.look);
+        let (song, scroll) = self.browse.menu.as_ref().map(|m| (m.song.clone(), m.scroll)).unwrap_or_default();
+        // What lies below is out of reach while the menu is open.
+        self.p.fill(rect(0.0, 0.0, self.size.0, self.size.1), 0.0, Rgb::BLACK, 0.45);
+        self.p.fill(all, u * 0.045, k.line, 1.0);
+        self.p.fill(rect(all.x + 1.5, all.y + 1.5, all.w - 3.0, all.h - 3.0), u * 0.043, k.raised, 1.0);
+        let (x, room) = (all.x + u * 0.05, all.w - u * 0.1);
+        let title = self.cut(&song.title, u * 0.04, 600, room);
+        self.label(&title, x, all.y + u * 0.05, u * 0.04, 600, Align::Left, k.text, 1.0);
+        let artist = self.cut(&song.artist, u * 0.033, 400, room);
+        self.label(&artist, x, all.y + u * 0.1, u * 0.033, 400, Align::Left, k.muted, 1.0);
+        self.p.fill(rect(all.x, lines.y - u * 0.012, all.w, 1.5), 0.0, k.line, 1.0);
+        self.p.clip(lines);
+        for (n, (name, does)) in rows.into_iter().enumerate() {
+            let y = lines.y + row * n as f32 - scroll;
+            if y + row > lines.y && y < lines.y + lines.h {
+                let name = self.cut(&name, u * 0.038, 500, room);
+                self.label(&name, x, y + row / 2.0, u * 0.038, 500, Align::Left, if does.is_some() { k.text } else { k.muted }, 1.0);
+            }
+        }
+        self.p.unclip();
+    }
+    fn menu_line(&mut self, r: &Room, x: f32, y: f32) -> Option<(Rect, Act)> {
+        let (_, lines, row, mut rows) = self.menu_place(r)?;
+        if !lines.has(x, y) {
+            return None;
+        }
+        let scroll = self.browse.menu.as_ref()?.scroll;
+        let n = ((y - lines.y + scroll) / row) as usize;
+        let act = (n < rows.len()).then(|| rows.swap_remove(n).1).flatten()?;
+        // A line that is half out of sight is only touched where it shows.
+        let top = (lines.y + row * n as f32 - scroll).max(lines.y);
+        let low = (lines.y + row * (n + 1) as f32 - scroll).min(lines.y + lines.h);
+        Some((rect(lines.x + r.u * 0.015, top, lines.w - r.u * 0.03, low - top), act))
+    }
+    pub(super) fn aim_menu(&mut self, r: &Room, x: f32, y: f32) -> Option<Aim> {
+        let c = self.look.text;
+        self.menu_line(r, x, y).map(|(q, _)| Aim { r: q, radius: r.u * 0.03, c })
+    }
+    /// Does what was touched in the menu. A touch beside it only closes it.
+    pub(super) fn tap_menu(&mut self, r: &Room, x: f32, y: f32) {
+        if let Some((_, act)) = self.menu_line(r, x, y) {
+            let artist = act == Act::Artist;
+            let stays = self.browse.menu.as_mut().is_some_and(|m| m.act(act, &mut self.music));
+            if !stays {
+                self.browse.menu = None;
+            }
+            if artist {
+                self.browse.rest();
+            }
+        } else if self.menu_place(r).is_some_and(|m| !m.0.has(x, y)) {
+            self.browse.menu = None;
+        }
+    }
+
     fn press_on(&mut self, x: f32, y: f32) -> bool {
         if self.starting() && self.shell.settings {
             if self.press_bar(x, y) {
@@ -266,7 +386,11 @@ impl Player {
             }
             return self.press_sheet(x, y);
         }
-        (self.browse.hold, self.browse.drop.hold) = (None, None);
+        (self.browse.hold, self.browse.drop.hold, self.browse.menu_hold) = (None, None, None);
+        if self.browse.menu.is_some() {
+            self.browse.menu_hold = Some(y);
+            return false;
+        }
         if self.press_bar(x, y) {
             return false;
         }
@@ -293,6 +417,11 @@ impl Player {
         false
     }
     fn drag_on(&mut self, x: f32, y: f32) -> bool {
+        if let (Some(menu), Some(last)) = (&mut self.browse.menu, &mut self.browse.menu_hold) {
+            menu.scroll += *last - y;
+            *last = y;
+            return true;
+        }
         if self.drag_bar(y) {
             return true;
         }
@@ -556,6 +685,7 @@ impl Player {
             return sliding;
         }
 
+        let saying = self.music.settle();
         if let Some(q) = p.note {
             let s = self.cut(&self.music.note.clone(), u * 0.032, 500, q.w - u * 0.1);
             let wide = self.p.text_width(&s, UI, u * 0.032, 500) + u * 0.07;
@@ -587,7 +717,7 @@ impl Player {
             }
             self.p.icon(Icon::Next, next.x + next.w / 2.0, mid, u * 0.024, self.look.text, a);
         }
-        sliding || turning || self.browse.speed != 0.0 || (self.look.you && self.music.playing)
+        sliding || turning || saying || self.browse.speed != 0.0 || (self.look.you && self.music.playing)
     }
 
     // ---- touches ----
@@ -700,7 +830,7 @@ impl Player {
             self.music.note = "Sign in to Spotify to play songs".into();
             return Tap::Nothing;
         }
-        if matches!(page.kind, Kind::List(_) | Kind::Shelf) {
+        if matches!(page.kind, Kind::List(_) | Kind::Artist(_) | Kind::Shelf) {
             let items = items.clone();
             self.music.play_list(&items, &item.id);
         } else {
@@ -833,6 +963,50 @@ mod tests {
             let (x, y) = find(&p, What::Song(0, 0));
             assert_eq!(p.tap(x, y), Tap::ShowPlayer);
             assert_eq!(p.music.song().unwrap().id, "s0");
+        }
+    }
+
+    #[test]
+    fn a_finger_resting_on_a_song_opens_its_menu() {
+        for (w, h) in SCREENS {
+            let mut p = open(w, h);
+            let r = p.room();
+            let line = |p: &mut Player, n: f32| {
+                let (all, lines, row, _) = p.menu_place(&r).unwrap();
+                assert!(all.x >= 0.0 && all.x + all.w <= w && all.y >= r.header.h && all.y + all.h <= r.bar.y, "the menu leaves {w}x{h}");
+                (lines.x + lines.w / 2.0, lines.y + row * (n + 0.5))
+            };
+            // A list has no menu.
+            let (x, y) = find(&p, What::Strip(1));
+            assert!(!p.hold(x, y));
+            let (x, y) = find(&p, What::Song(0, 1));
+            assert!(!p.press(x, y));
+            assert!(p.hold(x, y));
+            p.release(f32::NAN, f32::NAN);
+            assert!(p.music.queue.is_empty());
+            p.frame(w, h, 0.0, false);
+            // The list below stays where it is, and the back button closes only the menu.
+            let before = p.music.page().scroll;
+            p.press(x, y);
+            p.drag(x, y - 300.0);
+            p.release(0.0, -900.0);
+            assert_eq!((p.music.page().scroll, p.browse.speed), (before, 0.0));
+            assert_eq!(p.back(), Tap::Nothing);
+            assert!(p.browse.menu.is_none() && p.starting());
+            // Neither does a touch beside it play anything.
+            p.hold(x, y);
+            assert_eq!(p.tap(w - 2.0, r.header.h + 2.0), Tap::Nothing);
+            assert!(p.browse.menu.is_none() && p.music.queue.is_empty());
+            p.hold(x, y);
+            let (mx, my) = line(&mut p, 0.0);
+            assert_eq!(p.tap(mx, my), Tap::Nothing);
+            assert_eq!(p.music.queue.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["s1"]);
+            p.hold(x, y);
+            let (mx, my) = line(&mut p, 2.0);
+            p.tap(mx, my);
+            assert_eq!(p.music.page().kind, Kind::Artist("s1".into()));
+            p.back();
+            assert_eq!(p.music.page().kind, Kind::Home);
         }
     }
 

@@ -4,6 +4,15 @@
 (() => {
   if (window !== window.top || location.hostname !== 'open.spotify.com' || !window.chrome?.webview) return;
   const send = m => chrome.webview.postMessage(m);
+  // Nobody sees this page, and drawing it takes memory. See-through, its words can still be read.
+  const hide = () => {
+    if (!document.documentElement) return setTimeout(hide, 5);
+    const s = document.createElement('style');
+    s.textContent = 'html { opacity: 0 !important } *, *::before, *::after { animation: none !important;'
+      + ' transition: none !important; will-change: auto !important; filter: none !important; backdrop-filter: none !important }';
+    document.documentElement.append(s);
+  };
+  hide();
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const by = (id, from = document) => from.querySelector(`[data-testid="${id}"]`);
   const all = (id, from = document) => [...from.querySelectorAll(`[data-testid="${id}"]`)];
@@ -37,8 +46,9 @@
   const row = (e, page = {}) => {
     const a = link(e, 'track');
     if (!a) return null;
-    const artists = [...e.querySelectorAll('a[href]')].filter(x => path(x).startsWith('/artist/')).map(x => x.innerText.trim());
+    const artists = [...e.querySelectorAll('a[href]')].filter(x => path(x).startsWith('/artist/')).map(x => x.innerText.trim()), by = link(e, 'artist');
     return {
+      by: by ? path(by) : '',
       id: path(a).split('/')[2], title: a.innerText.trim(), artist: [...new Set(artists)].join(', ') || page.artist || '',
       album: link(e, 'album')?.innerText.trim() || page.album || '', duration: seconds(lines(e).findLast(seconds)), art: image(e) || page.art || '',
     };
@@ -122,6 +132,24 @@
         { title: 'Artists and albums', items: [...artists.slice(0, 6), ...albums.slice(0, 14)] },
       ].filter(s => s.items.length) };
     },
+    artist: async id => {
+      await go(`/track/${id}`, () => by('action-bar', main()));
+      const a = await until(() => link(main(), 'artist'), 4000);
+      if (!a) throw new Error('This song has no artist page');
+      return wanted.list(path(a));
+    },
+    save: async id => {
+      if (!signedIn()) throw new Error('Sign in to Spotify to add songs to Liked Songs');
+      await go(`/track/${id}`, () => by('action-bar', main()));
+      const button = () => by('add-button', by('action-bar', main()) ?? document.createElement('i'));
+      const b = await until(button, 4000);
+      if (!b) throw new Error("Spotify's page has no button to add this song");
+      // On a song already there, the button opens a menu instead.
+      if (b.getAttribute('aria-checked') === 'true') return {};
+      b.click();
+      if (!await until(() => button()?.getAttribute('aria-checked') === 'true', 5000)) throw new Error('Spotify did not add the song');
+      return {};
+    },
     radio: async id => {
       await go(`/track/${id}`, () => by('action-bar', main()));
       await until(() => by('tracklist-row', main()), 3000);
@@ -157,14 +185,19 @@
     const b = await go(`/track/${m.id}`, () => by('play-button', by('action-bar', main()) ?? document.createElement('i')));
     if (now !== mine) return;
     if (!m.play) return;
+    if (mine.off) { now = null; return; }
     if (!signedIn()) return send({ type: 'error', code: 1000 });
     const was = showing(), stopped = paused();
     b.click();
+    mine.clicked = true;
     const began = await until(() => now !== mine || (sounding() && !advert() && (showing() !== was || stopped)), 12000);
     if (now !== mine) return;
+    if (mine.off && !advert()) { now = null; if (!paused()) press('control-button-playpause'); return; }
     if (!began && !advert()) { now = null; return send({ type: 'error', code: 1001 }); }
     await until(() => now !== mine || !advert(), 180000);
     if (now !== mine) return;
+    if (mine.off) { now = null; if (!paused()) press('control-button-playpause'); return; }
+    mine.clicked = false;
     mine.label = showing();
     slide('volume-bar', volume / 100);
     if (m.at > 1) slide('playback-progressbar', m.at / (length() || 1e9));
@@ -175,6 +208,8 @@
     if (!now) return;
     let state = 3, at = 0;
     if (now.label !== null && !advert()) {
+      // A page just opened names the song only some seconds after it can be heard.
+      if (!now.label) now.label = showing();
       // Spotify went on to a song of its own choosing: ours has ended.
       if (showing() && showing() !== now.label) { const id = now.id; now = null; if (!paused()) press('control-button-playpause'); return send({ type: 'state', state: 0, id, at: 0, length: 0 }); }
       state = moving ? 1 : paused() ? 2 : 3;
@@ -208,7 +243,11 @@
         waiting.unshift(m); next(); break;
       case 'get': waiting.push(m); next(); break;
       case 'play': if (paused()) press('control-button-playpause'); break;
-      case 'pause': if (!paused()) press('control-button-playpause'); break;
+      case 'pause':
+        // A song still on its way is given up; Play asks for it again.
+        for (let i = waiting.length; i--;) if (waiting[i].do === 'load') waiting.splice(i, 1);
+        if (now && now.label === null) now.off = true;
+        if (!paused() && !(now?.clicked && !advert())) press('control-button-playpause'); break;
       case 'seek': if (length()) slide('playback-progressbar', m.at / length()); break;
       case 'volume': volume = m.to; slide('volume-bar', volume / 100); break;
     }

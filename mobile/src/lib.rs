@@ -22,13 +22,18 @@ mod lyrics;
 #[path = "../../src/look.rs"]
 mod look;
 mod media;
+#[path = "../../src/menu.rs"]
+mod menu;
 #[path = "../../src/music.rs"]
 mod music;
+mod package;
 mod painter;
 mod player;
 #[path = "../../src/styles.rs"]
 mod styles;
 mod thumbs;
+#[path = "../../src/update.rs"]
+mod update;
 /// The Windows app asks its engine to hide the page once this is called; here it always stays as it is.
 mod web {
     pub fn played() {}
@@ -83,6 +88,7 @@ pub extern "system" fn Java_com_nightrust_player_Native_start(mut env: JNIEnv, c
         };
         vm.get_env().ok().and_then(|mut env| ask(&mut env, &class).ok()).unwrap_or_default()
     };
+    update::tidy();
     PLAYER.set(Some(Player::new(Box::new(measure))));
 }
 
@@ -244,6 +250,17 @@ pub extern "system" fn Java_com_nightrust_player_Native_heard(mut env: JNIEnv, _
     let json = string(&mut env, &json);
     with(|p| p.music.receive(&json));
 }
+/// Looks for a newer NightRust once a day. The path of a downloaded one to install, or a line to show, or nothing.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nightrust_player_Native_update(env: JNIEnv, _: JClass) -> jstring {
+    java(&env, with(|p| p.step_update()).unwrap_or_default())
+}
+/// Android did not install the update, for this reason, or because the user said no.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nightrust_player_Native_refused(mut env: JNIEnv, _: JClass, why: JString) {
+    let why = string(&mut env, &why);
+    with(|p| p.update_refused(why));
+}
 /// JavaScript for the hidden page, or "reload" when it has to start afresh.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nightrust_player_Native_script(env: JNIEnv, _: JClass) -> jstring {
@@ -339,6 +356,11 @@ pub extern "system" fn Java_com_nightrust_player_Native_setSigning(_: JNIEnv, _:
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nightrust_player_Native_press(_: JNIEnv, _: JClass, x: jfloat, y: jfloat) -> jboolean {
     with(|p| p.press(x, y)).unwrap_or(false) as jboolean
+}
+/// A finger rests on something. Says whether that opened a menu.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nightrust_player_Native_hold(_: JNIEnv, _: JClass, x: jfloat, y: jfloat) -> jboolean {
+    with(|p| p.hold(x, y)).unwrap_or(false) as jboolean
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nightrust_player_Native_drag(_: JNIEnv, _: JClass, x: jfloat, y: jfloat) -> jboolean {

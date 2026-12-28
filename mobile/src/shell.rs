@@ -125,11 +125,13 @@ pub(super) struct Room {
     /// The settings bar when closed.
     pub(super) bar: Rect,
     pub(super) page: Rect,
+    /// The settings start with a newer version.
+    pub(super) news: bool,
 }
 fn room(w: f32, h: f32, edges: (f32, f32)) -> Room {
     let u = super::layout(w, h).u;
     let (top, low) = (edges.0 + u * 0.15, edges.1 + u * 0.13);
-    Room { u, header: rect(0.0, 0.0, w, top), bar: rect(0.0, h - low, w, low), page: rect(0.0, top, w, h - low - top) }
+    Room { u, header: rect(0.0, 0.0, w, top), bar: rect(0.0, h - low, w, low), page: rect(0.0, top, w, h - low - top), news: false }
 }
 impl Room {
     /// The part of the page below the tabs.
@@ -173,7 +175,9 @@ impl Player {
     }
 
     pub(super) fn room(&self) -> Room {
-        room(self.size.0, self.size.1, self.shell.edges)
+        use crate::update::State::*;
+        let news = matches!(*self.update.lock().unwrap(), Available(_) | Downloading(_) | Installing);
+        Room { news, ..room(self.size.0, self.size.1, self.shell.edges) }
     }
 
     /// A finger comes down. Returns whether it is on the settings bar, or on the top of the open sheet.
@@ -277,7 +281,7 @@ impl Player {
         let dt = self.shell.last.elapsed().as_secs_f32().min(0.05);
         self.shell.last = Instant::now();
         let mut moving = self.shell.step(dt);
-        let r = room(w, h, self.shell.edges);
+        let r = self.room();
         let (g, u, top) = (smooth(self.shell.grow), r.u, self.shell.top);
         let reveal = if self.signing { self.shell.reveal } else { 0.0 };
         let half = h / 2.0;
@@ -336,6 +340,7 @@ impl Player {
             if inside && self.outside() {
                 self.spotify(&r.below_tabs());
             }
+            self.song_menu(&r);
             moving |= self.settings(&r, w, h, dt);
         }
         // As on the PC, the light shows while something plays and while it is being set up.
@@ -366,7 +371,8 @@ impl Player {
         if a > 0.0 {
             self.p.icon(s.icon(), w / 2.0, mid - k * 0.75, k * (1.0 + g), Rgb::WHITE, a);
             self.label(s.name(), w / 2.0, mid + k * 0.95, k * 0.56, 600, Align::Center, self.look.text, a);
-            self.label(s.hint(), w / 2.0, mid + k * 1.6, k * 0.32, 400, Align::Center, self.look.text, a * 0.75);
+            let hint = if s == Side::Spotify && !self.cfg.spotify_here { "Plays in the Spotify app" } else { s.hint() };
+            self.label(hint, w / 2.0, mid + k * 1.6, k * 0.32, 400, Align::Center, self.look.text, a * 0.75);
         }
     }
 
@@ -398,6 +404,30 @@ impl Player {
         }
     }
 
+    /// Starts what a side plays with. Spotify's own app needs nothing here, so what plays goes on.
+    fn enter(&mut self, side: Side) -> Tap {
+        self.signing = false;
+        self.shell.app = side == Side::Spotify && !self.cfg.spotify_here && self.music.service != Service::Spotify;
+        if self.shell.app {
+            return Tap::Nothing;
+        }
+        self.take_over(side);
+        side.start()
+    }
+    /// The switch for our own Spotify screens was used.
+    pub(super) fn spotify_switched(&mut self) -> Tap {
+        let here = self.cfg.spotify_here;
+        if here && self.shell.side == Some(Side::Spotify) {
+            return self.enter(Side::Spotify);
+        }
+        if !here && self.music.service == Service::Spotify {
+            self.shell.app = self.shell.side == Some(Side::Spotify);
+            self.take_over(Side::YouTubeMusic);
+            return Tap::OpenYouTubeMusic;
+        }
+        Tap::Nothing
+    }
+
     pub(super) fn tap_shell(&mut self, x: f32, y: f32) -> Tap {
         let (w, h) = self.size;
         let r = room(w, h, self.shell.edges);
@@ -408,15 +438,17 @@ impl Player {
             }
             let side = if y < h / 2.0 { Side::YouTubeMusic } else { Side::Spotify };
             self.shell.open(side);
-            (self.shell.app, self.signing) = (false, false);
-            self.take_over(side);
-            return side.start();
+            return self.enter(side);
         }
         if self.shell.grow < 1.0 {
             return Tap::Nothing;
         }
         if self.shell.settings {
             return self.tap_sheet(x, y);
+        }
+        if self.browse.menu.is_some() {
+            self.tap_menu(&r, x, y);
+            return Tap::Nothing;
         }
         if r.bar.has(x, y) {
             self.shell.settings = true;
@@ -430,9 +462,7 @@ impl Player {
             } else if x > w - r.u * 0.2 {
                 let to = self.shell.top.other();
                 self.shell.stay(to);
-                (self.shell.app, self.signing) = (false, false);
-                self.take_over(to);
-                return to.start();
+                return self.enter(to);
             }
             return Tap::Nothing;
         }
@@ -453,6 +483,9 @@ impl Player {
         }
         if self.shell.settings {
             return self.aim_sheet(x, y);
+        }
+        if self.browse.menu.is_some() {
+            return self.aim_menu(&r, x, y);
         }
         if r.bar.has(x, y) {
             return aim(rect(u * 0.03, r.bar.y + u * 0.004, w - u * 0.06, u * 0.122), u * 0.06);
@@ -500,6 +533,9 @@ impl Player {
             return Tap::Browse;
         }
         if std::mem::take(&mut self.shell.settings) {
+            return Tap::Nothing;
+        }
+        if self.browse.menu.take().is_some() {
             return Tap::Nothing;
         }
         if self.shell.side.is_none() {
@@ -685,6 +721,27 @@ mod tests {
             assert_eq!(p.tap(x, y), Tap::OpenYouTubeMusic);
             assert!(p.shell.side == Some(Side::YouTubeMusic) && p.music.service == Service::YouTubeMusic);
         }
+    }
+
+    #[test]
+    fn spotify_screens_can_be_turned_off() {
+        let (w, h) = SCREENS[0];
+        let mut p = player();
+        p.size = (w, h);
+        p.access = Access::Nothing;
+        p.cfg.spotify_here = false;
+        // YouTube Music is left alone and only Spotify's app is offered.
+        assert_eq!(p.tap(w / 2.0, h * 0.8), Tap::Nothing);
+        settle(&mut p);
+        assert!(p.outside() && p.music.service == Service::YouTubeMusic);
+        // Turned on while looking at it, the library starts.
+        p.cfg.spotify_here = true;
+        assert_eq!(p.spotify_switched(), Tap::StartSpotify);
+        assert!(!p.outside() && p.music.service == Service::Spotify);
+        // Turned off, its page is closed.
+        p.cfg.spotify_here = false;
+        assert_eq!(p.spotify_switched(), Tap::OpenYouTubeMusic);
+        assert!(p.outside() && p.music.service == Service::YouTubeMusic);
     }
 
     #[test]

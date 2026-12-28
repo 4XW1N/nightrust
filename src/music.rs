@@ -5,7 +5,7 @@ use crate::lyrics::Track;
 use crate::media::Command;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A song (`id`) or something that opens a page of songs (`list`).
 #[derive(Clone, Default, PartialEq, Debug, Deserialize)]
@@ -15,6 +15,8 @@ pub struct Item {
     pub list: String,
     pub title: String,
     pub artist: String,
+    /// The artist's page, where the song's row links to it.
+    pub by: String,
     pub album: String,
     pub duration: f32,
     pub art: String,
@@ -53,6 +55,8 @@ pub enum Kind {
     Library,
     Search(String),
     List(String),
+    /// The page of the artist of this song.
+    Artist(String),
     /// One shelf of another page, shown in full.
     Shelf,
     Queue,
@@ -82,6 +86,15 @@ impl Page {
     }
 }
 
+/// The libraries a song can be added to.
+pub struct Choice {
+    pub lists: Vec<Item>,
+    pub load: Load,
+    n: u32,
+}
+
+/// How long a message about something done stays.
+const TOLD: f32 = 4.0;
 /// After this many songs the hidden page starts afresh, as YouTube's player keeps growing.
 const SONGS_PER_PAGE: u32 = 12;
 /// What spotify.js reports when nobody is signed in, and when a song does not start.
@@ -100,6 +113,12 @@ pub struct Player {
     /// Something to tell the user about playback.
     pub note: String,
     pub pages: Vec<Page>,
+    pub choice: Option<Choice>,
+    /// Songs being added to a library: the request, and what to say when it is done.
+    saves: Vec<(u32, String)>,
+    told: Option<(Instant, String)>,
+    /// How many songs after the current one were added by hand.
+    added: usize,
     pub volume: f32,
     position: f32,
     since: Instant,
@@ -115,6 +134,15 @@ pub struct Player {
     out: Vec<Value>,
     /// The hidden page should be loaded again.
     pub refresh: bool,
+    /// The hidden page was closed because nothing had played for a while.
+    pub asleep: bool,
+    /// Something needs the closed page again.
+    pub rouse: bool,
+    /// Whether the page was given the current song. A new page is not told about a paused one.
+    loaded: bool,
+    /// The page has reported the current song playing since it was loaded.
+    started: bool,
+    used: Instant,
 }
 
 impl Player {
@@ -128,6 +156,10 @@ impl Player {
             ready: false,
             note: String::new(),
             pages: vec![Page::new(Kind::Home)],
+            choice: None,
+            saves: Vec::new(),
+            told: None,
+            added: 0,
             volume,
             position: 0.0,
             since: Instant::now(),
@@ -140,6 +172,11 @@ impl Player {
             next_n: 0,
             out: Vec::new(),
             refresh: false,
+            asleep: false,
+            rouse: false,
+            loaded: true,
+            started: false,
+            used: Instant::now(),
         }
     }
 
@@ -206,6 +243,7 @@ impl Player {
             Kind::Library => ("library", String::new()),
             Kind::Search(q) => ("search", q.clone()),
             Kind::List(id) => ("list", id.clone()),
+            Kind::Artist(song) => ("artist", song.clone()),
             Kind::Shelf | Kind::Queue => return self.page_mut().load = Load::Done,
         };
         // Without a connection the hidden page never got going.
@@ -220,13 +258,60 @@ impl Player {
         self.next_n
     }
 
+    // ---- the menu of a song ----
+
+    /// Puts a song after the current one and those added before it.
+    pub fn add(&mut self, item: Item) {
+        if item.id.is_empty() {
+            return;
+        }
+        if self.queue.is_empty() {
+            return self.play_song(item);
+        }
+        self.tell(format!("Added “{}” to the queue", item.title));
+        self.added += 1;
+        let at = (self.at + self.added).min(self.queue.len());
+        self.queue.insert(at, item);
+    }
+    pub fn open_artist(&mut self, item: &Item) {
+        self.open(if item.by.is_empty() { Kind::Artist(item.id.clone()) } else { Kind::List(item.by.clone()) });
+    }
+    /// Asks which libraries the song can go into.
+    pub fn choose(&mut self, item: &Item) {
+        let n = self.get("libraries", &item.id);
+        self.choice = Some(Choice { lists: Vec::new(), load: Load::Waiting, n });
+    }
+    /// Adds a song to a library, or to Liked Songs when it has no address.
+    pub fn save(&mut self, item: &Item, to: &Item) {
+        let n = self.get("save", format!("{} {}", item.id, to.list).trim_end());
+        self.saves.push((n, format!("Added “{}” to {}", item.title, to.title)));
+        self.tell(format!("Adding “{}” to {}…", item.title, to.title));
+    }
+    /// Says something for a moment.
+    fn tell(&mut self, what: String) {
+        self.note = what.clone();
+        self.told = Some((Instant::now(), what));
+    }
+    /// Takes away what was said a while ago. Says whether something is still to be taken away.
+    pub fn settle(&mut self) -> bool {
+        let Some((since, what)) = &self.told else { return false };
+        if since.elapsed().as_secs_f32() < TOLD {
+            return true;
+        }
+        if self.note == *what {
+            self.note.clear();
+        }
+        self.told = None;
+        false
+    }
+
     // ---- playback ----
 
     /// Plays one song and lets YouTube Music fill the queue with similar ones.
     pub fn play_song(&mut self, item: Item) {
         let id = item.id.clone();
         self.queue = vec![item];
-        self.at = 0;
+        (self.at, self.added) = (0, 0);
         self.load(0.0);
         let n = self.get("radio", &id);
         self.radio = Some((n, id));
@@ -235,11 +320,12 @@ impl Player {
     pub fn play_list(&mut self, items: &[Item], id: &str) {
         self.queue = items.iter().filter(|i| !i.id.is_empty()).cloned().collect();
         self.at = self.queue.iter().position(|i| i.id == id).unwrap_or(0);
-        self.radio = None;
+        (self.radio, self.added) = (None, 0);
         self.load(0.0);
     }
     pub fn play_queued(&mut self, n: usize) {
         if n < self.queue.len() {
+            self.added = if n == self.at + 1 { self.added.saturating_sub(1) } else if n == self.at { self.added } else { 0 };
             self.at = n;
             self.load(0.0);
         }
@@ -247,6 +333,7 @@ impl Player {
     fn load(&mut self, at: f32) {
         let Some(id) = self.song().map(|s| s.id.clone()) else { return };
         self.wants = true;
+        (self.loaded, self.started) = (true, false);
         self.playing = false;
         (self.position, self.length, self.since) = (at, 0.0, Instant::now());
         self.note.clear();
@@ -256,6 +343,29 @@ impl Player {
         }
         self.out.retain(|m| m["do"] != "load");
         self.out.push(json!({"do": "load", "id": id, "at": at, "play": true}));
+    }
+    /// Whether the page has had nothing to do for this long.
+    pub fn idle_for(&mut self, time: Duration) -> bool {
+        let waiting = self.page().load == Load::Waiting || self.choice.as_ref().is_some_and(|c| c.load == Load::Waiting);
+        if !self.ready || self.wants || self.playing || waiting || self.radio.is_some() || !self.saves.is_empty() || !self.out.is_empty() {
+            self.used = Instant::now();
+        }
+        self.used.elapsed() >= time
+    }
+    /// The page is closed to save memory. The song, its place and the queue stay.
+    pub fn sleep(&mut self) {
+        self.stopped();
+        self.asleep = true;
+    }
+    /// Whether the closed page is needed again, for music or for a list.
+    pub fn wakes(&mut self) -> bool {
+        let needed = self.asleep && (self.rouse || self.wants || self.out.iter().any(|m| m["do"] == "get"));
+        self.rouse = false;
+        if needed {
+            self.asleep = false;
+            self.tell(format!("Starting {}…", self.service.name()));
+        }
+        needed
     }
     /// The page is going away; `Ready` picks the song up again.
     pub fn restart(&mut self) {
@@ -269,6 +379,16 @@ impl Player {
         self.loads = 0;
         // Only page requests are still worth sending; playback starts from the state kept here.
         self.out.retain(|m| m["do"] == "get");
+        // What the old page was still asked for gets no answer any more.
+        let lost = |n: u32| !self.out.iter().any(|m| m["n"] == n);
+        if let Some(c) = self.choice.as_mut().filter(|c| c.load == Load::Waiting && lost(c.n)) {
+            c.load = Load::Failed("Your libraries did not load".into());
+        }
+        let before = self.saves.len();
+        self.saves.retain(|s| !lost(s.0));
+        if self.saves.len() < before {
+            self.tell("The song may not have been added".into());
+        }
     }
     /// Forgets the music, for when another service takes over.
     pub fn clear(&mut self, service: Service) {
@@ -291,9 +411,20 @@ impl Player {
             return;
         }
         self.position = self.position();
+        if on && self.ready && !self.loaded {
+            let length = self.length;
+            self.load(self.position);
+            self.length = length;
+            return;
+        }
         (self.since, self.wants) = (Instant::now(), on);
         if !on {
             self.playing = false;
+            // Spotify's page gives up a song that is paused before it began, so Play loads it again.
+            if self.ready && !self.started && self.service == Service::Spotify {
+                self.loaded = false;
+                self.out.retain(|m| m["do"] != "load");
+            }
         }
         self.out.push(json!({"do": if on { "play" } else { "pause" }}));
     }
@@ -308,6 +439,9 @@ impl Player {
     pub fn seek(&mut self, to: f32) {
         if self.song().is_some() {
             (self.position, self.since) = (to, Instant::now());
+            if !self.loaded {
+                return;
+            }
             self.out.retain(|m| m["do"] != "seek");
             self.out.push(json!({"do": "seek", "at": to}));
         }
@@ -331,8 +465,13 @@ impl Player {
                 }
                 let changed = signed_in != self.signed_in;
                 self.signed_in = signed_in;
+                // Presses meant for an earlier page are already part of the state kept here.
+                self.out.retain(|m| m["do"] == "get");
                 self.set_volume(self.volume);
-                if let Some(s) = self.song() {
+                // Spotify's page cannot open a song without playing it, so a paused one waits for Play.
+                self.loaded = self.wants || self.service != Service::Spotify;
+                self.started = false;
+                if let Some(s) = self.song().filter(|_| self.loaded) {
                     let load = json!({"do": "load", "id": s.id, "at": self.position, "play": self.wants});
                     self.out.retain(|m| m["do"] != "load");
                     self.out.push(load);
@@ -357,6 +496,7 @@ impl Player {
                 if self.song().is_none_or(|s| s.id != id) {
                     return;
                 }
+                self.started |= state == 1 || state == 2;
                 match state {
                     0 if self.wants => return self.skip(),
                     1 => {
@@ -375,11 +515,18 @@ impl Player {
             Message::Page { n, page } => {
                 if self.radio.as_ref().is_some_and(|r| r.0 == n) {
                     let id = self.radio.take().unwrap_or_default().1;
-                    // Still the same song: keep it, and let the rest follow.
-                    if self.queue.len() == 1 && self.queue[0].id == id {
-                        let rest = page.shelves.into_iter().flat_map(|s| s.items).filter(|i| !i.id.is_empty() && i.id != id);
+                    // Still the same song: keep it and those added by hand, and let the rest follow.
+                    if self.queue.first().is_some_and(|i| i.id == id) {
+                        let had: Vec<String> = self.queue.iter().map(|i| i.id.clone()).collect();
+                        let rest = page.shelves.into_iter().flat_map(|s| s.items).filter(|i| !i.id.is_empty() && !had.contains(&i.id));
                         self.queue.extend(rest);
                     }
+                } else if let Some(k) = self.saves.iter().position(|s| s.0 == n) {
+                    let done = self.saves.remove(k).1;
+                    self.tell(done);
+                } else if let Some(c) = self.choice.as_mut().filter(|c| c.n == n) {
+                    c.load = Load::Done;
+                    c.lists = page.shelves.into_iter().flat_map(|s| s.items).collect();
                 } else if let Some(p) = self.pages.iter_mut().find(|p| p.n == n) {
                     p.load = Load::Done;
                     if !page.title.is_empty() {
@@ -391,11 +538,21 @@ impl Player {
             Message::Failed { n, why } => {
                 if self.radio.as_ref().is_some_and(|r| r.0 == n) {
                     self.radio = None;
+                } else if let Some(k) = self.saves.iter().position(|s| s.0 == n) {
+                    self.saves.remove(k);
+                    self.tell(why);
+                } else if let Some(c) = self.choice.as_mut().filter(|c| c.n == n) {
+                    c.load = Load::Failed(why);
                 } else if let Some(p) = self.pages.iter_mut().find(|p| p.n == n) {
                     p.load = Load::Failed(why);
                 }
             }
             Message::Error { code } => {
+                // Paused while it was loading: nothing was to play, so nothing else may start.
+                if !self.wants && code != NOT_SIGNED_IN {
+                    (self.loaded, self.playing) = (false, false);
+                    return;
+                }
                 let title = self.song().map_or(String::new(), |s| s.title.clone());
                 self.failures = if code == NOT_SIGNED_IN { 4 } else { self.failures + 1 };
                 // One song may be barred from playing here; several in a row is something else.
@@ -434,6 +591,39 @@ mod tests {
         assert!(m.service == Service::YouTubeMusic && m.volume == 0.4);
     }
 
+    #[test]
+    fn added_songs_play_next_in_order_and_before_the_radio() {
+        let mut m = Player::new(1.0);
+        m.play_song(song("a"));
+        m.add(song("b"));
+        m.add(song("c"));
+        let n = m.radio.clone().unwrap().0;
+        m.receive(&format!(r#"{{"type":"page","n":{n},"page":{{"shelves":[{{"items":[{{"id":"a"}},{{"id":"d"}},{{"id":"b"}}]}}]}}}}"#));
+        let ids = |m: &Player| m.queue.iter().map(|i| i.id.clone()).collect::<String>();
+        assert_eq!(ids(&m), "abcd");
+        m.command(Command::Next);
+        m.add(song("e"));
+        assert_eq!((ids(&m).as_str(), m.at), ("abced", 1));
+        assert!(m.note.contains("queue") && m.settle());
+    }
+    #[test]
+    fn saving_and_artists() {
+        let mut m = Player::new(1.0);
+        m.receive(r#"{"type":"ready","signed_in":true}"#);
+        m.save(&song("a"), &Item { title: "Liked Songs".into(), ..Item::default() });
+        assert!(m.take_messages().iter().any(|m| m["what"] == "save" && m["arg"] == "a"));
+        let n = m.saves[0].0;
+        m.receive(&format!(r#"{{"type":"page","n":{n},"page":{{}}}}"#));
+        assert_eq!(m.note, "Added “Song a” to Liked Songs");
+        m.save(&song("b"), &Item::default());
+        let n = m.saves[0].0;
+        m.receive(&format!(r#"{{"type":"failed","n":{n},"why":"No"}}"#));
+        assert_eq!((m.note.as_str(), m.saves.len()), ("No", 0));
+        m.open_artist(&song("a"));
+        assert_eq!(m.page().kind, Kind::Artist("a".into()));
+        m.open_artist(&Item { by: "UC1".into(), ..song("a") });
+        assert_eq!(m.page().kind, Kind::List("UC1".into()));
+    }
     fn song(id: &str) -> Item {
         Item { id: id.into(), title: format!("Song {id}"), artist: "Someone".into(), duration: 200.0, ..Item::default() }
     }
@@ -524,6 +714,82 @@ mod tests {
         p.receive(r#"{"type":"ready","signed_in":false}"#);
         let m = p.take_messages().into_iter().find(|m| m["do"] == "load").unwrap();
         assert!(m["at"].as_f64().unwrap() >= 42.0 && m["play"] == true);
+    }
+
+    #[test]
+    fn an_idle_page_is_closed_and_comes_back() {
+        let now = Duration::ZERO;
+        let mut p = Player::of(Service::Spotify, 1.0);
+        p.receive(r#"{"type":"ready","signed_in":true}"#);
+        let n = p.page().n;
+        p.receive(&json!({"type": "page", "n": n, "page": {"shelves": []}}).to_string());
+        p.take_messages();
+        // While a list is on its way the page stays, however short the wait is.
+        let soon = Duration::from_millis(30);
+        p.open(Kind::Search("y".into()));
+        p.take_messages();
+        std::thread::sleep(soon * 2);
+        assert!(!p.idle_for(soon));
+        let n = p.page().n;
+        p.receive(&json!({"type": "page", "n": n, "page": {"shelves": []}}).to_string());
+        assert!(!p.idle_for(soon));
+        std::thread::sleep(soon * 2);
+        assert!(p.idle_for(soon));
+        p.play_list(&[song("a"), song("b")], "a");
+        p.take_messages();
+        say(&mut p, 1, "a", 42.0);
+        assert!(!p.idle_for(Duration::from_secs(60)) && !p.wakes());
+        p.set_playing(false);
+        p.take_messages();
+        assert!(!p.idle_for(Duration::from_secs(60)) && p.idle_for(now));
+        p.sleep();
+        assert!(!p.wakes() && p.queue.len() == 2 && p.position() >= 42.0);
+        // Moving about in the paused song needs no page.
+        p.seek(50.0);
+        p.set_volume(0.5);
+        assert!(!p.wakes());
+        // A list does, and leaves the song paused.
+        p.open(Kind::Search("x".into()));
+        assert!(p.wakes() && !p.wakes());
+        p.receive(r#"{"type":"ready","signed_in":true}"#);
+        let sent = p.take_messages();
+        assert!(sent.iter().any(|m| m["what"] == "search") && sent.iter().all(|m| m["do"] == "get" || m["do"] == "volume"));
+        // Play then starts our song where it was, not whatever Spotify has open.
+        p.set_playing(true);
+        let sent = p.take_messages();
+        assert!(sent.len() == 1 && sent[0]["do"] == "load" && sent[0]["id"] == "a" && sent[0]["at"] == 50.0);
+        assert!(p.length() == 180.0);
+        // Play also wakes it by itself.
+        p.set_playing(false);
+        p.sleep();
+        p.set_playing(true);
+        assert!(p.wakes());
+        p.receive(r#"{"type":"ready","signed_in":true}"#);
+        let sent = p.take_messages();
+        assert!(sent.iter().any(|m| m["do"] == "load" && m["play"] == true) && sent.iter().all(|m| m["do"] != "play"));
+    }
+
+    #[test]
+    fn pausing_a_song_that_is_still_loading_starts_nothing_else() {
+        let mut p = Player::of(Service::Spotify, 1.0);
+        p.receive(r#"{"type":"ready","signed_in":true}"#);
+        p.play_list(&[song("a"), song("b")], "a");
+        assert_eq!(loaded(&mut p), ["a"]);
+        p.set_playing(false);
+        assert!(p.take_messages().iter().any(|m| m["do"] == "pause"));
+        p.receive(r#"{"type":"error","code":1001}"#);
+        assert!(p.song().unwrap().id == "a" && !p.wants && loaded(&mut p).is_empty());
+        // Play loads it again; once it has begun, pausing keeps it loaded.
+        p.set_playing(true);
+        assert_eq!(loaded(&mut p), ["a"]);
+        say(&mut p, 1, "a", 3.0);
+        p.set_playing(false);
+        p.take_messages();
+        p.set_playing(true);
+        assert!(loaded(&mut p).is_empty());
+        // A song that fails while it should play is still passed over.
+        p.receive(r#"{"type":"error","code":1001}"#);
+        assert_eq!(p.song().unwrap().id, "b");
     }
 
     #[test]

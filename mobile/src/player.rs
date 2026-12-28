@@ -20,7 +20,8 @@ use crate::music;
 use crate::thumbs::{self, Thumbs};
 use browse::Browse;
 use night::Night;
-use crate::look::Look;
+use crate::{package, update};
+use crate::look::{Look, Pulse};
 use material::Motion;
 use shell::{Shell, Side};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -92,6 +93,8 @@ impl Tap {
     }
 }
 
+const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
 enum News {
     Lyrics(Result<Option<Song>, String>),
     Cover(u32, Cover),
@@ -111,6 +114,10 @@ pub struct Player {
     pub shell: Shell,
     /// The built-in player; its hidden page is run by Engine.java.
     pub music: music::Player,
+    update: update::Shared,
+    update_checked: Option<Instant>,
+    /// The new version was mentioned.
+    update_told: bool,
     thumbs: Thumbs,
     browse: Browse,
     night: Night,
@@ -134,6 +141,11 @@ pub struct Player {
     look: Look,
     motion: Motion,
     size: (f32, f32),
+    /// Moves the edge light with the words, and its time and brightness now.
+    pulse: Pulse,
+    light: (f32, f32),
+    /// Song time and moment of the previous frame.
+    sung: (f32, Instant),
     send: Sender<(u32, News)>,
     news: Receiver<(u32, News)>,
 }
@@ -225,6 +237,9 @@ impl Player {
             access: Access::Nothing,
             shell: Shell::new(),
             music: music::Player::new(1.0),
+            update: std::sync::Arc::new(std::sync::Mutex::new(update::State::Unknown)),
+            update_checked: None,
+            update_told: false,
             thumbs: Thumbs::new(),
             browse: Browse::new(),
             night: Night::new(),
@@ -241,6 +256,9 @@ impl Player {
             art_since: Instant::now(),
             arts: 0,
             size: (1.0, 1.0),
+            pulse: Pulse::default(),
+            light: (0.0, 0.5),
+            sung: (0.0, Instant::now()),
             send,
             news,
         }
@@ -368,11 +386,56 @@ impl Player {
     }
 
     /// Records a frame at song time `t`. Returns whether the next one will differ.
+    /// The sound itself can't be measured here without the right to use the microphone, so the edge
+    /// light follows the singing: a beat with every word, a stronger one with every line.
+    fn follow_words(&mut self, t: f32, playing: bool) {
+        let (before, at) = std::mem::replace(&mut self.sung, (t, Instant::now()));
+        let mut beat = 0.0;
+        // Larger steps are jumps in the song.
+        if playing && self.cfg.pulse && t > before && t - before < 0.5
+            && let Some(song) = &self.song
+        {
+            let now = |start: f32| start > before && start <= t;
+            if song.lines.iter().any(|l| now(l.start)) {
+                beat = 1.0;
+            } else if song.words.iter().any(|w| now(w.start)) {
+                beat = 0.6;
+            }
+        }
+        self.light = self.pulse.step(at.elapsed().as_secs_f32(), None, beat);
+    }
+
+    /// See `Native.update`.
+    pub fn step_update(&mut self) -> String {
+        if self.cfg.check_updates && self.update_checked.is_none_or(|t| t.elapsed() > DAY) {
+            self.update_checked = Some(Instant::now());
+            update::check(&self.update);
+        }
+        if let Some(path) = package::take() {
+            return path;
+        }
+        match &*self.update.lock().unwrap() {
+            update::State::Available(r) if !std::mem::replace(&mut self.update_told, true) => {
+                format!("NightRust {} is ready, see the settings", r.version)
+            }
+            _ => String::new(),
+        }
+    }
+    pub fn update_refused(&mut self, why: String) {
+        let none = why.is_empty();
+        *self.update.lock().unwrap() = if none { update::State::Unknown } else { update::State::Failed(why) };
+        if none {
+            // Offers it again.
+            update::check(&self.update);
+        }
+    }
+
     pub fn frame(&mut self, w: f32, h: f32, t: f32, playing: bool) -> bool {
         self.thumbs.arrive();
         self.follow_music();
         self.catch_up();
         let (t, playing) = if self.access == Access::Own { (self.music.position(), self.music.playing) } else { (t, playing) };
+        self.follow_words(t + self.cfg.offset, playing);
         self.size = (w, h);
         self.p.begin();
         let l = layout(w, h);

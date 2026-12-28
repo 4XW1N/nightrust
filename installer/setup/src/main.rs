@@ -81,6 +81,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 VK_RETURN => push(Event::Hit(Hit::Main)),
                 VK_SPACE => push(Event::Hit(Hit::Shortcut)),
                 VK_F => push(Event::Hit(Hit::Folder)),
+                VK_DOWN | VK_LEFT => push(Event::Hit(Hit::Less)),
+                VK_UP | VK_RIGHT => push(Event::Hit(Hit::More)),
                 VK_ESCAPE => push(Event::Quit),
                 _ => {}
             },
@@ -225,7 +227,8 @@ fn window(preview: bool) -> Result<(), Box<dyn Error>> {
                     }
                     (Event::Hit(Hit::Shortcut), Phase::Welcome) => s.shortcut = !s.shortcut,
                     (Event::Hit(Hit::Folder), Phase::Welcome) if !s.update => picking = Some(pick_folder(hwnd, &s.folder)),
-                    (Event::Hit(Hit::Shortcut | Hit::Folder), _) => {}
+                    (Event::Hit(h @ (Hit::Less | Hit::More)), Phase::Welcome) => s.memory = s.memory_after(h == Hit::More),
+                    (Event::Hit(Hit::Shortcut | Hit::Folder | Hit::Less | Hit::More), _) => {}
                     (Event::Hit(Hit::Main), Phase::Done) if preview => {
                         let (shortcut, folder) = (s.shortcut, s.folder);
                         s = Show::new(false, shortcut, true, true, false);
@@ -239,7 +242,7 @@ fn window(preview: bool) -> Result<(), Box<dyn Error>> {
                         return Ok(());
                     }
                     (Event::Hit(Hit::Main), _) => {
-                        work = (!preview).then(|| install::start(s.shortcut, s.folder.clone()));
+                        work = (!preview).then(|| install::start(s.shortcut, s.folder.clone(), s.memory));
                         s.go(Phase::Installing);
                     }
                 }
@@ -361,7 +364,7 @@ mod tests {
         let size = std::fs::metadata(&out).unwrap().len();
         std::fs::remove_file(&out).unwrap();
         assert!(phases == [Phase::Welcome, Phase::Installing, Phase::Done]);
-        assert_eq!(size, 54 + 1800 * 1120 * 4);
+        assert_eq!(size, 54 + 1800 * 1180 * 4);
     }
 
     #[test]
@@ -381,7 +384,7 @@ mod tests {
     fn installs_with_the_animation() {
         assert!(option_env!("SETUP_INNER").is_some(), "SETUP_INNER is not set");
         let folder = PathBuf::from(std::env::var_os("SETUP_FOLDER").expect("SETUP_FOLDER is not set"));
-        let work = install::start(false, folder.clone());
+        let work = install::start(false, folder.clone(), install::memory());
         let mut s = Show::new(false, false, true, false, false);
         s.go(Phase::Installing);
         let (begun, mut seen) = (Instant::now(), vec![]);
@@ -398,10 +401,24 @@ mod tests {
     }
 
     #[test]
+    fn the_memory_limit_never_goes_below_400() {
+        let mut s = Show::new(false, false, true, false, false);
+        s.memory = 450;
+        for _ in 0..3 {
+            s.memory = s.memory_after(false);
+        }
+        assert_eq!(s.memory, 400);
+        s.memory = s.memory_after(true);
+        assert_eq!(s.memory, 450);
+        assert_eq!(s.at(W / 2.0 - 10.0, 527.0), Some(Hit::Less));
+        assert_eq!(s.at(W / 2.0 + 100.0, 527.0), Some(Hit::More));
+    }
+
+    #[test]
     fn the_folder_can_only_be_changed_for_a_new_install() {
         let mut s = Show::new(false, false, true, false, false);
-        assert_eq!(s.at(W / 2.0, 528.0), Some(Hit::Folder));
+        assert_eq!(s.at(W / 2.0, 558.0), Some(Hit::Folder));
         s.update = true;
-        assert_eq!(s.at(W / 2.0, 528.0), None);
+        assert_eq!(s.at(W / 2.0, 558.0), None);
     }
 }

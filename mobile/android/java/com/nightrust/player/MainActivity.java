@@ -74,6 +74,7 @@ public class MainActivity extends Activity implements PlayerView.Song {
             @Override public void seek(float to) { Native.seek(to); done(); }
             private void done() { engine.pump(); look(); keep(); }
         };
+        Installer.owner = this;
         engine.open(Native.wanted());
     }
 
@@ -88,12 +89,14 @@ public class MainActivity extends Activity implements PlayerView.Song {
         visible = false;
         // While its own player is in use, NightRust goes on in the background.
         if (!PlayService.on()) later.removeCallbacks(watch);
+        if (view != null) view.forget();
         super.onStop();
     }
 
     @Override protected void onDestroy() {
         later.removeCallbacksAndMessages(null);
         PlayService.buttons = null;
+        if (Installer.owner == this) Installer.owner = null;
         PlayService.stop(this);
         engine.close();
         super.onDestroy();
@@ -173,11 +176,24 @@ public class MainActivity extends Activity implements PlayerView.Song {
         @Override public void run() {
             later.postDelayed(this, 500);
             clock();
+            if (visible) update();
             engine.pump();
             look();
             keep();
         }
     };
+
+    private void update() {
+        String s = Native.update();
+        if (s.startsWith("/")) Installer.install(this, s);
+        else if (!s.isEmpty()) Toast.makeText(this, s, Toast.LENGTH_LONG).show();
+    }
+
+    /** Android answers about the update: its question for the user, or why it was not installed. */
+    void answered(Intent ask, String why) {
+        if (ask != null) go(ask); else Native.refused(why);
+        view.invalidate();
+    }
 
     private void look() {
         MediaController found = null;

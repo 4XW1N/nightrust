@@ -15,6 +15,8 @@ pub const UI: &str = "Segoe UI Variable Text";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Action {
+    /// Spotify's check for robots was allowed or kept out.
+    SpotifyCheck,
     Night,
     Player,
     /// Another music service was chosen.
@@ -36,6 +38,8 @@ pub struct Input {
     pub down: bool,
     /// Pressed since the last frame.
     pub press: bool,
+    /// Pressed with the right button since the last frame.
+    pub menu: bool,
     /// Wheel movement since the last frame, in logical pixels.
     pub wheel: f32,
 }
@@ -478,6 +482,23 @@ impl Panel {
             out.push(Action::Service);
         }
         y += 56.0;
+        if cfg.service == Service::Spotify {
+            // Without it Spotify's own page is shown.
+            let mut ours = cfg.built_in();
+            if ui.toggle(x, y - 8.0, w, "NightRust screens for Spotify (beta)", &mut ours) {
+                cfg.spotify_built_in = ours;
+                out.push(Action::Service);
+                changed = true;
+            }
+            y += TOGGLE;
+            if cfg.spotify_built_in {
+                if ui.toggle(x, y - 8.0, w, "Allow Spotify's bot check (if it glitches)", &mut cfg.spotify_check) {
+                    out.push(Action::SpotifyCheck);
+                    changed = true;
+                }
+                y += TOGGLE;
+            }
+        }
 
         // ---- now playing ----
         let playing = !info.title.is_empty();
@@ -564,19 +585,12 @@ impl Panel {
         for (label, v) in [
             ("Lyrics on desktop", &mut cfg.show_lyrics),
             ("Edge glow", &mut cfg.show_glow),
-            ("Glow follows loudness", &mut cfg.pulse),
+            ("Edge light follows the music", &mut cfg.pulse),
             ("Icons in lyrics", &mut cfg.icons),
             ("Keep display awake while playing", &mut cfg.keep_awake),
             ("Follow music outside NightRust", &mut cfg.follow_others),
         ] {
             changed |= ui.toggle(x, y, w, label, v);
-            y += TOGGLE;
-        }
-        if cfg.service == Service::Spotify {
-            if ui.toggle(x, y, w, "NightRust interface for Spotify (beta)", &mut cfg.spotify_built_in) {
-                out.push(Action::Service);
-                changed = true;
-            }
             y += TOGGLE;
         }
         if ui.toggle(x, y, w, "Block ads in the player", &mut cfg.block_ads) {
@@ -778,6 +792,55 @@ mod tests {
     }
 
     #[test]
+    fn spotify_has_its_own_page_or_our_screens() {
+        let mut p = Painter::new().unwrap();
+        let target = p.offscreen(W as u32, 700).unwrap();
+        let song = Song::demo();
+        let mut ui = Panel::default();
+        let mut cfg = Config::default();
+        cfg.service = Service::Spotify;
+        let mut click = |cfg: &mut Config| {
+            // The switch is somewhere right below the music players.
+            (90..150).step_by(4).any(|y| {
+                let info =
+                    Info { title: "", artist: "", status: Status::Idle, song: &song, t: 6.0, displays: 1, autostart: false, update: update::State::Unknown };
+                (ui.input.x, ui.input.y, ui.input.press) = (W - 40.0, y as f32, true);
+                p.begin(&target);
+                let pal = cfg.palette();
+                let out = ui.draw(&mut p, 1.0, 700.0, cfg, pal, &info);
+                p.end().unwrap();
+                out.iter().any(|a| matches!(a, Action::Service))
+            })
+        };
+        assert!(!cfg.built_in());
+        assert!(click(&mut cfg) && cfg.spotify_built_in);
+        assert!(click(&mut cfg) && !cfg.spotify_built_in);
+        cfg.service = Service::YouTubeMusic;
+        assert!(!click(&mut cfg));
+
+        // With NightRust's screens, the switch below decides about Spotify's check for robots.
+        assert!(!cfg.blocks() || cfg.block_ads);
+        (cfg.service, cfg.spotify_built_in) = (Service::Spotify, true);
+        assert!(cfg.blocks() && !cfg.spotify_check);
+        let mut asked = false;
+        for y in (90..230).step_by(4) {
+            let info =
+                Info { title: "", artist: "", status: Status::Idle, song: &song, t: 6.0, displays: 1, autostart: false, update: update::State::Unknown };
+            (ui.input.x, ui.input.y, ui.input.press) = (W - 40.0, y as f32, true);
+            p.begin(&target);
+            let pal = cfg.palette();
+            let out = ui.draw(&mut p, 1.0, 700.0, &mut cfg, pal, &info);
+            p.end().unwrap();
+            if out.iter().any(|a| matches!(a, Action::SpotifyCheck)) {
+                asked = true;
+                break;
+            }
+            cfg.spotify_built_in = true;
+        }
+        assert!(asked && cfg.spotify_check && !cfg.blocks());
+    }
+
+    #[test]
     fn choosing_a_design() {
         let mut p = crate::painter::Painter::new().unwrap();
         let mut cfg = Config::default();
@@ -819,7 +882,7 @@ mod tests {
             (cfg.idle_minutes, out.iter().any(|a| matches!(a, Action::Changed)))
         };
         // Find the slider, then press both of its ends.
-        let y = (600..1400).step_by(10).map(|y| y as f32).find(|&y| press(352.0, y, true).0 != 5).unwrap();
+        let y = (600..1600).step_by(10).map(|y| y as f32).find(|&y| press(352.0, y, true).0 != 5).unwrap();
         assert_eq!(press(352.0, y, true), (60, true));
         assert_eq!(press(20.0, y, true), (1, true));
         assert_eq!(press(352.0, y, false).0, 5);

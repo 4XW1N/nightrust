@@ -2,6 +2,9 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// NightRust cannot play with less memory than this, in MB.
+pub const LEAST_MEMORY: u32 = 400;
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Rgb(pub f32, pub f32, pub f32);
 
@@ -244,12 +247,18 @@ pub struct Config {
     pub service: Service,
     /// Play Spotify through NightRust's own interface instead of showing Spotify's page.
     pub spotify_built_in: bool,
+    /// Let Spotify's hidden page load its check for robots, which takes about 25 MB.
+    pub spotify_check: bool,
+    /// On the phone: browse and play Spotify in NightRust. Without it Spotify's own app is used.
+    pub spotify_here: bool,
     /// Also show lyrics for music playing outside NightRust, such as in a browser.
     pub follow_others: bool,
     /// Run the bundled ad blocker in the built-in player.
     pub block_ads: bool,
     /// Volume of the built-in YouTube Music player, 0..1.
     pub volume: f32,
+    /// The most memory NightRust and its web view may hold together, in MB. Chosen in the setup.
+    pub memory_limit: u32,
     /// Look for a new version once a day.
     pub check_updates: bool,
     /// Movement in the interface. Until chosen here, as set in Windows.
@@ -290,9 +299,12 @@ impl Default for Config {
         Config {
             service: Service::YouTubeMusic,
             spotify_built_in: false,
+            spotify_check: false,
+            spotify_here: true,
             follow_others: true,
             block_ads: true,
             volume: 1.0,
+            memory_limit: LEAST_MEMORY,
             check_updates: true,
             #[cfg(windows)]
             animations: crate::motion::wanted_by_windows(),
@@ -340,6 +352,7 @@ impl Config {
                     c.design = Design::Expressive;
                 }
                 c.volume = c.volume.clamp(0.0, 1.0);
+                c.memory_limit = c.memory_limit.max(LEAST_MEMORY);
                 c.size = c.size.clamp(0.5, 1.8);
                 c.position = c.position.clamp(0.1, 0.9);
                 c.thickness = c.thickness.clamp(0.0, 1.0);
@@ -363,6 +376,10 @@ impl Config {
     /// Whether NightRust draws the player itself and keeps the service's page hidden.
     pub fn built_in(&self) -> bool {
         self.service == Service::YouTubeMusic || self.spotify_built_in
+    }
+    /// What the engine keeps out: adverts, or in Spotify's hidden page its check for robots.
+    pub fn blocks(&self) -> bool {
+        if self.service == Service::Spotify && self.spotify_built_in { !self.spotify_check } else { self.block_ads }
     }
     pub fn palette(&self) -> Palette {
         let d = PRESETS[0].1;

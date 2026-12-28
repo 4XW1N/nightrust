@@ -1,15 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! NightRust: word-by-word lyrics, edge glow and a night screen for whatever Windows is playing.
 mod artwork;
+mod beat;
 mod config;
 mod icons;
 mod keys;
 mod library;
+mod limit;
 mod look;
 mod lyrics;
 mod media;
+mod menu;
 mod motion;
 mod music;
+mod package;
 mod painter;
 mod panel;
 mod scene;
@@ -62,7 +66,11 @@ const CMD_GLOW: usize = 11;
 const CMD_QUIT: usize = 12;
 
 /// The settings previews are drawn this often; every display refresh would cost several times more.
-const PANEL_FRAME: Duration = Duration::from_millis(32);
+const PANEL_FRAME: Duration = Duration::from_millis(48);
+/// The previews move with the music, but more slowly while the mouse is elsewhere.
+const PANEL_ASIDE: Duration = Duration::from_millis(120);
+/// How long Spotify's hidden page stays open without anything to do.
+const REST: Duration = Duration::from_secs(1);
 /// With nothing playing and the mouse elsewhere the previews stand still, so a rare redraw is enough.
 const PANEL_IDLE: Duration = Duration::from_millis(250);
 /// The library changes little by itself; clicks and arriving songs redraw it at once.
@@ -89,6 +97,8 @@ enum Event {
     /// These four are for the settings and the library.
     Mouse(Kind, f32, f32),
     Press(Kind, bool),
+    /// The right button, in the library.
+    Menu,
     Wheel(Kind, f32),
     Resized(Kind),
     /// Typed into the library.
@@ -156,6 +166,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 SetCapture(hwnd);
                 push(Event::Mouse(kind, x, y));
                 push(Event::Press(kind, true));
+            }
+            WM_RBUTTONDOWN if kind == Kind::Library => {
+                let _ = SetFocus(Some(hwnd));
+                push(Event::Mouse(kind, x, y));
+                push(Event::Menu);
             }
             WM_LBUTTONUP if drawn => {
                 let _ = ReleaseCapture();
@@ -513,6 +528,8 @@ struct App {
     mode_since: Instant,
     /// Input tick count when the night screen last closed, so idling does not reopen it at once.
     snooze: u32,
+    /// `REST`, or the seconds in NIGHTRUST_REST for trying it out.
+    rest: Duration,
     window: Option<Window>,
     /// When the music player last stopped by itself.
     web_stopped: Option<Instant>,
@@ -521,10 +538,11 @@ struct App {
     icon: HICON,
     clock: Clock,
     meter: Meter,
+    ear: beat::Ear,
+    pulse: look::Pulse,
     palette: Palette,
     cover: Option<(usize, CoverArt)>,
     demo: Song,
-    start: Instant,
     last: Instant,
     panel_drawn: Option<Instant>,
     awake: bool,
@@ -599,6 +617,7 @@ impl App {
                 veil: 0.0,
                 mode_since: Instant::now(),
                 snooze: 0,
+                rest: std::env::var("NIGHTRUST_REST").ok().and_then(|t| t.parse().ok()).map_or(REST, Duration::from_secs),
                 window: None,
                 web_stopped: None,
                 tweaked: None,
@@ -607,9 +626,10 @@ impl App {
                 icon,
                 clock: Clock { t: 0.0, at: Instant::now() },
                 meter: Meter { meter: Meter::open(), opened: Instant::now(), level: 0.0 },
+                ear: beat::Ear::new(),
+                pulse: look::Pulse::default(),
                 cover: None,
                 demo: Song::demo(),
-                start: Instant::now(),
                 last: Instant::now(),
                 panel_drawn: None,
                 awake: false,
@@ -763,8 +783,9 @@ impl App {
     }
 
     fn open_web(&mut self) {
+        self.player.asleep = false;
         if let Some(w) = &self.window {
-            web::open(w.main, self.cfg.service, self.cfg.built_in(), self.cfg.block_ads, |n| push(Event::Web(n)));
+            web::open(w.main, self.cfg.service, self.cfg.built_in(), self.cfg.blocks(), |n| push(Event::Web(n)));
             layout(w.main);
         }
     }
@@ -974,6 +995,8 @@ impl App {
             // The switch shows what is really the case.
             web::Notice::NoBlocker => self.cfg.block_ads = false,
             web::Notice::FullScreen(on) => set_full_screen(w.main, on),
+            // Closed on purpose.
+            web::Notice::Stopped if self.player.asleep => {}
             web::Notice::Stopped => {
                 web::close();
                 self.player.stopped();
@@ -1109,6 +1132,11 @@ impl App {
                     }
                 }
             }
+            Event::Menu => {
+                if let Some(w) = &mut self.window {
+                    w.input(Kind::Library).menu = true;
+                }
+            }
             Event::Char(c) => {
                 if let Some(w) = &mut self.window {
                     w.library_drawn = None;
@@ -1133,6 +1161,15 @@ impl App {
 
     /// Keeps the hidden page, the media watcher and Windows in step with our own player.
     fn run_player(&mut self) {
+        if self.player.wakes() {
+            self.open_web();
+        } else if self.cfg.built_in() && self.cfg.service == Service::Spotify && !self.player.asleep && !web::signing_in()
+            && self.player.idle_for(self.rest)
+        {
+            // Spotify's page takes most of the memory, also while it is silent.
+            self.player.sleep();
+            web::close();
+        }
         if std::mem::take(&mut self.player.refresh) {
             web::load_page();
         }
@@ -1220,7 +1257,6 @@ impl App {
         let s = self.media.state.lock().unwrap().clone();
         let dt = self.last.elapsed().as_secs_f32().min(0.1);
         self.last = Instant::now();
-        let time = self.start.elapsed().as_secs_f32();
         let song_t = self.clock.tick(&s) + self.cfg.offset;
 
         let want = if self.cfg.match_album { s.palette } else { None }.unwrap_or_else(|| self.cfg.palette());
@@ -1274,7 +1310,13 @@ impl App {
             self.update_player();
             let curtain = styles::smooth(self.curtain);
             let (w, h) = self.size;
-            let level = if self.cfg.pulse && s.playing { (self.meter.read(dt) * 1.3).min(1.0) } else { 0.5 };
+            let (loud, beat) = if self.cfg.pulse && self.cfg.show_glow && s.playing {
+                self.ear.read().unwrap_or_else(|| (Some((self.meter.read(dt) * 1.3).min(1.0)), 0.0))
+            } else {
+                self.ear.rest();
+                (None, 0.0)
+            };
+            let (glow_t, level) = self.pulse.step(dt, loud, beat);
 
             if self.mode == Mode::Player {
                 let id = s.cover.as_ref().map(|c| Arc::as_ptr(c) as usize);
@@ -1312,7 +1354,7 @@ impl App {
                 Mode::Desktop => {}
             }
             if glow_on {
-                scene::glow(&mut self.p, w, h, time, level, self.cfg.thickness, self.cfg.glow, self.cfg.edge, self.palette, 1.0);
+                scene::glow(&mut self.p, w, h, glow_t, level, self.cfg.thickness, self.cfg.glow, self.cfg.edge, self.palette, 1.0);
             }
             if let Some((song, t)) = &song
                 && lyrics_on
@@ -1346,13 +1388,15 @@ impl App {
         // Dragging a slider stays at full rate.
         let (moving, left) =
             self.window.as_ref().map_or((false, false), |w| (w.ui.motion.busy, !hovered && w.ui.input.x >= 0.0));
-        let every = if moving { MOUSE_FRAME } else if s.playing || hovered || left { PANEL_FRAME } else { PANEL_IDLE };
+        let every = if moving { MOUSE_FRAME } else if hovered || left { PANEL_FRAME } else if s.playing { PANEL_ASIDE } else { PANEL_IDLE };
         let due = self.panel_drawn.is_none_or(|t| t.elapsed() >= every);
         let panel_shown = self.window.as_ref().is_some_and(|w| w.shown) && BEFORE_FULL.get().is_none() && !self.covered();
         if !on && !(panel_shown && due) {
             // Nothing else paces the loop here. Messages end the wait, so the music player is never held up.
-            let soon = every != PANEL_IDLE || self.window.as_ref().is_some_and(|w| w.library_dirty || w.library_ui.motion.busy);
-            let wait = if !panel_shown { 50 } else if soon { 5 } else { 60 };
+            let left = |drawn: Option<Instant>, every: Duration| drawn.map_or(Duration::ZERO, |t| every.saturating_sub(t.elapsed()));
+            let library = self.window.as_ref().filter(|w| w.library_dirty || w.library_ui.motion.busy).map(|w| left(w.library_drawn, MOUSE_FRAME));
+            let next = left(self.panel_drawn, every).min(library.unwrap_or(PANEL_IDLE)).as_millis() as u32 + 1;
+            let wait = if panel_shown { next.min(60) } else { 50 };
             unsafe { MsgWaitForMultipleObjects(None, false, wait, QS_ALLINPUT) };
         }
         if panel_shown {
@@ -1406,6 +1450,7 @@ impl App {
                 }
                 Action::CheckUpdate => update::check(&self.update),
                 Action::InstallUpdate => update::install(&self.update),
+                Action::SpotifyCheck => self.reopen_web(),
                 Action::BlockAds if self.cfg.built_in() => self.reopen_web(),
                 Action::BlockAds => web::block_ads(self.cfg.block_ads, |n| push(Event::Web(n))),
                 Action::Autostart(on) => {
@@ -1510,7 +1555,9 @@ fn main() {
             return;
         }
         update::tidy();
-        match App::new(Config::load()) {
+        let cfg = Config::load();
+        limit::start(cfg.memory_limit);
+        match App::new(cfg) {
             Ok(mut app) => {
                 if !args.iter().any(|a| a == "--background") {
                     push(Event::Command(CMD_OPEN));

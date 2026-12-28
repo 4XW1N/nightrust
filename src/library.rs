@@ -3,6 +3,7 @@
 use crate::config::{Design, Palette, Rgb};
 use crate::lyrics;
 use crate::media::{self, Command, Cover};
+use crate::menu::Menu;
 use crate::motion::{Feel, Motion, ease_out, key};
 use crate::music::{Item, Kind, Load, Player, Shelf};
 use crate::painter::{Align, Painter, rect};
@@ -26,6 +27,10 @@ const CARD_W: f32 = 148.0;
 const CARD_TEXT: f32 = 52.0;
 const GAP: f32 = 16.0;
 const BEST_SONGS: usize = 5;
+/// The menu of a song: its width, the part with the title, and each line.
+const MENU_W: f32 = 236.0;
+const MENU_HEAD: f32 = 58.0;
+const MENU_ROW: f32 = 36.0;
 
 /// Something only the window itself can do.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -154,6 +159,8 @@ pub struct Library {
     pub motion: Motion,
     pub design: Design,
     shift: Shift,
+    /// The menu of a song, while it is open.
+    menu: Option<Menu>,
     /// When the current song has sung lines, in seconds. The rest of its progress bar is quieter.
     pub sung: Vec<(f32, f32)>,
     /// The place last shown as chosen at the top.
@@ -251,6 +258,17 @@ impl Library {
     ) -> Option<Ask> {
         let mut ask = None;
         thumbs.now += 1;
+        m.settle();
+        let asked = std::mem::take(&mut self.input.menu);
+        if asked || signing {
+            self.menu = None;
+        }
+        // While the menu is open, nothing below it can be pointed at.
+        let kept = (self.input.x, self.input.press, self.input.wheel);
+        let open = self.menu.is_some();
+        if open {
+            (self.input.x, self.input.press, self.input.wheel) = (-1.0, false, 0.0);
+        }
         self.motion.begin();
         let look = self.shift.look(&mut self.motion, self.design, pal);
         p.fill(rect(0.0, 0.0, w * k, h * k), 0.0, look.bg, 1.0);
@@ -292,13 +310,22 @@ impl Library {
 
         // Only what is inside the page area can be pointed at there.
         let inside = (TOP..h - BOTTOM).contains(&self.input.y) && self.input.x < w - 14.0 && self.drag.is_none();
-        let input = Input { x: if inside { self.input.x } else { -1.0 }, y: self.input.y, press: self.input.press, down: self.input.down, ..Input::default() };
+        let input = Input { x: if inside { self.input.x } else { -1.0 }, y: self.input.y, press: self.input.press || asked, menu: asked, down: self.input.down, ..Input::default() };
         let mut ui = Ui { p, k, pal, look, input: &input, drag: &mut self.drag, mo: &mut self.motion, a: 1.0 };
         // The page runs on under the floating bars. The flat ones have the space to themselves.
         if look.flat {
             ui.p.clip(rect(0.0, TOP * k, w * k, view * k));
         }
         let (end, mut todo) = content(&mut ui, m, thumbs, id, w, h, TOP - scroll + 4.0);
+        let mut chosen = None;
+        if asked {
+            chosen = match todo.take() {
+                Some(Todo::Song(i)) => Some(i),
+                Some(Todo::List(l, id)) => l.into_iter().find(|i| i.id == id),
+                Some(Todo::Queued(n)) => m.queue.get(n).cloned(),
+                _ => None,
+            };
+        }
         let shades: &[(f32, f32, f32, f32)] = if look.flat {
             ui.p.unclip();
             &[]
@@ -355,8 +382,12 @@ impl Library {
             x += tw + 4.0;
         }
         let account = if m.signed_in { "Sign out" } else { "Sign in" };
-        if ui.button(w - EDGE - 84.0, 13.0, 84.0, account, false) && m.ready {
-            ask = Some(if m.signed_in { Ask::SignOut } else { Ask::SignIn });
+        if ui.button(w - EDGE - 84.0, 13.0, 84.0, account, false) {
+            if m.ready {
+                ask = Some(if m.signed_in { Ask::SignOut } else { Ask::SignIn });
+            }
+            // Its page has to be open for that; a second click then does it.
+            m.rouse = m.asleep;
         }
         let (bx, bw) = (x + 8.0, (w - EDGE - 84.0 - 12.0 - x - 8.0).max(80.0));
         if ui.input.press {
@@ -524,6 +555,21 @@ impl Library {
             Some(Todo::Retry) => m.fetch(),
             None => {}
         }
+        if asked && self.input.y > y && (EDGE - 8.0..side).contains(&self.input.x) {
+            chosen = song;
+        }
+        if open {
+            (self.input.x, self.input.press) = (kept.0, kept.1);
+        } else if let Some(s) = chosen {
+            self.menu = Some(Menu::new(s, self.input.x, self.input.y));
+        }
+        if let Some(menu) = &mut self.menu {
+            menu.scroll -= if open { kept.2 } else { 0.0 };
+            let mut ui = Ui { p, k, pal, look, input: &self.input, drag: &mut self.drag, mo: &mut self.motion, a: 1.0 };
+            if !song_menu(&mut ui, menu, m, w, h, open) {
+                self.menu = None;
+            }
+        }
         ask
     }
 
@@ -531,6 +577,9 @@ impl Library {
 
     /// A UTF-16 unit from WM_CHAR, control characters included.
     pub fn char(&mut self, unit: u16, m: &mut Player) {
+        if self.menu.take().is_some() && unit == 0x1B {
+            return;
+        }
         if !self.typing {
             match unit {
                 0x20 => m.command(Command::Toggle),
@@ -634,6 +683,47 @@ fn clipboard() -> Option<String> {
     }
 }
 
+/// Draws the menu of a song and does what is clicked in it. Says whether it stays open.
+fn song_menu(ui: &mut Ui, menu: &mut Menu, m: &mut Player, w: f32, h: f32, ready: bool) -> bool {
+    let look = ui.look;
+    let rows = menu.rows(m);
+    let whole = rows.len() as f32 * MENU_ROW;
+    let view = whole.min((h - 24.0 - MENU_HEAD - 8.0).clamp(MENU_ROW, MENU_ROW * 8.5));
+    menu.scroll = menu.scroll.clamp(0.0, whole - view);
+    let height = MENU_HEAD + view + 8.0;
+    let x = menu.x.min(w - MENU_W - 12.0).max(12.0);
+    let y = menu.y.min(h - height - 12.0).max(12.0);
+    let mut act = None;
+    ui.fill(x, y, MENU_W, height, 14.0, look.raised);
+    ui.stroke(x, y, MENU_W, height, 14.0, 1.0, look.line);
+    ui.short(&menu.song.title, x + 16.0, y + 11.0, MENU_W - 32.0, 14.0, 600, look.text);
+    ui.short(&menu.song.artist, x + 16.0, y + 31.0, MENU_W - 32.0, 12.5, 400, look.muted);
+    ui.fill(x + 1.0, y + MENU_HEAD - 5.0, MENU_W - 2.0, 1.0, 0.0, look.line);
+    let (top, k) = (y + MENU_HEAD, ui.k);
+    ui.p.clip(rect(x * k, top * k, (x + MENU_W) * k - x * k, view * k));
+    let within = ui.input.y >= top && ui.input.y < top + view;
+    for (n, (name, does)) in rows.into_iter().enumerate() {
+        let ry = top + n as f32 * MENU_ROW - menu.scroll;
+        if ry + MENU_ROW < top || ry > top + view {
+            continue;
+        }
+        let over = does.is_some() && within && ui.over(x + 6.0, ry, MENU_W - 12.0, MENU_ROW);
+        let lit = ui.hover(key(("menu", n)), over);
+        if lit > 0.0 {
+            ui.fill(x + 6.0, ry + 1.0, MENU_W - 12.0, MENU_ROW - 2.0, 9.0, look.raised.mix(look.line, lit));
+        }
+        ui.short(&name, x + 16.0, ry + 9.0, MENU_W - 32.0, 13.5, 400, if does.is_some() { look.text } else { look.muted });
+        if over && ready && ui.input.press {
+            act = does;
+        }
+    }
+    ui.p.unclip();
+    match act {
+        Some(a) => menu.act(a, m),
+        None => !(ready && ui.input.press && !ui.over(x, y, MENU_W, height)),
+    }
+}
+
 /// Draws the current page from `y` down. Returns where it ends and what was clicked.
 #[allow(clippy::too_many_arguments)]
 fn content(ui: &mut Ui, m: &Player, thumbs: &mut Thumbs, id: u64, w: f32, h: f32, mut y: f32) -> (f32, Option<Todo>) {
@@ -708,7 +798,8 @@ fn content(ui: &mut Ui, m: &Player, thumbs: &mut Thumbs, id: u64, w: f32, h: f32
         if let Some(s) = first {
             let mut hit = false;
             ui.faded(a, |ui| hit = ui.button(x, ty + 68.0, 96.0, "Play", true));
-            if hit {
+            // The right button is for the songs, not for Play.
+            if hit && !ui.input.menu {
                 todo = Some(Todo::List(s.items.clone(), s.items[0].id.clone()));
             }
         }
@@ -928,6 +1019,42 @@ mod tests {
         m.pages.last_mut().unwrap().title.clear();
         click(300.0, TOP + 4.0 + ROW * 6.5, &mut m);
         assert_eq!((m.song().unwrap().id.as_str(), m.queue.len()), ("s6", 1));
+    }
+
+    #[test]
+    fn the_right_button_opens_a_menu_for_a_song() {
+        let mut p = Painter::new().unwrap();
+        let target = p.offscreen(900, 700).unwrap();
+        let mut m = Player::new(1.0);
+        let song = |n: usize| Item { id: format!("s{n}"), title: "Song".into(), artist: "Someone".into(), ..Item::default() };
+        let page = m.page_mut();
+        (page.kind, page.load) = (Kind::List("x".into()), Load::Done);
+        page.shelves = vec![Shelf { title: String::new(), items: (0..30).map(song).collect() }];
+        let (mut l, mut t) = (Library::default(), Thumbs::new());
+        let mut click = |l: &mut Library, x: f32, y: f32, right: bool, m: &mut Player| {
+            (l.input.x, l.input.y, l.input.press, l.input.menu) = (x, y, !right, right);
+            p.begin(&target);
+            l.draw(&mut p, 1.0, 900.0, 700.0, Config::default().palette(), m, &mut t, false);
+            p.end().unwrap();
+            (l.input.press, l.input.menu) = (false, false);
+        };
+        let second = TOP + 4.0 + ROW * 1.5;
+        let line = |n: f32| second + MENU_HEAD + MENU_ROW * (n + 0.5);
+        // It opens without playing the song, and a click beside it only closes it.
+        click(&mut l, 300.0, second, true, &mut m);
+        assert_eq!((l.menu.as_ref().unwrap().song.id.as_str(), m.queue.len()), ("s1", 0));
+        click(&mut l, 100.0, second, false, &mut m);
+        assert!(l.menu.is_none() && m.queue.is_empty());
+        click(&mut l, 300.0, second, true, &mut m);
+        l.char(0x1B, &mut m);
+        assert!(l.menu.is_none());
+        click(&mut l, 300.0, second, true, &mut m);
+        click(&mut l, 320.0, line(0.0), false, &mut m);
+        assert!(l.menu.is_none());
+        assert_eq!(m.queue.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["s1"]);
+        click(&mut l, 300.0, second, true, &mut m);
+        click(&mut l, 320.0, line(2.0), false, &mut m);
+        assert_eq!(m.page().kind, Kind::Artist("s1".into()));
     }
 
     #[test]

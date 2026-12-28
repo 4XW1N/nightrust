@@ -9,9 +9,12 @@ use crate::look::{EDGE_STEPS, edge_light};
 use crate::lyrics::{DEMO_LEN, Song};
 use crate::painter::{Align, Rect, rect};
 use crate::styles::{self, View};
+use crate::update::{self, State};
 use std::time::Instant;
 
-const TOGGLES: [&str; 3] = ["Edge lighting", "Icons in lyrics", "Match the album cover"];
+/// The last one stands with the version.
+const TOGGLES: [&str; 6] = ["Edge lighting", "Icons in lyrics", "Match the album cover", "Edge light follows the words", "NightRust screens for Spotify", "Look for updates every day"];
+const SPOTIFY: usize = 4;
 /// Name, lowest and highest value.
 const SLIDERS: [(&str, f32, f32); 4] =
     [("Text size", 0.5, 1.8), ("Edge thickness", 0.0, 1.0), ("Glow spread", 0.0, 1.0), ("Lyrics timing", -2.0, 2.0)];
@@ -30,6 +33,11 @@ pub(super) enum Part {
     /// How the edge light moves.
     Edge(usize),
     Preset(usize),
+    /// The newer version, at the top.
+    News,
+    /// This version, and the button that looks for a newer one.
+    Version,
+    Check,
 }
 
 struct Hold {
@@ -78,6 +86,9 @@ pub(super) fn parts(r: &Room) -> (Vec<(Rect, Part)>, f32) {
         y += high;
         y
     };
+    if r.news {
+        row(&mut v, u * 0.13, Part::News);
+    }
     row(&mut v, u * 0.12, Part::Full);
     row(&mut v, u * 0.13, Part::Look);
     let top = row(&mut v, u * 0.12, Part::Head("Lyrics style"));
@@ -87,7 +98,7 @@ pub(super) fn parts(r: &Room) -> (Vec<(Rect, Part)>, f32) {
         v.push((rect(x + (i % 2) as f32 * (cw + gap), top + (i / 2) as f32 * (ch + gap), cw, ch), Part::Style(i)));
     }
     let mut y = top + Style::ALL.len().div_ceil(2) as f32 * (ch + gap) + u * 0.02;
-    for i in 0..TOGGLES.len() {
+    for i in 0..TOGGLES.len() - 1 {
         v.push((rect(x, y, w, u * 0.12), Part::Toggle(i)));
         y += u * 0.12;
     }
@@ -108,8 +119,16 @@ pub(super) fn parts(r: &Room) -> (Vec<(Rect, Part)>, f32) {
     for i in 0..PRESETS.len() {
         v.push((rect(x + i as f32 * pw, y, pw, u * 0.17), Part::Preset(i)));
     }
+    y += u * 0.17;
+    v.push((rect(x, y, w, u * 0.12), Part::Head("Updates")));
+    y += u * 0.12;
+    v.push((rect(x, y, w, u * 0.12), Part::Toggle(TOGGLES.len() - 1)));
+    y += u * 0.12;
+    let side = u * 0.32;
+    v.push((rect(x, y, w - side, u * 0.14), Part::Version));
+    v.push((rect(x + w - side, y + u * 0.01, side, u * 0.12), Part::Check));
     // Android's own bar lies over the end.
-    (v, y + u * 0.17 + u * 0.05 + (r.bar.h - u * 0.13))
+    (v, y + u * 0.14 + u * 0.05 + (r.bar.h - u * 0.13))
 }
 
 fn full_button(q: Rect, u: f32) -> Rect {
@@ -134,7 +153,10 @@ impl Player {
         match i {
             0 => &mut self.cfg.show_glow,
             1 => &mut self.cfg.icons,
-            _ => &mut self.cfg.match_album,
+            2 => &mut self.cfg.match_album,
+            3 => &mut self.cfg.pulse,
+            SPOTIFY => &mut self.cfg.spotify_here,
+            _ => &mut self.cfg.check_updates,
         }
     }
     fn preset_chosen(&self, i: usize) -> bool {
@@ -247,7 +269,21 @@ impl Player {
         let at = y - area.y + self.shell.sheet.scroll;
         let Some((q, part)) = parts(&r).0.into_iter().find(|(q, _)| q.has(x, at)) else { return Tap::Nothing };
         match part {
-            Part::Head(_) => return Tap::Nothing,
+            Part::Head(_) | Part::Version => return Tap::Nothing,
+            Part::Check => {
+                update::check(&self.update);
+                return Tap::Nothing;
+            }
+            Part::News => {
+                let asked = *self.update.lock().unwrap() == State::Installing;
+                if asked {
+                    // Android's question was left without an answer.
+                    _ = crate::package::open(&update::file());
+                } else {
+                    update::install(&self.update);
+                }
+                return Tap::Nothing;
+            }
             Part::Full => {
                 self.set_night(true);
                 return Tap::Full;
@@ -257,6 +293,10 @@ impl Player {
             Part::Toggle(i) => {
                 let s = self.switch(i);
                 *s = !*s;
+                if i == SPOTIFY {
+                    self.cfg.save();
+                    return self.spotify_switched();
+                }
             }
             Part::Slider(i) => self.slide(i, x),
             Part::Edge(i) => {
@@ -285,7 +325,7 @@ impl Player {
         let (mut q, part) = parts(&r).0.into_iter().find(|(q, _)| q.has(x, y - up))?;
         q.y += up;
         let (r, radius, c) = match part {
-            Part::Full => (full_button(q, u), u * 0.05, look.on_main),
+            Part::Full | Part::News => (full_button(q, u), u * 0.05, look.on_main),
             Part::Look => {
                 let h = thirds(q, u)[third(q, x)];
                 (h, h.h / 2.0, look.text)
@@ -293,7 +333,8 @@ impl Player {
             Part::Style(_) => (q, u * 0.028, look.text),
             Part::Edge(_) => (q, u * 0.028, look.text),
             Part::Toggle(_) | Part::Preset(_) => (q, u * 0.036, look.text),
-            Part::Head(_) | Part::Slider(_) => return None,
+            Part::Check => (full_button(q, u), u * 0.05, look.text),
+            Part::Head(_) | Part::Version | Part::Slider(_) => return None,
         };
         Some(Aim { r, radius, c })
     }
@@ -365,6 +406,27 @@ impl Player {
                 self.p.fill(b, radius, fill, 1.0);
                 self.label("Full-screen player", q.x + q.w / 2.0, mid, size, 600, Align::Center, front, 1.0);
             }
+            Part::News => {
+                let s = match &*self.update.lock().unwrap() {
+                    State::Available(r) => format!("Update to NightRust {}", r.version),
+                    State::Downloading(k) => format!("Downloading… {:.0}%", k * 100.0),
+                    _ => "Install the update".into(),
+                };
+                self.button(full_button(q, u), &s, true);
+            }
+            Part::Version => {
+                let s = match &*self.update.lock().unwrap() {
+                    State::Unknown => String::new(),
+                    State::Checking => "Checking…".into(),
+                    State::Current => "Up to date".into(),
+                    State::Failed(why) => why.clone(),
+                    _ => "A new version is ready, see the top".into(),
+                };
+                let s = self.cut(&s, u * 0.032, 400, q.w - u * 0.02);
+                self.label(&format!("Version {}", update::VERSION), q.x, mid - u * 0.024, size, 500, Align::Left, self.look.text, 1.0);
+                self.label(&s, q.x, mid + u * 0.028, u * 0.032, 400, Align::Left, self.look.muted, 1.0);
+            }
+            Part::Check => self.button(full_button(q, u), "Check now", false),
             Part::Look => self.designs(q, u),
             Part::Head(s) => self.label(s, q.x, mid + u * 0.015, u * 0.036, 600, Align::Left, self.look.muted, 1.0),
             Part::Style(i) => self.card(q, Style::ALL[i], u),
@@ -478,7 +540,7 @@ impl Player {
     /// Light running around the edges of the screen, as on the PC.
     pub(super) fn edge_light(&mut self) {
         let (w, h) = self.size;
-        let t = self.shell.sheet.time();
+        let (t, level) = self.light;
         let unit = w.min(h) / 1080.0;
         let core = (1.0 + self.cfg.thickness * 9.0) * unit;
         let deep = core + (20.0 + self.cfg.glow * 130.0) * unit;
@@ -486,8 +548,7 @@ impl Player {
         let around = 2.0 * (w + h);
         let pal = self.palette;
         let at = |d: f32| {
-            // The loudness is not known here.
-            let (mix, on) = edge_light(edge, d / around, t, 0.5);
+            let (mix, on) = edge_light(edge, d / around, t, level);
             (pal.glow_a.mix(pal.glow_b, mix), on)
         };
         // Colours are given from the left or the top; the way around is clockwise.
@@ -637,6 +698,46 @@ mod tests {
         assert_eq!(p.tap(x, y), Tap::Full);
         p.tap(w / 2.0, 5.0);
         assert!(!p.shell.settings);
+    }
+
+    #[test]
+    fn a_newer_version_is_offered_at_the_top() {
+        for (w, h) in SCREENS {
+            let mut p = open(w, h);
+            assert!(parts(&p.room()).0.iter().all(|(_, x)| *x != Part::News));
+            for (state, says) in [(State::Downloading(0.42), "Downloading… 42%"), (State::Installing, "Install the update")] {
+                *p.update.lock().unwrap() = state;
+                p.sheet_scroll(-1e6);
+                p.shell.drawer = crate::drop::Spring::at(1.0);
+                p.frame(w, h, 0.0, false);
+                assert!(p.p.texts.iter().any(|t| t == says));
+            }
+            // Touching it asks Android again.
+            let (x, y) = find(&mut p, Part::News);
+            p.tap(x, y);
+            assert!(crate::package::take().unwrap().ends_with("nightrust-update.apk"));
+            p.update_refused("No room".into());
+            p.sheet_scroll(1e6);
+            p.frame(w, h, 0.0, false);
+            assert!(p.p.texts.iter().any(|t| t == "No room"));
+            assert!(parts(&p.room()).0.iter().all(|(_, x)| *x != Part::News));
+        }
+    }
+
+    #[test]
+    fn the_light_moves_with_the_words() {
+        let mut p = player();
+        p.song = Some(Song::from_lrc("[00:01.00]one two three\n[00:05.00]four").unwrap());
+        p.follow_words(0.95, true);
+        assert!((p.light.1 - 0.5).abs() < 0.01);
+        p.follow_words(1.05, true);
+        assert!(p.light.1 > 0.9);
+        let mut p = player();
+        p.song = Some(Song::from_lrc("[00:01.00]one two three\n[00:05.00]four").unwrap());
+        p.cfg.pulse = false;
+        p.follow_words(0.95, true);
+        p.follow_words(1.05, true);
+        assert!((p.light.1 - 0.5).abs() < 0.01);
     }
 
     #[test]

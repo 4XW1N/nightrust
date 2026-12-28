@@ -1,0 +1,88 @@
+//! The menu of a song: add it to the queue or to a library, or go to its artist. The Windows app
+//! opens it with the right mouse button, the phone with a long press; each draws it its own way.
+use crate::config::Service;
+use crate::music::{Item, Load, Player};
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Act {
+    Queue,
+    /// Shows the libraries to choose from.
+    Choose,
+    /// Into this library; one without an address is Liked Songs.
+    Save(Item),
+    Artist,
+}
+
+pub struct Menu {
+    pub song: Item,
+    /// Where it was asked for.
+    pub x: f32,
+    pub y: f32,
+    pub scroll: f32,
+    choosing: bool,
+}
+
+impl Menu {
+    pub fn new(song: Item, x: f32, y: f32) -> Menu {
+        Menu { song, x, y, scroll: 0.0, choosing: false }
+    }
+    /// The lines of the menu. Those without an action only say something.
+    pub fn rows(&self, m: &Player) -> Vec<(String, Option<Act>)> {
+        let liked = Act::Save(Item { title: "Liked Songs".into(), ..Item::default() });
+        if !self.choosing {
+            let save = match m.service {
+                Service::Spotify => ("Add to Liked Songs".into(), Some(liked)),
+                _ => ("Add to a library".into(), Some(Act::Choose)),
+            };
+            return vec![("Add to queue".into(), Some(Act::Queue)), save, ("Go to artist".into(), Some(Act::Artist))];
+        }
+        let mut rows = vec![("Liked Songs".into(), Some(liked))];
+        match m.choice.as_ref().map(|c| (&c.load, &c.lists)) {
+            Some((Load::Waiting, _)) => rows.push(("Loading your libraries…".into(), None)),
+            Some((Load::Failed(why), _)) => rows.push((why.clone(), None)),
+            Some((Load::Done, lists)) => rows.extend(lists.iter().map(|l| (l.title.clone(), Some(Act::Save(l.clone()))))),
+            None => {}
+        }
+        rows
+    }
+    /// Does what was chosen. Says whether the menu stays open.
+    pub fn act(&mut self, act: Act, m: &mut Player) -> bool {
+        match act {
+            Act::Queue => m.add(self.song.clone()),
+            Act::Choose => {
+                m.choose(&self.song);
+                (self.choosing, self.scroll) = (true, 0.0);
+                return true;
+            }
+            Act::Save(to) => m.save(&self.song, &to),
+            Act::Artist => m.open_artist(&self.song),
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn libraries_are_offered_once_they_are_known() {
+        let mut m = Player::new(1.0);
+        let mut menu = Menu::new(Item { id: "a".into(), title: "A".into(), ..Item::default() }, 0.0, 0.0);
+        assert_eq!(menu.rows(&m).len(), 3);
+        assert!(menu.act(Act::Choose, &mut m));
+        assert!(menu.rows(&m)[1].1.is_none());
+        m.receive(r#"{"type":"ready","signed_in":true}"#);
+        let n = m.take_messages().iter().find(|m| m["what"] == "libraries").unwrap()["n"].clone();
+        m.receive(&format!(r#"{{"type":"page","n":{n},"page":{{"shelves":[{{"items":[{{"list":"PL1","title":"Night"}}]}}]}}}}"#));
+        let (name, act) = menu.rows(&m)[1].clone();
+        assert_eq!(name, "Night");
+        assert!(!menu.act(act.unwrap(), &mut m));
+        assert!(m.take_messages().iter().any(|m| m["what"] == "save" && m["arg"] == "a PL1"));
+    }
+    #[test]
+    fn spotify_saves_to_liked_songs_directly() {
+        let menu = Menu::new(Item::default(), 0.0, 0.0);
+        assert!(matches!(&menu.rows(&Player::of(Service::Spotify, 1.0))[1].1, Some(Act::Save(l)) if l.list.is_empty()));
+    }
+}

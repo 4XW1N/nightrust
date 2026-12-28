@@ -28,6 +28,10 @@ final class Native {
     static native void heard(String json);
     /** "reload", or JavaScript for the page, or nothing. */
     static native String script();
+    /** Path of an update to install, or a line to show, or nothing. */
+    static native String update();
+    /** The update was not installed; without a reason if the user said no. */
+    static native void refused(String why);
     static native void stopped();
     static native int wanted();
     static native boolean hasSong();
@@ -49,6 +53,7 @@ final class Native {
     static native void setSigning(boolean on);
     /** True if the touch only stopped a moving list. */
     static native boolean press(float x, float y);
+    static native boolean hold(float x, float y);
     static native boolean drag(float x, float y);
     /** What to do next, as from `tap`. NaN when Android took the touch away. */
     static native float[] release(float vx, float vy);

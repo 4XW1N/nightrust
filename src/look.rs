@@ -51,7 +51,28 @@ pub fn edge_light(edge: Edge, u: f32, t: f32, level: f32) -> (f32, f32) {
             ((b + 0.001) / (a + b + 0.002), (a + b) * 0.7)
         }
     };
-    (mix.clamp(0.0, 1.0), (on * (0.55 + 0.6 * level)).clamp(0.0, 1.0))
+    (mix.clamp(0.0, 1.0), (on * (0.35 + level)).clamp(0.0, 1.0))
+}
+
+/// Moves the edge light with the music: brighter and quicker on every beat.
+#[derive(Default)]
+pub struct Pulse {
+    time: f32,
+    kick: f32,
+    /// Eased loudness, away from the usual half.
+    swing: f32,
+}
+impl Pulse {
+    /// `loud` is the loudness, 0..1, if it is known, and `beat` the strength of a beat that came since the
+    /// last call. Gives the time and level for `edge_light`.
+    pub fn step(&mut self, dt: f32, loud: Option<f32>, beat: f32) -> (f32, f32) {
+        let dt = dt.clamp(0.0, 0.1);
+        self.kick = (self.kick * (-dt * 5.0).exp()).max(beat.clamp(0.0, 1.0));
+        let goal = loud.map_or(0.0, |l| l.clamp(0.0, 1.0) * 0.5 - 0.35);
+        self.swing += (goal - self.swing) * (dt * 10.0).min(1.0);
+        self.time += dt * (1.0 + 2.5 * self.kick);
+        (self.time, (0.5 + self.swing + 0.5 * self.kick).clamp(0.0, 1.0))
+    }
 }
 
 #[allow(dead_code)] // Each app uses most of them.
@@ -191,6 +212,28 @@ fn tone(hue: f32, chroma: f32, light: f32) -> Rgb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beats_brighten_and_hurry_the_light() {
+        let mut p = Pulse::default();
+        for _ in 0..200 {
+            p.step(0.016, None, 0.0);
+        }
+        let (t, calm) = p.step(0.016, None, 0.0);
+        // Without sound to follow it is the steady light of the previews.
+        assert!((calm - 0.5).abs() < 0.001);
+        let (hurried, bright) = p.step(0.016, None, 1.0);
+        assert!(bright > 0.95 && hurried - t > 0.05);
+        for _ in 0..120 {
+            p.step(0.016, None, 0.0);
+        }
+        assert!(p.step(0.016, None, 0.0).1 < 0.51);
+        let mut quiet = Pulse::default();
+        for _ in 0..200 {
+            quiet.step(0.016, Some(0.0), 0.0);
+        }
+        assert!(quiet.step(0.016, Some(0.0), 0.0).1 < 0.2);
+    }
 
     #[test]
     fn every_edge_light_moves_without_a_seam() {

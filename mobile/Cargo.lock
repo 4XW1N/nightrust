@@ -561,11 +561,12 @@ dependencies = [
 
 [[package]]
 name = "nightrust-mobile"
-version = "3.0.1"
+version = "3.1.0"
 dependencies = [
  "icu_segmenter",
  "image",
  "jni",
+ "ring",
  "serde",
  "serde_json",
  "serde_yaml_ng",

@@ -10,7 +10,10 @@ use windows::core::Result;
 use windows_numerics::Matrix3x2;
 
 pub const W: f32 = 900.0;
-pub const H: f32 = 560.0;
+pub const H: f32 = 590.0;
+/// The middles of the memory limit's two buttons.
+const LESS: f32 = W / 2.0 - 10.0;
+const MORE: f32 = W / 2.0 + 100.0;
 const TITLE: &str = "Segoe UI Variable Display";
 const UI: &str = "Segoe UI Variable Text";
 const MOON: (f32, f32) = (W / 2.0, 178.0);
@@ -55,6 +58,8 @@ pub enum Hit {
     Close,
     Shortcut,
     Folder,
+    Less,
+    More,
 }
 
 /// Everything on screen follows from this.
@@ -64,6 +69,8 @@ pub struct Show {
     pub t: f32,
     pub progress: f32,
     pub shortcut: bool,
+    /// The most memory NightRust may use, in MB.
+    pub memory: u32,
     pub folder: PathBuf,
     /// The folder last picked cannot be used.
     pub refused: bool,
@@ -76,16 +83,22 @@ pub struct Show {
     pub mouse: (f32, f32),
     travel: f32,
     speed: f32,
-    hover: [f32; 4],
+    hover: [f32; 6],
     knob: f32,
 }
 
 impl Show {
+    /// The memory limit one step up or down.
+    pub fn memory_after(&self, more: bool) -> u32 {
+        let m = if more { self.memory + 50 } else { self.memory.saturating_sub(50) };
+        m.clamp(crate::config::LEAST_MEMORY, self.memory.max(2000))
+    }
+
     pub fn new(update: bool, shortcut: bool, webview2: bool, preview: bool, still: bool) -> Show {
         let knob = shortcut as u8 as f32;
         let mouse = (-1.0, -1.0);
         let phase = Phase::Welcome;
-        Show { phase, age: 0.0, t: 0.0, progress: 0.0, shortcut, folder: crate::install::usual_folder(), refused: false, update, webview2, preview, still, mouse, travel: 0.0, speed: 0.02, hover: [0.0; 4], knob }
+        Show { phase, age: 0.0, t: 0.0, progress: 0.0, shortcut, memory: crate::install::memory(), folder: crate::install::usual_folder(), refused: false, update, webview2, preview, still, mouse, travel: 0.0, speed: 0.02, hover: [0.0; 6], knob }
     }
 
     pub fn go(&mut self, phase: Phase) {
@@ -104,9 +117,11 @@ impl Show {
             Phase::Installing => vec![],
             Phase::Welcome => {
                 let mut v = vec![close, (Hit::Main, mid(200.0)), (Hit::Shortcut, rect(W / 2.0 - 120.0, 482.0, 240.0, 30.0))];
+                v.push((Hit::Less, rect(LESS - 15.0, 512.0, 30.0, 30.0)));
+                v.push((Hit::More, rect(MORE - 15.0, 512.0, 30.0, 30.0)));
                 // An update has to go where NightRust already is.
                 if !self.update {
-                    v.push((Hit::Folder, rect(W / 2.0 - 230.0, 514.0, 460.0, 30.0)));
+                    v.push((Hit::Folder, rect(W / 2.0 - 230.0, 544.0, 460.0, 30.0)));
                 }
                 v
             }
@@ -122,7 +137,7 @@ impl Show {
         self.t += dt;
         self.age += dt;
         let over = self.at(self.mouse.0, self.mouse.1);
-        for (h, hit) in self.hover.iter_mut().zip([Hit::Main, Hit::Close, Hit::Shortcut, Hit::Folder]) {
+        for (h, hit) in self.hover.iter_mut().zip([Hit::Main, Hit::Close, Hit::Shortcut, Hit::Folder, Hit::Less, Hit::More]) {
             *h += ((over == Some(hit)) as u8 as f32 - *h) * (dt * 14.0).min(1.0);
         }
         self.knob += (self.shortcut as u8 as f32 - self.knob) * (dt * 16.0).min(1.0);
@@ -385,6 +400,18 @@ fn welcome(p: &mut Pen, s: &Show, age: f32, out: f32) {
     p.fill(rect(tx, ty, 34.0, 18.0), 9.0, Rgb(0.17, 0.16, 0.16).mix(PAL.accent, s.knob), a);
     p.circle(tx + 9.0 + 16.0 * s.knob, ty + 9.0, 6.5, GREY.mix(Rgb::WHITE, s.knob), a);
 
+    let a = smooth((age - 2.38) / 0.5) * (1.0 - out);
+    p.text("Memory limit", LESS - 24.0, 517.0, 14.0, 400, Align::Right, GREY.mix(SOFT, 0.4), a);
+    p.text(&format!("{} MB", s.memory), (LESS + MORE) / 2.0, 517.0, 14.0, 600, Align::Center, SOFT, a);
+    for (x, more, h) in [(LESS, false, s.hover[4]), (MORE, true, s.hover[5])] {
+        let a = if s.memory == s.memory_after(more) { a * 0.35 } else { a };
+        p.circle(x, 527.0, 11.0, Rgb(0.17, 0.16, 0.16).mix(PAL.accent, 0.6 * h), a);
+        p.fill(rect(x - 4.5, 526.2, 9.0, 1.6), 0.8, SOFT, a);
+        if more {
+            p.fill(rect(x - 0.8, 522.5, 1.6, 9.0), 0.8, SOFT, a);
+        }
+    }
+
     let a = smooth((age - 2.45) / 0.5) * (1.0 - out);
     let mut wide = |s: &str, weight| p.p.text_width(s, UI, 13.0 * k, weight) / k;
     let (note, link) = match (s.update, s.refused) {
@@ -397,9 +424,9 @@ fn welcome(p: &mut Pen, s: &Show, age: f32, out: f32) {
     let pw = wide(&path, 400);
     let x = (W - nw - pw - lw) / 2.0;
     let h = s.hover[3];
-    p.text(note, x, 520.0, 13.0, 400, Align::Left, if s.refused { PAL.lyric } else { GREY }, a);
-    p.text(&path, x + nw, 520.0, 13.0, 400, Align::Left, SOFT, a);
-    p.text(link, x + nw + pw + 12.0, 520.0, 13.0, 600, Align::Left, PAL.lyric.mix(Rgb::WHITE, 0.5 * h), a);
+    p.text(note, x, 550.0, 13.0, 400, Align::Left, if s.refused { PAL.lyric } else { GREY }, a);
+    p.text(&path, x + nw, 550.0, 13.0, 400, Align::Left, SOFT, a);
+    p.text(link, x + nw + pw + 12.0, 550.0, 13.0, 600, Align::Left, PAL.lyric.mix(Rgb::WHITE, 0.5 * h), a);
 }
 
 /// Leaves out the middle of a path that is too long, keeping the drive and the end.

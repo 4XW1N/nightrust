@@ -1,7 +1,7 @@
 //! `nightrust --shot <what> <seconds> <out.bmp> [lyricsfile.json [style]]`: renders one frame without
 //! opening a window. `what` is a style name, `night`, `desktop`, `player:<image>`, `panel` or
 //! `library:<items.json>`, whose songs and lists are shown as a search with the first song playing;
-//! `library:<items.json>#<pixels>` scrolls down first. NIGHTRUST_DESIGN and NIGHTRUST_EDGE choose
+//! `library:<items.json>#<pixels>` scrolls down first. NIGHTRUST_MENU opens a song's menu there. NIGHTRUST_SPOTIFY chooses Spotify. NIGHTRUST_DESIGN and NIGHTRUST_EDGE choose
 //! the look and the edge light by name.
 use crate::config::{Config, Design, Edge, Palette, Rgb, Style};
 use crate::look::Look;
@@ -29,6 +29,9 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let mut p = Painter::new()?;
     let mut cfg = Config::default();
     let named = |key: &str| std::env::var(key).unwrap_or_default();
+    if !named("NIGHTRUST_SPOTIFY").is_empty() {
+        (cfg.service, cfg.spotify_built_in) = (crate::config::Service::Spotify, true);
+    }
     if let Some(d) = Design::ALL.into_iter().find(|d| d.name().eq_ignore_ascii_case(&named("NIGHTRUST_DESIGN"))) {
         cfg.design = d;
     }
@@ -37,7 +40,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     }
     let pal = cfg.palette();
     let k = 1.5;
-    let (w, h) = if what == "panel" { (panel::W * k, 1700.0 * k) } else if what.starts_with("library:") { (1200.0 * k, 760.0 * k) } else { (1920.0, 1080.0) };
+    let (w, h) = if what == "panel" { (panel::W * k, 1720.0 * k) } else if what.starts_with("library:") { (1200.0 * k, 760.0 * k) } else { (1920.0, 1080.0) };
     let target = p.offscreen(w as u32, h as u32)?;
     let night = View {
         cx: w / 2.0, cy: h * scene::NIGHT_LYRICS, w, h: h * 0.8, size: h * 0.085, alpha: 1.0, icons: true, shadow: false,
@@ -129,7 +132,8 @@ fn library(
     l.sung = sung(&song.lines);
     (l.input.x, l.input.y) = (400.0, 184.0);
     // Covers arrive while drawing.
-    for _ in 0..40 {
+    for n in 0..40 {
+        l.input.menu = n == 25 && std::env::var_os("NIGHTRUST_MENU").is_some();
         // The first drawing does not know the page's length yet and would undo this.
         m.page_mut().scroll = scroll;
         thumbs.arrive(p);

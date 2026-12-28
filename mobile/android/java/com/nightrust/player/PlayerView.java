@@ -49,7 +49,7 @@ class PlayerView extends View implements SensorEventListener {
     private final Path path = new Path();
     private final ArrayList<String> texts = new ArrayList<>();
     private final HashMap<Integer, Bitmap> pictures = new HashMap<>();
-    private final LruCache<String, Mask> masks = new LruCache<String, Mask>(40 << 20) {
+    private final LruCache<String, Mask> masks = new LruCache<String, Mask>(20 << 20) {
         @Override protected int sizeOf(String key, Mask m) { return m.picture.getByteCount() + 200; }
     };
     private final Glass glass;
@@ -103,6 +103,12 @@ class PlayerView extends View implements SensorEventListener {
     }
 
     private final Runnable again = this::invalidate;
+
+    /** Lets go of everything that can be made again, for when nobody is looking. */
+    void forget() {
+        masks.evictAll();
+        pictures.clear();
+    }
 
     // ---- the lean of the phone, for the reflections ----
 
@@ -534,17 +540,27 @@ class PlayerView extends View implements SensorEventListener {
                 downX = e.getX();
                 downY = e.getY();
                 moved = false;
+                held = false;
                 stopped = Native.press(downX, downY);
+                removeCallbacks(hold);
+                if (!stopped) postDelayed(hold, ViewConfiguration.getLongPressTimeout());
                 if (speed != null) speed.recycle();
                 speed = VelocityTracker.obtain();
                 speed.addMovement(e);
                 break;
             case MotionEvent.ACTION_MOVE:
+                if (held) break;
                 if (speed != null) speed.addMovement(e);
                 if (!moved) moved = Math.hypot(e.getX() - downX, e.getY() - downY) > ViewConfiguration.get(getContext()).getScaledTouchSlop();
+                if (moved) removeCallbacks(hold);
                 if (moved && Native.drag(e.getX(), e.getY())) dragged = true;
                 break;
             case MotionEvent.ACTION_UP: {
+                // This finger opened a menu and chooses nothing in it.
+                if (held) {
+                    rest();
+                    break;
+                }
                 float vx = 0, vy = 0;
                 // A quick swipe can end far from the last movement that was reported.
                 if (!moved) moved = Math.hypot(e.getX() - downX, e.getY() - downY) > ViewConfiguration.get(getContext()).getScaledTouchSlop();
@@ -576,14 +592,25 @@ class PlayerView extends View implements SensorEventListener {
         return true;
     }
 
+    /// The finger stayed in one place: on a song that opens its menu.
+    private void rested() {
+        if (moved || !Native.hold(downX, downY)) return;
+        held = true;
+        Native.release(Float.NaN, Float.NaN);
+        performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
+        invalidate();
+    }
+    private final Runnable hold = this::rested;
+
     private void rest() {
+        removeCallbacks(hold);
         dragged = false;
         if (speed != null) speed.recycle();
         speed = null;
     }
 
     private VelocityTracker speed;
-    private boolean moved, dragged, stopped;
+    private boolean moved, dragged, stopped, held;
     private float downX, downY;
 
     @Override public boolean performClick() { return super.performClick(); }

@@ -50,7 +50,8 @@ function credits(runs) {
   const parts = runs.map(r => r.text).join('').split(' • ').map(s => s.trim()).filter(Boolean);
   const plain = parts.filter(s => !isTime(s) && !['Song', 'Video'].includes(s) && !/ (plays|views)$/.test(s));
   const time = parts.find(isTime);
-  return {artist: linked('ARTIST').join(', ') || linked('USER_CHANNEL').join(', ') || plain[0] || '', album: linked('ALBUM')[0] ?? '', duration: time ? seconds(time) : 0};
+  const by = runs.map(r => r.navigationEndpoint?.browseEndpoint).find(b => /ARTIST|USER_CHANNEL/.test(pageType(b)))?.browseId ?? '';
+  return {by, artist: linked('ARTIST').join(', ') || linked('USER_CHANNEL').join(', ') || plain[0] || '', album: linked('ALBUM')[0] ?? '', duration: time ? seconds(time) : 0};
 }
 function row(m) {
   const columns = (m.flexColumns ?? []).map(c => c.musicResponsiveListItemFlexColumnRenderer?.text);
@@ -124,6 +125,15 @@ async function page(id, extra) {
   }
   return out;
 }
+const similar = async id => items(await api('next', {videoId: id, playlistId: 'RDAMVM' + id, isAudioOnly: true}));
+function options(o, out = []) {
+  if (!o || typeof o !== 'object') return out;
+  const p = o.playlistAddToOptionRenderer;
+  if (p) { out.push({list: p.playlistId, title: text(p.title)}); return out; }
+  for (const v of Object.values(o)) options(v, out);
+  return out;
+}
+const member = () => { if (!secret()) throw new Error('Sign in to YouTube Music to add songs to libraries'); };
 const wanted = {
   home: () => page('FEmusic_home', 2),
   library: async () => {
@@ -144,7 +154,24 @@ const wanted = {
       {title: 'Artists and albums', items: best.filter(i => !isList(i))},
     ].filter(s => s.items.length)};
   },
-  radio: async id => ({shelves: [{title: '', items: items(await api('next', {videoId: id, playlistId: 'RDAMVM' + id, isAudioOnly: true}))}]}),
+  radio: async id => ({shelves: [{title: '', items: await similar(id)}]}),
+  artist: async id => {
+    const by = (await similar(id)).find(i => i.id === id)?.by;
+    if (!by) throw new Error('This song has no artist page');
+    return page(by, 4);
+  },
+  libraries: async id => {
+    member();
+    return {shelves: [{title: '', items: options(await api('playlist/get_add_to_playlist', {videoIds: [id]})).filter(l => l.list && l.title && l.list !== 'LM')}]};
+  },
+  save: async arg => {
+    member();
+    const [id, list] = arg.split(' ');
+    if (!list) { await api('like/like', {target: {videoId: id}}); return {}; }
+    const r = await api('browse/edit_playlist', {playlistId: list, actions: [{action: 'ACTION_ADD_VIDEO', addedVideoId: id}]});
+    if (r.status !== 'STATUS_SUCCEEDED') throw new Error('YouTube Music did not add the song. It may be there already.');
+    return {};
+  },
 };
 
 let player, volume = 100;

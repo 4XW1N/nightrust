@@ -44,8 +44,9 @@
     if (!id) return null;
     const words = a ? [...a.querySelectorAll('[data-encore-id="text"]')].map(text).filter(Boolean) : [];
     const artists = [...e.querySelectorAll('a[href]')].filter(x => path(x).startsWith('/artist/')).map(text).filter(Boolean);
+    const by = [...e.querySelectorAll('a[href]')].map(path).find(p => p.startsWith('/artist/')) ?? '';
     return {
-      id, title: e.getAttribute('aria-label') || words[0] || text(a), artist: [...new Set(artists)].join(', ') || words[1]?.replaceAll(' | ', ', ') || page.artist || '',
+      by, id, title: e.getAttribute('aria-label') || words[0] || text(a), artist: [...new Set(artists)].join(', ') || words[1]?.replaceAll(' | ', ', ') || page.artist || '',
       album: page.album || '', duration: 0, art: image(e) || page.art || '',
     };
   };
@@ -117,6 +118,24 @@
         { title: 'Artists and albums', items: [...artists.slice(0, 6), ...albums.slice(0, 14)] },
       ].filter(s => s.items.length) };
     },
+    artist: async id => {
+      await go(`/track/${id}`, () => by('track-view'));
+      const a = await until(() => [...main().querySelectorAll('a[href]')].find(a => path(a).startsWith('/artist/')), 4000);
+      if (!a) throw new Error('This song has no artist page');
+      return wanted.list(path(a));
+    },
+    save: async id => {
+      if (!signedIn()) throw new Error('Sign in to Spotify to add songs to Liked Songs');
+      await go(`/track/${id}`, () => by('track-view'));
+      const button = () => by('add-button', main());
+      const b = await until(button, 4000);
+      if (!b) throw new Error("Spotify's page has no button to add this song");
+      // On a song already there, the button opens a menu instead.
+      if (b.getAttribute('aria-checked') === 'true') return {};
+      b.click();
+      if (!await until(() => button()?.getAttribute('aria-checked') === 'true', 5000)) throw new Error('Spotify did not add the song');
+      return {};
+    },
     radio: async id => {
       await go(`/track/${id}`, () => by('track-view', main()));
       await until(() => by('track-row', main()) || by('track-internal-link-recommender', main()), 3000);
@@ -154,18 +173,23 @@
     const mine = now = { id: m.id, title: null, label: null };
     const b = await go(`/track/${m.id}`, () => by('track-view') && by('play-button', by('entity-play-button') ?? main()));
     if (now !== mine || !m.play) return;
+    if (mine.off) { now = null; return; }
     if (!signedIn()) return send({ type: 'error', code: 1000 });
     mine.title = text(main().querySelector('h1'));
     const was = label(), before = length(), stopped = paused(), same = !!mine.title && showing()[0] === mine.title && (latest ?? m.id) === m.id;
     // For the song already there, Spotify's button would pause it.
     if (!same || stopped) b.click();
+    mine.clicked = true;
     // Between two songs the bar is empty for a moment, and the old song sounds until the new one is there.
     const ours = () => sounding() && !paused() && !advert() && !!label() && (same || label() !== was || (length() > 0 && length() !== before) || (stopped && showing()[0] === mine.title));
     const began = await until(() => now !== mine || ours(), 15000);
     if (now !== mine) return;
+    if (mine.off && !advert()) { now = null; if (!paused()) toggle(); return; }
     if (!began && !advert()) { now = null; return send({ type: 'error', code: 1001 }); }
     if (!began && !await until(() => now !== mine || ours(), 180000)) { now = null; return send({ type: 'error', code: 1001 }); }
     if (now !== mine) return;
+    if (mine.off) { now = null; if (!paused()) toggle(); return; }
+    mine.clicked = false;
     mine.label = label();
     latest = m.id;
     if (m.at > 1 || same) sound.currentTime = m.at > 1 ? m.at : 0;
@@ -214,7 +238,11 @@
         waiting.unshift(m); next(); break;
       case 'get': waiting.push(m); next(); break;
       case 'play': if (paused()) toggle(); break;
-      case 'pause': if (!paused()) toggle(); break;
+      case 'pause':
+        // A song still on its way is given up; Play asks for it again.
+        for (let i = waiting.length; i--;) if (waiting[i].do === 'load') waiting.splice(i, 1);
+        if (now && now.label === null) now.off = true;
+        if (!paused() && !(now?.clicked && !advert())) toggle(); break;
       case 'seek': if (length()) sound.currentTime = Math.min(m.at, length() - 0.5); break;
       case 'volume': volume = m.to; if (sound) sound.volume = volume / 100; break;
     }

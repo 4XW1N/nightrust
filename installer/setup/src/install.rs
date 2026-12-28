@@ -114,17 +114,46 @@ fn share(log: &str) -> f32 {
     log.matches("Dest filename:").count() as f32 / total.max(1) as f32
 }
 
-pub fn start(desktop: bool, folder: PathBuf) -> Arc<Mutex<Work>> {
+/// The memory limit in use, or the usual one.
+pub fn memory() -> u32 {
+    let saved = std::fs::read_to_string(crate::config::data_dir().join("config.json")).ok();
+    let saved = saved.and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()?.get("memory_limit")?.as_u64());
+    saved.map_or(crate::config::LEAST_MEMORY, |m| (m.min(1 << 20) as u32).max(crate::config::LEAST_MEMORY))
+}
+
+/// The settings with another memory limit and everything else as it was. None if they cannot be read.
+fn with_memory(settings: &str, mb: u32) -> Option<String> {
+    let mut all: serde_json::Map<String, serde_json::Value> = serde_json::from_str(settings).ok()?;
+    all.insert("memory_limit".into(), mb.into());
+    serde_json::to_string_pretty(&all).ok()
+}
+
+fn save_memory(mb: u32) -> std::io::Result<()> {
+    let dir = crate::config::data_dir();
+    let path = dir.join("config.json");
+    let old = match std::fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "{}".into(),
+        other => other?,
+    };
+    // Settings broken by hand are left for NightRust, which keeps a copy of them.
+    let Some(new) = with_memory(&old, mb) else { return Ok(()) };
+    std::fs::create_dir_all(&dir)?;
+    let fresh = path.with_extension("json.new");
+    std::fs::write(&fresh, new)?;
+    std::fs::rename(&fresh, &path)
+}
+
+pub fn start(desktop: bool, folder: PathBuf, memory: u32) -> Arc<Mutex<Work>> {
     let work = Arc::new(Mutex::new(Work::default()));
     let w = work.clone();
     std::thread::spawn(move || {
-        let r = run(desktop, &folder, &w);
+        let r = run(desktop, &folder, memory, &w);
         w.lock().unwrap().result = Some(r);
     });
     work
 }
 
-fn run(desktop: bool, folder: &Path, work: &Mutex<Work>) -> Result<(), [String; 2]> {
+fn run(desktop: bool, folder: &Path, memory: u32, work: &Mutex<Work>) -> Result<(), [String; 2]> {
     let fail = |e: std::io::Error| ["The installer could not start.".to_string(), e.to_string()];
     if !writable(folder) {
         return Err(["Windows does not allow installing in this folder:".into(), folder.display().to_string()]);
@@ -148,7 +177,8 @@ fn run(desktop: bool, folder: &Path, work: &Mutex<Work>) -> Result<(), [String; 
         std::thread::sleep(Duration::from_millis(120));
     };
     if code == 0 {
-        return Ok(());
+        // The old copy is closed by now, so it cannot write over this.
+        return save_memory(memory).map_err(|e| ["NightRust is installed, but the memory limit was not saved:".into(), e.to_string()]);
     }
     u.keep = true;
     Err([format!("The installer stopped with code {code}. Details are in:"), log.display().to_string()])
@@ -170,6 +200,15 @@ mod tests {
         assert!(writable(&std::env::temp_dir().join("not there\\nightrust")));
         assert!(!writable(Path::new("C:\\Windows\\System32\\nightrust")));
         assert!(!writable(Path::new("?:\\nightrust")));
+    }
+
+    #[test]
+    fn only_the_memory_limit_changes() {
+        let new = with_memory(r#"{"volume":0.5,"memory_limit":400,"other":[1]}"#, 650).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&new).unwrap();
+        assert_eq!(v, serde_json::json!({"volume":0.5,"memory_limit":650,"other":[1]}));
+        assert!(with_memory("{}", 400).is_some());
+        assert!(with_memory("{broken", 400).is_none());
     }
 
     #[test]

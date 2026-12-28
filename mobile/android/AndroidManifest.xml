@@ -4,6 +4,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <queries>
         <package android:name="com.spotify.music" />
     </queries>
@@ -29,6 +30,9 @@
             android:name=".PlayService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+        <receiver
+            android:name=".Installer"
+            android:exported="false" />
         <!-- Being allowed to run this is what lets NightRust see Spotify. It reads no notifications. -->
         <service
             android:name=".Listener"

@@ -36,6 +36,17 @@ pub fn decode_to(bytes: &[u8], most: u32) -> Result<Cover, image::ImageError> {
 pub fn com_init() {}
 
 impl Cover {
+    /// Scaled down when it is larger.
+    pub fn at_most(self, most: u32) -> Cover {
+        if self.w.max(self.h) <= most {
+            return self;
+        }
+        let Some(img) = image::RgbaImage::from_raw(self.w, self.h, self.bgra) else { return Cover { w: 1, h: 1, bgra: vec![0, 0, 0, 255] } };
+        let img = image::DynamicImage::ImageRgba8(img).thumbnail(most, most).into_rgba8();
+        let (w, h) = img.dimensions();
+        Cover { w, h, bgra: img.into_raw() }
+    }
+
     /// Android's pixel format.
     pub fn argb(&self) -> Vec<i32> {
         self.bgra.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], 255])).collect()

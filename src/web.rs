@@ -115,10 +115,13 @@ fn start(hwnd: HWND, service: Service, block: bool, notify: Notify, tries: u32) 
     // Opening a song plays it, without a second click on Play. Videos are drawn as part of the page: in a
     // display plane of their own they can flash through the lyrics and glow drawn on top.
     let flags = match service {
-        // Media keys are answered by NightRust itself.
+        // Media keys are answered by NightRust itself. Nobody sees this page, so it does without fast
+        // drawing and fast scripts, which cost over 80 MB.
         Service::Spotify if BUILT_IN.get() => {
             "--autoplay-policy=no-user-gesture-required --disable-background-timer-throttling \
              --disable-renderer-backgrounding --disable-backgrounding-occluded-windows \
+             --renderer-process-limit=1 --in-process-gpu --disable-gpu --enable-low-end-device-mode \
+             --num-raster-threads=1 --js-flags=--max-old-space-size=160,--optimize-for-size,--lite-mode \
              --disable-features=BackForwardCache,SpareRendererForSitePerProcess,HardwareMediaKeyHandling"
         }
         Service::Spotify => {
@@ -230,6 +233,7 @@ fn set_up(controller: ICoreWebView2Controller, service: Service, block: bool, no
         }
         if BUILT_IN.get() {
             web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(SPOTIFY), None)?;
+            lighten(&web, block)?;
             listen(&web, |from| host(from).as_deref() == Some("open.spotify.com"), notify)?;
             VIEW.set(Some(View { controller, web }));
             load_page();
@@ -263,6 +267,54 @@ fn set_up(controller: ICoreWebView2Controller, service: Service, block: bool, no
             };
             if state == Blocker::Added { later(3000, home) } else { home() }
         });
+    }
+    Ok(())
+}
+
+/// Scripts Spotify's hidden page can play without.
+const EXTRAS: [&str; 6] = [
+    "https://www.googletagmanager.com/*", "https://www.google-analytics.com/*", "https://cdn.cookielaw.org/*",
+    "https://www.gstatic.com/cv/js/sender/*", "https://www.gstatic.com/cast/*", "https://www.gstatic.com/eureka/*",
+];
+
+/// Spotify's check for robots, which runs in a process of its own.
+const CHECK: [&str; 2] = ["https://www.google.com/recaptcha/*", "https://www.recaptcha.net/recaptcha/*"];
+
+/// Spotify's hidden page gets an empty picture for each cover, as NightRust loads those itself and
+/// the page would keep them all in memory. An empty one, because a refused one changes the address read
+/// from the page. Statistics, the cookie banner and casting come back empty too, and with `no_check` its
+/// check for robots is refused. Adverts are left alone, and so is its sign-in, which is seen.
+fn lighten(web: &ICoreWebView2, no_check: bool) -> Result<()> {
+    const EMPTY: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\0\0\0!\xf9\x04\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+    unsafe {
+        let env = web.cast::<ICoreWebView2_2>()?.Environment()?;
+        for f in ["https://*.scdn.co/*", "https://*.spotifycdn.com/*"] {
+            web.AddWebResourceRequestedFilter(&HSTRING::from(f), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE)?;
+        }
+        let check: &[&str] = if no_check { &CHECK } else { &[] };
+        for f in EXTRAS.iter().chain(check) {
+            web.AddWebResourceRequestedFilter(&HSTRING::from(*f), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT)?;
+        }
+        let mut token = 0;
+        web.add_WebResourceRequested(
+            &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args.filter(|_| !SIGNING_IN.get()) else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
+                args.ResourceContext(&mut kind)?;
+                let (body, headers) = if kind == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE {
+                    (EMPTY, w!("Content-Type: image/gif\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store"))
+                } else {
+                    (&b";"[..], w!("Content-Type: text/javascript\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store"))
+                };
+                let mut url = PWSTR::null();
+                args.Request()?.Uri(&mut url)?;
+                // Refused, so the page knows it is missing instead of waiting for it.
+                let (code, why) = if take_pwstr(url).contains("/recaptcha/") { (403, w!("Forbidden")) } else { (200, w!("OK")) };
+                let body = SHCreateMemStream(Some(body));
+                args.SetResponse(&env.CreateWebResourceResponse(body.as_ref(), code, why, headers)?)
+            })),
+            &mut token,
+        )?;
     }
     Ok(())
 }

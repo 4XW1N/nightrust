@@ -50,7 +50,7 @@ Lyrics come from [LRCLIB](https://lrclib.net), with [NetEase Cloud Music](https:
 
 1. Download the setup from the [latest release](https://github.com/4XW1N/nightrust/releases/latest) and open it.
 2. The file isn't signed, so Windows may show a warning. Choose **More info**, then **Run anyway**.
-3. Pick a folder if you want a different one, then press **Install**. No administrator rights needed.
+3. Pick a folder and a memory limit (400 MB or more) if you want different ones, then press **Install**. No administrator rights needed.
 
 You need 64-bit Windows 10 (1809 or later) or Windows 11. The player uses Microsoft Edge WebView2, which most PCs already have.
 

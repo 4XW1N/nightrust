@@ -1,6 +1,6 @@
 [package]
 name = "nightrust-mobile"
-version = "3.0.1"
+version = "3.1.0"
 edition = "2024"
 description = "Full-screen lyrics player for Android"
 
@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 icu_segmenter = { version = "2", default-features = false, features = ["compiled_data"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 jni = "0.21"
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"

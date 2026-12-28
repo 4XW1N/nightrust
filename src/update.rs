@@ -1,18 +1,16 @@
 //! Finds newer releases on GitHub and installs one when asked to.
-use crate::lyrics;
+use crate::{lyrics, package};
 use serde::Deserialize;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use windows::Win32::Security::Cryptography::*;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LATEST: &str = "https://api.github.com/repos/4XW1N/nightrust/releases/latest";
-/// Setups come from here and nowhere else.
+/// Updates come from here and nowhere else.
 const FILES: &str = "https://github.com/4XW1N/nightrust/releases/download/";
-/// Far larger than any setup so far.
+/// Far larger than any so far.
 const MOST: u64 = 200 << 20;
 
 #[derive(Clone, PartialEq, Debug)]
@@ -31,7 +29,7 @@ pub enum State {
     Available(Release),
     /// Share downloaded, 0..1.
     Downloading(f32),
-    /// The setup is running; NightRust has to make way for it.
+    /// The setup is running and NightRust has to make way for it, or Android is asking about it.
     Installing,
     Failed(String),
 }
@@ -72,11 +70,11 @@ fn newer(json: &str, current: &str) -> Result<Option<Release>, String> {
     let a = r
         .assets
         .into_iter()
-        .find(|a| a.name.starts_with("nightrust-setup-") && a.name.ends_with(".exe"))
-        .ok_or("The newest version has no setup file")?;
-    let sha256 = a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).ok_or("The setup file has no checksum")?;
+        .find(|a| a.name.starts_with(package::NAME.0) && a.name.ends_with(package::NAME.1))
+        .ok_or("The newest version is not out for this device yet")?;
+    let sha256 = a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).ok_or("The update has no checksum")?;
     if !a.browser_download_url.starts_with(FILES) || a.size > MOST {
-        return Err("The setup file is not where it should be".into());
+        return Err("The update is not where it should be".into());
     }
     let version = r.tag_name.trim_start_matches('v').to_string();
     Ok(Some(Release { version, sha256: sha256.to_lowercase(), url: a.browser_download_url, size: a.size }))
@@ -116,13 +114,7 @@ pub fn install(state: &Shared) {
     };
     let state = state.clone();
     std::thread::spawn(move || {
-        let done = download(&release, |k| *state.lock().unwrap() = State::Downloading(k)).and_then(|setup| {
-            // It closes the installed NightRust, replaces it and opens it again.
-            Command::new(setup)
-                .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/REOPEN=1"])
-                .spawn()
-                .map_err(|e| format!("The setup could not start: {e}"))
-        });
+        let done = download(&release, |k| *state.lock().unwrap() = State::Downloading(k)).and_then(|file| package::open(&file));
         *state.lock().unwrap() = match done {
             Ok(_) => State::Installing,
             Err(e) => State::Failed(e),
@@ -130,15 +122,15 @@ pub fn install(state: &Shared) {
     });
 }
 
-fn folder() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("nightrust").join("update")
+/// Where the downloaded update lies.
+pub fn file() -> PathBuf {
+    package::folder().join(format!("{}update{}", package::NAME.0, package::NAME.1))
 }
 
-/// Removes the setup left by the last update.
+/// Removes the file left by the last update.
 pub fn tidy() {
-    if let Ok(files) = std::fs::read_dir(folder()) {
-        for f in files.flatten().filter(|f| f.file_name().to_string_lossy().starts_with("nightrust-setup-")) {
+    if let Ok(files) = std::fs::read_dir(package::folder()) {
+        for f in files.flatten().filter(|f| f.file_name().to_string_lossy().starts_with(package::NAME.0)) {
             let _ = std::fs::remove_file(f.path());
         }
     }
@@ -168,19 +160,13 @@ fn download(r: &Release, progress: impl Fn(f32)) -> Result<PathBuf, String> {
         }
         progress(bytes.len() as f32 / r.size.max(1) as f32);
     }
-    if bytes.len() as u64 != r.size || sha256(&bytes).as_deref() != Some(&r.sha256) {
+    if bytes.len() as u64 != r.size || package::sha256(&bytes).as_deref() != Some(&r.sha256) {
         return Err("The download is damaged. Try again.".into());
     }
-    std::fs::create_dir_all(folder()).map_err(disk)?;
-    let path = folder().join("nightrust-setup-update.exe");
+    std::fs::create_dir_all(package::folder()).map_err(disk)?;
+    let path = file();
     std::fs::File::create(&path).and_then(|mut f| f.write_all(&bytes)).map_err(disk)?;
     Ok(path)
-}
-
-fn sha256(bytes: &[u8]) -> Option<String> {
-    let mut out = [0u8; 32];
-    unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes, &mut out) }.ok().ok()?;
-    Some(out.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 #[cfg(test)]
@@ -188,7 +174,8 @@ mod tests {
     use super::*;
 
     fn reply(tag: &str, url: &str, digest: &str) -> String {
-        format!(r#"{{"tag_name":"{tag}","assets":[{{"name":"nightrust-setup-9.exe","browser_download_url":"{url}","size":5,"digest":{digest}}}]}}"#)
+        let name = format!("{}9{}", package::NAME.0, package::NAME.1);
+        format!(r#"{{"tag_name":"{tag}","assets":[{{"name":"other.zip","browser_download_url":"","size":1,"digest":null}},{{"name":"{name}","browser_download_url":"{url}","size":5,"digest":{digest}}}]}}"#)
     }
 
     #[test]
@@ -209,6 +196,6 @@ mod tests {
 
     #[test]
     fn checksums() {
-        assert_eq!(sha256(b"abc").unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(package::sha256(b"abc").unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 }

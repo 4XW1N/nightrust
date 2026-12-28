@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 /// Pictures in lists, and the one for the full-screen player until a better cover is found.
 pub const SMALL: u32 = 226;
 pub const LARGE: u32 = 544;
-const KEPT: usize = 120;
+/// Bytes of pictures kept. What is on the screen always stays.
+const KEPT: usize = 14 << 20;
 /// Numbers of these pictures start here, clear of the player's covers.
 pub const FIRST: i32 = 1_000_000;
 
@@ -40,7 +41,7 @@ impl Thumbs {
                     let job = rx.lock().unwrap().recv();
                     let Ok((url, size)) = job else { return };
                     let bytes = agent.get(&url).call().and_then(|mut r| r.body_mut().read_to_vec()).ok();
-                    let cover = bytes.and_then(|b| media::decode_to(&b, size * 2).ok()).map(square);
+                    let cover = bytes.and_then(|b| media::decode_to(&b, size * 2).ok()).map(square).map(|c| c.at_most(size));
                     if send.send((url, cover)).is_err() {
                         return;
                     }
@@ -61,9 +62,12 @@ impl Thumbs {
                 self.kept.insert(url, Kept { id: self.next, cover, used: self.now });
             }
         }
-        while self.kept.len() > KEPT {
-            let Some(old) = self.kept.iter().min_by_key(|e| e.1.used).map(|e| e.0.clone()) else { break };
-            self.kept.remove(&old);
+        let mut held: usize = self.kept.values().map(|k| k.cover.bgra.len()).sum();
+        while held > KEPT {
+            // Those of the last frame are still being drawn.
+            let old = self.kept.iter().filter(|e| e.1.used + 1 < self.now).min_by_key(|e| e.1.used).map(|e| e.0.clone());
+            let Some(k) = old.and_then(|url| self.kept.remove(&url)) else { break };
+            held -= k.cover.bgra.len();
         }
     }
 
@@ -118,6 +122,25 @@ mod tests {
         let px: Vec<u8> = (0..2).flat_map(|_| [1u8, 2, 3, 4]).flat_map(|v| [v; 4]).collect();
         let s = square(Cover { w: 4, h: 2, bgra: px });
         assert_eq!((s.w, s.h, s.bgra[0], s.bgra[4]), (2, 2, 2, 3));
+    }
+
+    #[test]
+    fn pictures_are_limited_by_size_but_not_those_on_screen() {
+        let mut t = Thumbs::new();
+        let put = |t: &mut Thumbs, i: i32, used| {
+            let cover = Cover { w: 512, h: 512, bgra: vec![0; 1 << 20] };
+            t.kept.insert(i.to_string(), Kept { id: i, cover, used });
+        };
+        (0..20).for_each(|i| put(&mut t, i, i as u64));
+        t.now = 100;
+        t.arrive();
+        assert_eq!(t.kept.len(), 14);
+        assert!(!t.kept.contains_key("5") && t.kept.contains_key("6"));
+        let now = t.now;
+        (20..40).for_each(|i| put(&mut t, i, now));
+        t.arrive();
+        assert_eq!(t.kept.len(), 20);
+        assert!((20..40).all(|i| t.kept.contains_key(&i.to_string())));
     }
 
     #[test]
