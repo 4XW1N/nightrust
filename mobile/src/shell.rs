@@ -5,8 +5,10 @@ use super::sheet::Sheet;
 use super::{Access, Player, Tap, UI};
 use crate::config::{Rgb, Service};
 use crate::drop::Spring;
+use crate::look::MOON;
 use crate::music::Kind;
 use crate::painter::{Align, Icon, LINE_H, Rect, rect};
+use crate::reveal::{self, HANDOVER, TIME as INTRO};
 use crate::styles::smooth;
 use std::time::Instant;
 
@@ -17,9 +19,6 @@ const REVEAL: f32 = 0.25;
 const FLICK: f32 = 0.5;
 /// How much of the way a slow pull has to go for the same.
 const PULLED: f32 = 0.2;
-/// Seconds the opening takes, and from when on the halves can be touched.
-const INTRO: f32 = 1.75;
-const READY: f32 = 1.1;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Side {
@@ -65,8 +64,9 @@ pub struct Shell {
     pub settings: bool,
     pub(super) sheet: Sheet,
     last: Instant,
-    /// Seconds into the opening.
+    /// Seconds into the logo reveal, and whether this run of the app has had its one.
     intro: f32,
+    introduced: bool,
     /// On Spotify's side: its own app is used instead of the library here.
     pub app: bool,
     /// Room Android's bars take at the top and bottom.
@@ -74,11 +74,11 @@ pub struct Shell {
 }
 impl Shell {
     pub fn new() -> Shell {
-        Shell { side: None, top: Side::YouTubeMusic, grow: 0.0, reveal: 0.0, drawer: Spring::default(), pull: None, settings: false, sheet: Sheet::new(), last: Instant::now(), intro: INTRO, app: false, edges: (0.0, 0.0) }
+        Shell { side: None, top: Side::YouTubeMusic, grow: 0.0, reveal: 0.0, drawer: Spring::default(), pull: None, settings: false, sheet: Sheet::new(), last: Instant::now(), intro: INTRO, introduced: false, app: false, edges: (0.0, 0.0) }
     }
-    /// Plays the opening from its first moment.
-    pub fn introduce(&mut self) {
-        if self.side.is_none() {
+    /// Plays the logo reveal, the first time only: the app can be left and opened again while it runs.
+    fn introduce(&mut self) {
+        if !std::mem::replace(&mut self.introduced, true) && self.side.is_none() {
             (self.intro, self.last) = (0.0, Instant::now());
         }
     }
@@ -170,6 +170,13 @@ fn pop(x: f32) -> f32 {
 }
 
 impl Player {
+    /// The app was launched. The switch for movement in the settings counts here too.
+    pub fn introduce(&mut self) {
+        if self.cfg.animations {
+            self.shell.introduce();
+        }
+    }
+
     fn lines(&self) -> f32 {
         if self.access == Access::Denied { 4.0 } else { 2.0 }
     }
@@ -237,44 +244,20 @@ impl Player {
         self.label("NightRust", x + size * 1.3, y, size, 600, Align::Left, self.look.text, 1.0);
     }
 
-    /// Rings of light that spread from the moon.
-    fn rings(&mut self, w: f32, y: f32, u: f32, big: f32) {
-        for (from, a) in [(0.5, 0.6), (0.66, 0.3)] {
-            let k = self.shell.part(from, 0.85);
-            if k > 0.0 && k < 1.0 {
-                self.p.ring(w / 2.0, y, mix(big, u * 0.8, glide(k)), mix(u * 0.014, 1.0, k), self.look.moon, a * (1.0 - k));
-            }
+    /// The logo reveal. It ends where the name rests between the halves, as glass closes around it.
+    fn reveal(&mut self, w: f32, h: f32, big: f32, pill: f32) {
+        let t = self.shell.intro;
+        if t < HANDOVER {
+            return reveal::logo(&mut self.p, w / 2.0, h / 2.0, big, w.min(h) * 0.62, t, Rgb::WHITE);
         }
-    }
-
-    /// The moon rises, glass closes around it and stretches, and the name appears in it.
-    fn arrive(&mut self, w: f32, y: f32, u: f32, big: f32, pill: f32) {
-        let whole = (self.p.text_width("NightRust", UI, 1.0, 600) + 1.3) * big;
-        let (rise, land) = (self.shell.part(0.1, 0.6), smooth(self.shell.part(0.7, 0.5)));
-        let glass = smooth(self.shell.part(0.55, 0.3));
+        let k = reveal::handover(t);
+        let whole = (self.p.text_width("NightRust", UI, 1.0, 600) + reveal::GAP) * big;
         let ground = if self.look.you { self.look.card } else { Rgb::BLACK };
-        if glass > 0.0 {
-            let long = mix(pill, whole + 1.6 * big, land);
-            self.pane(rect((w - long) / 2.0, y - pill / 2.0, long, pill), pill / 2.0, ground, 0.45, glass);
-        }
-        if rise > 0.0 {
-            let up = 1.0 - glide(rise);
-            let x = mix(w / 2.0 - u * 0.2 * up, (w - whole + big) / 2.0, land);
-            let (my, r) = (y + u * 0.32 * up, mix(big * 0.8, big * 0.5, land) * pop(rise).max(0.0));
-            let a = smooth(rise * 2.0);
-            for k in [2.6, 2.0, 1.5] {
-                self.p.circle(x, my, r * k, self.look.moon, 0.05 * a * (1.0 - land));
-            }
-            self.p.icon(Icon::Moon, x, my, r, self.look.moon, a);
-        }
-        let left = (w - whole) / 2.0 + big * 1.3;
-        for (i, c) in "NightRust".char_indices() {
-            let k = glide(self.shell.part(0.86 + i as f32 * 0.045, 0.35));
-            if k > 0.0 {
-                let x = left + self.p.text_width(&"NightRust"[..i], UI, big, 600);
-                self.label(&c.to_string(), x - big * 0.4 * (1.0 - k), y, big, 600, Align::Left, self.look.text, k);
-            }
-        }
+        self.pane(rect((w - whole) / 2.0 - big * 0.8, (h - pill) / 2.0, whole + 1.6 * big, pill), pill / 2.0, ground, 0.45, k);
+        let rest = self.look;
+        (self.look.moon, self.look.text) = (blend(MOON, rest.moon, k), blend(Rgb::WHITE, rest.text, k));
+        self.brand((w - whole) / 2.0, h / 2.0, big);
+        self.look = rest;
     }
 
     pub(super) fn draw_shell(&mut self, w: f32, h: f32) -> bool {
@@ -291,7 +274,7 @@ impl Player {
         let other = top.other();
         if g < 1.0 {
             self.side(other, 0.0, w, h, &r, pill);
-            let seam = w * glide(self.shell.part(0.7, 0.7));
+            let seam = w * glide(self.shell.part(HANDOVER, 0.5));
             self.p.fill(rect((w - seam) / 2.0, half - 1.0, seam, 2.0), 0.0, self.look.line, 1.0);
         }
         // Once open, the page shows through the middle.
@@ -312,7 +295,6 @@ impl Player {
         if inside {
             moving |= self.draw_browse(&r, self.shell.reveal);
         } else {
-            self.rings(w, half, u, big);
             self.behind();
         }
         // The corner shows the other service, because a touch there switches to it.
@@ -326,7 +308,7 @@ impl Player {
         let x = mix(w / 2.0 - name * big / 2.0, u * 0.05, g);
         let y = mix(half, self.shell.edges.0 + u * 0.075, g);
         if self.shell.intro < INTRO {
-            self.arrive(w, half, u, big, pill);
+            self.reveal(w, h, big, pill);
             return true;
         }
         if g < 1.0 {
@@ -359,8 +341,8 @@ impl Player {
     fn side(&mut self, s: Side, g: f32, w: f32, h: f32, r: &Room, pill: f32) {
         let (half, u) = (h / 2.0, r.u);
         let (y0, y1) = if s == Side::YouTubeMusic { (self.shell.edges.0, half - pill / 2.0) } else { (half + pill / 2.0, h - self.shell.edges.1) };
-        // In the opening the halves come in from the top and the bottom.
-        let come = glide(self.shell.part(0.75, 0.8));
+        // After the logo reveal the halves come in from the top and the bottom.
+        let come = glide(self.shell.part(HANDOVER, 0.5));
         if g == 0.0 {
             self.p.fill(rect(0.0, if s == Side::YouTubeMusic { 0.0 } else { half }, w, half), 0.0, blend(Rgb::BLACK, self.half(s), come), 1.0);
         }
@@ -432,8 +414,8 @@ impl Player {
         let (w, h) = self.size;
         let r = room(w, h, self.shell.edges);
         if self.shell.side.is_none() {
-            // A touch before the halves are there only ends the opening.
-            if std::mem::replace(&mut self.shell.intro, INTRO) < READY {
+            // A touch during the logo reveal only ends it.
+            if std::mem::replace(&mut self.shell.intro, INTRO) < INTRO {
                 return Tap::Nothing;
             }
             let side = if y < h / 2.0 { Side::YouTubeMusic } else { Side::Spotify };
@@ -476,7 +458,7 @@ impl Player {
         let aim = |r: Rect, radius: f32| Some(Aim { r, radius, c: k.text });
         if self.shell.side.is_none() {
             let y0 = if y < h / 2.0 { 0.0 } else { h / 2.0 };
-            return aim(rect(0.0, y0, w, h / 2.0), 0.0).filter(|_| self.shell.intro >= READY);
+            return aim(rect(0.0, y0, w, h / 2.0), 0.0).filter(|_| self.shell.intro >= INTRO);
         }
         if !self.shell.grown() {
             return None;
@@ -606,27 +588,44 @@ mod tests {
     }
 
     #[test]
-    fn the_opening_plays_once_and_a_touch_ends_it() {
+    fn the_logo_reveal_plays_once_and_a_touch_ends_it() {
         for (w, h) in SCREENS {
-            let mut p = player();
-            p.access = Access::Nothing;
-            p.size = (w, h);
-            p.shell.introduce();
-            assert_eq!(p.tap(w / 2.0, h * 0.2), Tap::Nothing);
-            assert!(p.shell.side.is_none() && p.shell.intro == INTRO);
-            assert_eq!(p.tap(w / 2.0, h * 0.2), Tap::OpenYouTubeMusic);
-            p.shell.introduce();
-            assert_eq!(p.shell.intro, INTRO, "no opening over an open side");
-            p.shell.close();
-            settle(&mut p);
-            p.shell.introduce();
+            let fresh = || {
+                let mut p = player();
+                (p.access, p.size) = (Access::Nothing, (w, h));
+                p
+            };
+            for at in [0.0, 1.0, 2.0] {
+                let mut p = fresh();
+                p.introduce();
+                p.shell.intro = at;
+                assert!(p.aim_shell(w / 2.0, h * 0.2).is_none());
+                assert_eq!(p.tap(w / 2.0, h * 0.2), Tap::Nothing);
+                assert!(p.shell.side.is_none() && p.shell.intro == INTRO);
+                assert_eq!(p.tap(w / 2.0, h * 0.2), Tap::OpenYouTubeMusic);
+            }
+
+            let mut p = fresh();
+            p.introduce();
             let mut n = 0;
             while p.shell.step(0.02) {
                 p.frame(w, h, 0.0, false);
                 n += 1;
-                assert!(n < 100);
+                assert!(n < 120);
             }
             assert!(n > 20 && !p.shell.step(0.02));
+            p.introduce();
+            assert_eq!(p.shell.intro, INTRO, "played again without a new launch");
+
+            let mut p = fresh();
+            p.shell.open(Side::Spotify);
+            p.introduce();
+            assert_eq!(p.shell.intro, INTRO, "no reveal over an open side");
+
+            let mut p = fresh();
+            p.cfg.animations = false;
+            p.introduce();
+            assert_eq!(p.shell.intro, INTRO, "movement is switched off");
         }
     }
 

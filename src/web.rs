@@ -26,7 +26,7 @@ pub enum Notice {
     Message(String),
     /// Google's sign-in is done; the page can come back.
     SignedIn,
-    /// The cookie of the user's Spotify sign-in, asked for with `session`. Never to be stored or shown.
+    /// The cookie of the user's Spotify sign-in, asked for with `session`. Only session.rs may store it. Never to be shown.
     Session(String),
     /// The YouTube Music page crashed and has to be loaded again.
     Crashed,
@@ -90,14 +90,19 @@ fn view<R>(f: impl FnOnce(&ICoreWebView2Controller, &ICoreWebView2) -> Result<R>
     f(&c, &w).ok()
 }
 
+/// Says what the window is for, also when no page gets opened.
+pub fn choose(service: Service, built_in: bool) {
+    CHOSEN.set(service);
+    BUILT_IN.set(built_in);
+}
+
 /// Starts loading the player unless it is already there. Ends in `Ready` or `Failed`.
 pub fn open(hwnd: HWND, service: Service, built_in: bool, block: bool, notify: Notify) {
-    if OPENING.get() || VIEW.with_borrow(|v| v.is_some()) {
+    if is_open() {
         return;
     }
     OPENING.set(true);
-    CHOSEN.set(service);
-    BUILT_IN.set(built_in);
+    choose(service, built_in);
     SIGNING_IN.set(false);
     start(hwnd, service, block, notify, 40);
 }
@@ -649,6 +654,11 @@ pub fn moved() {
 
 pub fn focus() {
     view(|c, _| unsafe { c.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) });
+}
+
+/// Whether there is a page, or one on its way.
+pub fn is_open() -> bool {
+    OPENING.get() || VIEW.with_borrow(|v| v.is_some())
 }
 
 pub fn close() {

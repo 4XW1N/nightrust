@@ -5,7 +5,7 @@
 //! SpotifyTotp.kt, SpotifyWebClient.kt, SpotifyHashRegistry.kt, SpotifyApi.kt and SpotifyParsers.kt.
 //! Changed for NightRust in December 2026: only reading is kept, and answers have the form of spotify.js.
 //!
-//! Nothing here may write down or show a cookie, a token or the one-time code.
+//! The sign-in is kept by session.rs. Nothing here may write down or show a cookie, a token or the one-time code.
 use crate::lyrics;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -113,6 +113,8 @@ fn published(text: &str) -> Option<HashMap<String, Vec<String>>> {
 // ---- requests (SpotifyWebClient.kt and SpotifyApi.kt) ----
 
 const QUERY_URL: &str = "https://api-partner.spotify.com/pathfinder/v2/query";
+/// Gives the playlist Spotify makes for a song, as "Go to song radio" does in its player.
+const RADIO_URL: &str = "https://spclient.wg.spotify.com/inspiredby-mix/v2/seed_to_playlist";
 const TOKEN_URL: &str = "https://open.spotify.com/api/token";
 const CLIENT_TOKEN_URL: &str = "https://clienttoken.spotify.com/v1/clienttoken";
 const SITE: &str = "https://open.spotify.com";
@@ -235,7 +237,7 @@ impl Spotify {
     }
 
     /// Sends one request: renews a refused token once, waits once when asked to, repeats a failed one once.
-    fn execute(&mut self, body: &str) -> Answer<Reply> {
+    fn execute(&mut self, url: &str, body: Option<&str>) -> Answer<Reply> {
         let (mut renewed, mut waited, mut retried) = (false, false, false);
         loop {
             if let Some((until, why)) = &self.quiet {
@@ -252,18 +254,19 @@ impl Spotify {
                     return Err(why);
                 }
             };
-            let sent = self
-                .http
-                .post(QUERY_URL)
+            let request = ureq::http::Request::builder()
+                .uri(url)
                 .header("accept", "application/json")
                 .header("origin", SITE)
                 .header("referer", format!("{SITE}/"))
                 .header("app-platform", "WebPlayer")
                 .header("authorization", format!("Bearer {access}"))
                 .header("spotify-app-version", APP_VERSION)
-                .header("client-token", client)
-                .content_type("application/json")
-                .send(body);
+                .header("client-token", client);
+            let sent = match body {
+                Some(b) => request.method("POST").header("content-type", "application/json").body(b).map_err(ureq::Error::from).and_then(|r| self.http.run(r)),
+                None => request.method("GET").body(()).map_err(ureq::Error::from).and_then(|r| self.http.run(r)),
+            };
             match self.read(sent, false) {
                 Ok(r) if r.status == 401 => {
                     if renewed {
@@ -325,7 +328,7 @@ impl Spotify {
             };
             let body = json!({"variables": variables, "operationName": operation,
                 "extensions": {"persistedQuery": {"version": 1, "sha256Hash": hash}}});
-            let r = self.execute(&body.to_string())?;
+            let r = self.execute(QUERY_URL, Some(&body.to_string()))?;
             if let Some(data) = read_answer(&r)? {
                 self.accepted.insert(operation.into(), hash);
                 return Ok(data);
@@ -348,8 +351,17 @@ impl Spotify {
                 Some(("collection", "tracks")) => self.liked(),
                 _ => Err("Unknown list".into()),
             },
+            "radio" => self.radio(arg),
             _ => Err("Unknown request".into()),
         }
+    }
+
+    /// The mix Spotify makes for a song.
+    fn radio(&mut self, id: &str) -> Answer<Value> {
+        let r = self.execute(&format!("{RADIO_URL}/spotify:track:{id}?response-format=json"), None)?;
+        let mix = mix(&r.body).ok_or("Spotify has no mix for this song")?;
+        let page = self.playlist(&mix)?;
+        if items(&page["shelves"][0]).is_empty() { Err("Spotify's mix came back empty".into()) } else { Ok(page) }
     }
 
     fn home(&mut self) -> Answer<Value> {
@@ -454,6 +466,13 @@ impl Spotify {
         }
         Ok(out)
     }
+}
+
+/// The id of the playlist in Spotify's answer about a song's mix.
+fn mix(body: &str) -> Option<String> {
+    let root: Value = serde_json::from_str(body).ok()?;
+    let id = root["mediaItems"][0]["uri"].as_str()?.strip_prefix("spotify:playlist:")?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| id.into())
 }
 
 const MOST: usize = 200;
@@ -590,7 +609,7 @@ fn found(root: &Value) -> Option<Value> {
 
 /// Requests that can be answered here. The others need Spotify's page.
 pub fn answers(request: &Value) -> bool {
-    matches!(request["what"].as_str(), Some("home" | "library" | "search" | "list"))
+    request["page"].is_null() && matches!(request["what"].as_str(), Some("home" | "library" | "search" | "list" | "radio"))
 }
 
 pub struct Direct {
@@ -734,6 +753,7 @@ mod tests {
             ("list", "/album/4aawyAB9vmqN3uQ7FjRGTy"),
             ("list", "/artist/0OdUWJ0sBjDrqHygGUXeCF"),
             ("list", "/playlist/37i9dQZF1DXcBWIGoYBM5M"),
+            ("radio", "4cOdK2wGLETKBW3PvgPWqT"),
         ] {
             match s.answer(what, arg) {
                 Ok(v) => {
@@ -749,6 +769,14 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    #[test]
+    fn the_mix_of_a_song_is_a_playlist() {
+        assert_eq!(mix(r#"{"total":1,"mediaItems":[{"uri":"spotify:playlist:37i9dQ"}]}"#).as_deref(), Some("37i9dQ"));
+        for bad in ["", "{}", r#"{"mediaItems":[]}"#, r#"{"mediaItems":[{"uri":"spotify:album:a"}]}"#, r#"{"mediaItems":[{"uri":"spotify:playlist:"}]}"#] {
+            assert_eq!(mix(bad), None);
+        }
     }
 
     #[test]

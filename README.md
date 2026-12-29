@@ -102,6 +102,6 @@ It ends up in `target\installer`.
 
 NightRust is free software under the [GNU General Public License, version 3](LICENSE). It comes with no warranty.
 
-**Load Spotify lists directly** is off unless you switch it on. It uses your Spotify sign-in the way Spotify's web player does. Spotify hasn't approved this: it may break Spotify's terms, put your account at risk or stop working. Use it at your own risk.
+**Load Spotify lists directly** is off unless you switch it on. Spotify's page then opens only to play a song, to sign in or out, to add a song to a library, or when a direct request fails. It uses your Spotify sign-in the way Spotify's web player does, and keeps it on your PC, encrypted by Windows. Spotify hasn't approved this: it may break Spotify's terms, put your account at risk or stop working. Use it at your own risk.
 
 NightRust is not affiliated with YouTube, Google, Spotify, Apple or NetEase.

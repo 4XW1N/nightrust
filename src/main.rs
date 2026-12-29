@@ -17,7 +17,9 @@ mod music;
 mod package;
 mod painter;
 mod panel;
+mod reveal;
 mod scene;
+mod session;
 mod shot;
 mod styles;
 mod update;
@@ -27,6 +29,7 @@ use config::{Config, Palette, Service, Style};
 use library::{Ask, Library, Thumbs};
 use lyrics::{DEMO_LEN, Song};
 use painter::{Painter, Surface, wide};
+use reveal::Reveal;
 use panel::{Action, Info, Panel};
 use scene::{Button, CoverArt};
 use std::cell::{Cell, RefCell};
@@ -126,6 +129,10 @@ thread_local! {
     static MAIN_HWND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static PANEL_HWND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static LIBRARY_HWND: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    /// The logo reveal covers the window: a click or key ends it and does nothing else.
+    static REVEALING: Cell<bool> = const { Cell::new(false) };
+    /// The key that ended it is still held down.
+    static HELD: Cell<bool> = const { Cell::new(false) };
     /// Where the window was before a video went full screen.
     /// The full-screen scenes hide the cursor.
     static NO_CURSOR: Cell<bool> = const { Cell::new(false) };
@@ -133,6 +140,38 @@ thread_local! {
 }
 fn push(e: Event) {
     EVENTS.with_borrow_mut(|v| v.push(e));
+}
+
+/// Whether a message only ends the logo reveal, so nothing under it may see it.
+fn ends_reveal(m: &MSG) -> bool {
+    let main = MAIN_HWND.get();
+    if main.is_invalid() || m.hwnd != main && !unsafe { IsChild(main, m.hwnd).as_bool() } {
+        return false;
+    }
+    match m.message {
+        // Keys for the volume and the music still work.
+        WM_KEYDOWN if (VK_BROWSER_BACK.0..=VK_LAUNCH_APP2.0).contains(&(m.wParam.0 as u16)) => false,
+        WM_KEYDOWN => {
+            let again = m.lParam.0 & 1 << 30 != 0;
+            HELD.set(REVEALING.get() || again && HELD.get());
+            HELD.get()
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MOUSEWHEEL => REVEALING.get(),
+        _ => false,
+    }
+}
+
+/// The windows of a visible page belong to another process, so clicks are kept from them here.
+fn shield(main: HWND, on: bool) {
+    unsafe {
+        let mut next = GetWindow(main, GW_CHILD);
+        while let Ok(h) = next {
+            if h != PANEL_HWND.get() && h != LIBRARY_HWND.get() && IsWindowEnabled(h).as_bool() == on {
+                let _ = EnableWindow(h, !on);
+            }
+            next = GetWindow(h, GW_HWNDNEXT);
+        }
+    }
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -193,6 +232,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_SIZE if drawn => push(Event::Resized(kind)),
             WM_MOVE if kind == Kind::Main => web::moved(),
+            // The page must not get the key that ends the reveal.
+            WM_SETFOCUS if kind == Kind::Main && REVEALING.get() => {}
             WM_SETFOCUS if kind == Kind::Main => {
                 if !web::built_in() || web::signing_in() {
                     web::focus();
@@ -534,8 +575,13 @@ struct App {
     /// `REST`, or the seconds in NIGHTRUST_REST for trying it out.
     rest: Duration,
     window: Option<Window>,
+    /// This launch plays the logo reveal once the window is there.
+    launch: bool,
+    reveal: Option<(Reveal, Option<Surface>)>,
     /// When the music player last stopped by itself.
     web_stopped: Option<Instant>,
+    /// Signing in or out, waiting for the closed page to open.
+    asking: Option<Ask>,
     tweaked: Option<Instant>,
     demo_t: f32,
     icon: HICON,
@@ -623,7 +669,10 @@ impl App {
                 snooze: 0,
                 rest: std::env::var("NIGHTRUST_REST").ok().and_then(|t| t.parse().ok()).map_or(REST, Duration::from_secs),
                 window: None,
+                launch: false,
+                reveal: None,
                 web_stopped: None,
+                asking: None,
                 tweaked: None,
                 // Mid-line, so the previews are never blank at first.
                 demo_t: 6.0,
@@ -781,11 +830,33 @@ impl App {
                 let _ = SetForegroundWindow(w.main);
             }
         }
-        self.open_web();
+        self.start_page();
         self.window_shown(true);
         Ok(())
     }
 
+    /// Opens the service's page, unless Spotify's can stay closed because its lists come directly.
+    fn start_page(&mut self) {
+        if !(self.cfg.spotify_built_in && self.cfg.spotify_direct) {
+            session::forget();
+        }
+        if self.cfg.direct() && !web::is_open() {
+            if self.direct.is_none() && let Some((cookie, zone)) = session::load() {
+                self.player.zone = zone.clone();
+                self.direct = Some(direct::Direct::new(cookie, zone));
+            }
+            if self.direct.is_some() {
+                // A song that should be playing opens the page right after this.
+                self.player.rest();
+                web::choose(self.cfg.service, true);
+                if let Some(w) = &self.window {
+                    layout(w.main);
+                }
+                return;
+            }
+        }
+        self.open_web();
+    }
     fn open_web(&mut self) {
         self.player.asleep = false;
         if let Some(w) = &self.window {
@@ -802,7 +873,7 @@ impl App {
             self.player.clear(self.cfg.service);
         }
         web::close();
-        self.open_web();
+        self.start_page();
     }
 
     /// To whatever is playing.
@@ -820,6 +891,15 @@ impl App {
     }
 
     fn ask(&mut self, a: Ask) {
+        if self.player.asleep {
+            // The page has to be open for that.
+            self.asking = Some(a);
+            self.player.rouse = true;
+            return;
+        }
+        if matches!(a, Ask::SignOut) {
+            session::forget();
+        }
         self.end_direct();
         self.player.stopped();
         match a {
@@ -888,8 +968,14 @@ impl App {
             PANEL_HWND.set(panel);
             LIBRARY_HWND.set(library);
             self.window = Some(Window { main, panel, shown: true, drawing: true, border: DWMWA_COLOR_DEFAULT, surface: None, scale, ui: Panel::default(), library, library_surface: None, library_ui: Library::default(), library_drawn: None, library_dirty: false });
+            if std::mem::take(&mut self.launch) {
+                self.reveal = Some((Reveal::new(), None));
+                REVEALING.set(true);
+            }
             let _ = ShowWindow(main, show);
             layout(main);
+            // Black at once, whatever the page takes to start.
+            self.draw_reveal(false);
             self.resize_panel()?;
             self.resize_library()?;
             let _ = SetForegroundWindow(main);
@@ -897,7 +983,51 @@ impl App {
         Ok(())
     }
 
+    /// Draws the logo reveal over the window, if it is playing. Without a window to see it in, or a
+    /// surface to draw on, it is simply over.
+    fn draw_reveal(&mut self, paced: bool) {
+        let Some((reveal, surface)) = &mut self.reveal else { return };
+        let Some(w) = self.window.as_ref().filter(|w| w.shown) else { return self.end_reveal() };
+        let Some(t) = reveal.step() else { return self.end_reveal() };
+        let (main, k) = (w.main, w.scale);
+        let mut c = RECT::default();
+        let _ = unsafe { GetClientRect(main, &mut c) };
+        let size = (c.right.max(1) as u32, c.bottom.max(1) as u32);
+        let fits = |s: &Surface| unsafe { s.target.GetPixelSize() }.width == size.0 && unsafe { s.target.GetPixelSize() }.height == size.1;
+        if !surface.as_ref().is_some_and(fits) {
+            *surface = None;
+            self.p.flush();
+            *surface = self.p.surface(main, size.0, size.1, true).ok();
+        }
+        let Some(s) = surface else { return self.end_reveal() };
+        let (chain, target) = (s.chain.clone(), s.target.clone());
+        shield(main, true);
+        self.p.set_font(&self.cfg.font);
+        self.p.begin(&target);
+        scene::reveal(&mut self.p, size.0 as f32, size.1 as f32, k, t);
+        let drawn = self.p.end().and_then(|_| unsafe { chain.Present(paced as u32, DXGI_PRESENT(0)).ok() });
+        if drawn.is_err() {
+            self.end_reveal();
+        }
+    }
+    fn end_reveal(&mut self) {
+        if self.reveal.take().is_none() {
+            return;
+        }
+        REVEALING.set(false);
+        self.p.flush();
+        if let Some(w) = &self.window {
+            shield(w.main, false);
+            unsafe {
+                if GetFocus() == w.main {
+                    let _ = PostMessageW(Some(w.main), WM_SETFOCUS, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+
     fn hide_window(&mut self) {
+        self.end_reveal();
         if let Some(w) = &self.window {
             set_full_screen(w.main, false);
             Place::save(w.main);
@@ -956,9 +1086,11 @@ impl App {
     }
 
     fn close_window(&mut self) {
+        self.end_reveal();
         if let Some(w) = self.window.take() {
             Place::save(w.main);
             web::close();
+            self.asking = None;
             drop(w.surface);
             drop(w.library_surface);
             unsafe {
@@ -985,13 +1117,23 @@ impl App {
             web::Notice::Message(text) => {
                 let was = self.player.ready;
                 self.player.receive(&text);
-                if !was && self.player.ready && self.cfg.direct() {
-                    if self.player.signed_in { web::session(|n| push(Event::Web(n))) } else { self.end_direct() }
+                if !was && self.player.ready {
+                    // Asked for while the page was closed, unless it turns out to be done already.
+                    if let Some(a) = self.asking.take().filter(|a| matches!(a, Ask::SignOut) == self.player.signed_in) {
+                        return self.ask(a);
+                    }
+                    if self.cfg.direct() && self.player.signed_in {
+                        web::session(|n| push(Event::Web(n)));
+                    } else if self.cfg.direct() {
+                        self.end_direct();
+                        session::forget();
+                    }
                 }
             }
             web::Notice::Session(cookie) => {
-                if self.cfg.direct() && self.player.signed_in && self.direct.as_ref().is_none_or(|d| d.cookie != cookie) {
+                if self.cfg.direct() && self.player.ready && self.player.signed_in && self.direct.as_ref().is_none_or(|d| d.cookie != cookie) {
                     self.end_direct();
+                    session::save(&cookie, &self.player.zone);
                     self.direct = Some(direct::Direct::new(cookie, self.player.zone.clone()));
                 }
             }
@@ -1028,7 +1170,7 @@ impl App {
                 let again = self.web_stopped.is_none_or(|t| t.elapsed() > Duration::from_secs(30));
                 self.web_stopped = Some(Instant::now());
                 if again {
-                    self.open_web();
+                    self.start_page();
                 }
             }
             web::Notice::Failed(e) => {
@@ -1203,6 +1345,14 @@ impl App {
             // Spotify's page takes most of the memory, also while it is silent.
             self.player.sleep();
             web::close();
+        }
+        // A sign-in on show must not be loaded away.
+        if self.cfg.built_in() && !self.player.asleep && !web::signing_in() {
+            let before = self.player.refresh;
+            self.player.retry();
+            if let Some(w) = self.window.as_mut().filter(|_| self.player.refresh != before) {
+                w.library_drawn = None;
+            }
         }
         if std::mem::take(&mut self.player.refresh) {
             web::load_page();
@@ -1425,7 +1575,8 @@ impl App {
         let every = if moving { MOUSE_FRAME } else if hovered || left { PANEL_FRAME } else if s.playing { PANEL_ASIDE } else { PANEL_IDLE };
         let due = self.panel_drawn.is_none_or(|t| t.elapsed() >= every);
         let panel_shown = self.window.as_ref().is_some_and(|w| w.shown) && BEFORE_FULL.get().is_none() && !self.covered();
-        if !on && !(panel_shown && due) {
+        let revealing = self.reveal.is_some();
+        if !on && !revealing && !(panel_shown && due) {
             // Nothing else paces the loop here. Messages end the wait, so the music player is never held up.
             let left = |drawn: Option<Instant>, every: Duration| drawn.map_or(Duration::ZERO, |t| every.saturating_sub(t.elapsed()));
             let library = self.window.as_ref().filter(|w| w.library_dirty || w.library_ui.motion.busy).map(|w| left(w.library_drawn, MOUSE_FRAME));
@@ -1470,9 +1621,10 @@ impl App {
             w.ui.input.press = false;
             self.p.end()?;
             // The overlay's Present already waited for the display.
-            let wait = if on { 0 } else { 1 };
+            let wait = if on || revealing { 0 } else { 1 };
             unsafe { chain.Present(wait, DXGI_PRESENT(0)).ok()? };
         }
+        self.draw_reveal(!on);
         for a in actions {
             match a {
                 Action::Night => self.set_mode(Mode::Night),
@@ -1498,11 +1650,12 @@ impl App {
                 Action::Changed => self.tweaked = Some(Instant::now()),
             }
         }
-        Ok(on || panel_shown)
+        Ok(on || panel_shown || self.reveal.is_some())
     }
 
     /// After a driver update or GPU reset every device object is dead; start over.
     fn recover(&mut self) -> Result<()> {
+        self.end_reveal();
         self.cover = None;
         self.surface = None;
         if let Some(w) = &mut self.window {
@@ -1524,6 +1677,10 @@ impl App {
                 while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
                     if m.message == WM_QUIT {
                         return;
+                    }
+                    if ends_reveal(&m) {
+                        self.end_reveal();
+                        continue;
                     }
                     let _ = TranslateMessage(&m);
                     DispatchMessageW(&m);
@@ -1580,7 +1737,10 @@ fn main() {
         return media::report(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(10));
     }
     unsafe {
-        let _mutex = CreateMutexW(None, false, w!("Local\\nightrust-single"));
+        // For trying the reveal out where Windows keeps movement off, beside a NightRust that is open.
+        let trying = std::env::var_os("NIGHTRUST_REVEAL").is_some();
+        let name = if trying { w!("Local\\nightrust-reveal") } else { w!("Local\\nightrust-single") };
+        let _mutex = CreateMutexW(None, false, name);
         if GetLastError() == ERROR_ALREADY_EXISTS {
             if let Ok(h) = FindWindowW(w!("nightrust"), w!("nightrust overlay")) {
                 let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -1593,7 +1753,9 @@ fn main() {
         limit::start(cfg.memory_limit);
         match App::new(cfg) {
             Ok(mut app) => {
-                if !args.iter().any(|a| a == "--background") {
+                let hidden = args.iter().any(|a| a == "--background");
+                app.launch = reveal::wanted(hidden, app.cfg.animations, motion::wanted_by_windows(), trying);
+                if !hidden {
                     push(Event::Command(CMD_OPEN));
                 }
                 app.run();

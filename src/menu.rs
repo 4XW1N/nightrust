@@ -1,4 +1,4 @@
-//! The menu of a song: add it to the queue or to a library, or go to its artist. The Windows app
+//! The menu of a song: add it to the queue or to a library, start its radio mix, or go to its artist. The Windows app
 //! opens it with the right mouse button, the phone with a long press; each draws it its own way.
 use crate::config::Service;
 use crate::music::{Item, Load, Player};
@@ -10,6 +10,8 @@ pub enum Act {
     Choose,
     /// Into this library; one without an address is Liked Songs.
     Save(Item),
+    /// Plays the song and similar ones after it.
+    Radio,
     Artist,
 }
 
@@ -34,7 +36,8 @@ impl Menu {
                 Service::Spotify => ("Add to Liked Songs".into(), Some(liked)),
                 _ => ("Add to a library".into(), Some(Act::Choose)),
             };
-            return vec![("Add to queue".into(), Some(Act::Queue)), save, ("Go to artist".into(), Some(Act::Artist))];
+            let radio = ("Start radio mix".into(), Some(Act::Radio));
+            return vec![("Add to queue".into(), Some(Act::Queue)), save, radio, ("Go to artist".into(), Some(Act::Artist))];
         }
         let mut rows = vec![("Liked Songs".into(), Some(liked))];
         match m.choice.as_ref().map(|c| (&c.load, &c.lists)) {
@@ -55,6 +58,7 @@ impl Menu {
                 return true;
             }
             Act::Save(to) => m.save(&self.song, &to),
+            Act::Radio => m.start_radio(self.song.clone()),
             Act::Artist => m.open_artist(&self.song),
         }
         false
@@ -69,7 +73,7 @@ mod tests {
     fn libraries_are_offered_once_they_are_known() {
         let mut m = Player::new(1.0);
         let mut menu = Menu::new(Item { id: "a".into(), title: "A".into(), ..Item::default() }, 0.0, 0.0);
-        assert_eq!(menu.rows(&m).len(), 3);
+        assert_eq!(menu.rows(&m).len(), 4);
         assert!(menu.act(Act::Choose, &mut m));
         assert!(menu.rows(&m)[1].1.is_none());
         m.receive(r#"{"type":"ready","signed_in":true}"#);
@@ -79,6 +83,17 @@ mod tests {
         assert_eq!(name, "Night");
         assert!(!menu.act(act.unwrap(), &mut m));
         assert!(m.take_messages().iter().any(|m| m["what"] == "save" && m["arg"] == "a PL1"));
+    }
+    #[test]
+    fn a_radio_mix_starts_from_the_menu() {
+        for service in [Service::Spotify, Service::YouTubeMusic] {
+            let mut m = Player::of(service, 1.0);
+            let mut menu = Menu::new(Item { id: "a".into(), title: "A".into(), ..Item::default() }, 0.0, 0.0);
+            let (name, act) = menu.rows(&m)[2].clone();
+            assert_eq!(name, "Start radio mix");
+            assert!(!menu.act(act.unwrap(), &mut m));
+            assert_eq!(m.song().unwrap().id, "a");
+        }
     }
     #[test]
     fn spotify_saves_to_liked_songs_directly() {

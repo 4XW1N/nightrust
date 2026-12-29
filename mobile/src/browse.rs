@@ -832,7 +832,7 @@ impl Player {
         }
         if matches!(page.kind, Kind::List(_) | Kind::Artist(_) | Kind::Shelf) {
             let items = items.clone();
-            self.music.play_list(&items, &item.id);
+            self.music.play_list(&items, i);
         } else {
             self.music.play_song(item);
         }
@@ -1002,7 +1002,7 @@ mod tests {
             assert_eq!(p.tap(mx, my), Tap::Nothing);
             assert_eq!(p.music.queue.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["s1"]);
             p.hold(x, y);
-            let (mx, my) = line(&mut p, 2.0);
+            let (mx, my) = line(&mut p, 3.0);
             p.tap(mx, my);
             assert_eq!(p.music.page().kind, Kind::Artist("s1".into()));
             p.back();

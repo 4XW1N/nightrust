@@ -42,7 +42,7 @@ pub enum Ask {
 
 enum Todo {
     Song(Item),
-    List(Vec<Item>, String),
+    List(Vec<Item>, usize),
     Queued(usize),
     Open(Kind),
     Shelf(usize),
@@ -321,7 +321,7 @@ impl Library {
         if asked {
             chosen = match todo.take() {
                 Some(Todo::Song(i)) => Some(i),
-                Some(Todo::List(l, id)) => l.into_iter().find(|i| i.id == id),
+                Some(Todo::List(l, n)) => l.into_iter().nth(n),
                 Some(Todo::Queued(n)) => m.queue.get(n).cloned(),
                 _ => None,
             };
@@ -383,11 +383,9 @@ impl Library {
         }
         let account = if m.signed_in { "Sign out" } else { "Sign in" };
         if ui.button(w - EDGE - 84.0, 13.0, 84.0, account, false) {
-            if m.ready {
+            if m.ready || m.asleep {
                 ask = Some(if m.signed_in { Ask::SignOut } else { Ask::SignIn });
             }
-            // Its page has to be open for that; a second click then does it.
-            m.rouse = m.asleep;
         }
         let (bx, bw) = (x + 8.0, (w - EDGE - 84.0 - 12.0 - x - 8.0).max(80.0));
         if ui.input.press {
@@ -548,7 +546,7 @@ impl Library {
 
         match todo {
             Some(Todo::Song(i)) => m.play_song(i),
-            Some(Todo::List(l, id)) => m.play_list(&l, &id),
+            Some(Todo::List(l, n)) => m.play_list(&l, n),
             Some(Todo::Queued(n)) => m.play_queued(n),
             Some(Todo::Open(kind)) => m.open(kind),
             Some(Todo::Shelf(n)) => m.open_shelf(n),
@@ -752,7 +750,7 @@ fn content(ui: &mut Ui, m: &Player, thumbs: &mut Thumbs, id: u64, w: f32, h: f32
     }
     match &page.load {
         Load::Waiting => {
-            if !m.ready {
+            if !m.ready && !m.asleep {
                 let what = format!("Starting {}…", m.service.name());
                 ui.text(&what, w / 2.0, TOP + 80.0, 14.0, 400, Align::Center, look.muted);
                 return (y, None);
@@ -800,7 +798,7 @@ fn content(ui: &mut Ui, m: &Player, thumbs: &mut Thumbs, id: u64, w: f32, h: f32
             ui.faded(a, |ui| hit = ui.button(x, ty + 68.0, 96.0, "Play", true));
             // The right button is for the songs, not for Play.
             if hit && !ui.input.menu {
-                todo = Some(Todo::List(s.items.clone(), s.items[0].id.clone()));
+                todo = Some(Todo::List(s.items.clone(), 0));
             }
         }
         y += if art { 168.0 } else if first.is_some() { 124.0 } else { 48.0 };
@@ -844,7 +842,7 @@ fn content(ui: &mut Ui, m: &Player, thumbs: &mut Thumbs, id: u64, w: f32, h: f32
         if rows {
             for (c, i) in shelf.items[..shown].iter().enumerate() {
                 if visible(y, ROW) && { nth += 1; song_row(ui, thumbs, i, y, w, i.id == playing, (id, n * 10_000 + c, nth)) } {
-                    todo = Some(if found { Todo::Song(i.clone()) } else { Todo::List(shelf.items.clone(), i.id.clone()) });
+                    todo = Some(if found { Todo::Song(i.clone()) } else { Todo::List(shelf.items.clone(), c) });
                 }
                 y += ROW;
             }
@@ -1053,7 +1051,7 @@ mod tests {
         assert!(l.menu.is_none());
         assert_eq!(m.queue.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["s1"]);
         click(&mut l, 300.0, second, true, &mut m);
-        click(&mut l, 320.0, line(2.0), false, &mut m);
+        click(&mut l, 320.0, line(3.0), false, &mut m);
         assert_eq!(m.page().kind, Kind::Artist("s1".into()));
     }
 

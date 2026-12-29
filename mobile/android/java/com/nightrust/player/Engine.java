@@ -35,6 +35,7 @@ final class Engine extends FrameLayout {
     private int service = NONE;
     private boolean signing, cleaned;
     private int crashes;
+    private long crashed;
     private int holeTop, holeBottom;
     private WindowInsets insets;
 
@@ -117,6 +118,9 @@ final class Engine extends FrameLayout {
                 Native.setSigning(false);
                 Native.stopped();
                 // A page that keeps crashing is left alone until it is asked for again.
+                long now = android.os.SystemClock.elapsedRealtime();
+                if (now - crashed > 600000) crashes = 0;
+                crashed = now;
                 if (++crashes <= 3) main.postDelayed(() -> { if (web == null && service != NONE) load(); }, 1000);
                 else service = NONE;
                 host.changed();

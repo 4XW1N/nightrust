@@ -24,7 +24,7 @@ async function api(endpoint, body) {
   }
   const day = new Date().toISOString().slice(0, 10).replace(/-/g, '');
   const client = {clientName: 'WEB_REMIX', clientVersion: `1.${day}.01.00`, hl: 'en'};
-  const r = await fetch(`/youtubei/v1/${endpoint}?prettyPrint=false`, {method: 'POST', headers, body: JSON.stringify({context: {client}, ...body})});
+  const r = await fetch(`/youtubei/v1/${endpoint}?prettyPrint=false`, {method: 'POST', headers, body: JSON.stringify({context: {client}, ...body})}).catch(() => { throw new Error("Can't reach YouTube Music"); });
   if (!r.ok) throw new Error(`YouTube Music answered ${r.status}`);
   return r.json();
 }
@@ -101,14 +101,19 @@ function shelves(o, out = []) {
   return out;
 }
 const more = o => find(o, 'nextContinuationData')?.continuation ?? find(o, 'continuationCommand')?.token;
+// A playlist's songs go on inside their own shelf; what the page itself goes on with are related playlists.
+const rest = o => { const songs = find(o, 'musicPlaylistShelfRenderer'); return songs ? more(songs) : more(o); };
 
 async function page(id, extra) {
   let answer = await api('browse', {browseId: id});
   const h = find(answer.header, 'musicImmersiveHeaderRenderer', 'musicVisualHeaderRenderer', 'musicDetailHeaderRenderer', 'musicHeaderRenderer')
     ?? find(answer.contents, 'musicResponsiveHeaderRenderer', 'musicDetailHeaderRenderer');
   const out = {title: text(h?.title), artist: text(h?.straplineTextOne) || text(h?.subtitle), art: art(h?.thumbnail), shelves: shelves(answer.contents)};
-  for (let token = more(answer.contents); token && extra > 0; extra--) {
-    answer = await api('browse', {continuation: token});
+  // Related playlists come after a playlist's songs, from the page's own token.
+  const related = find(answer.contents, 'musicPlaylistShelfRenderer') && find(answer.contents, 'nextContinuationData')?.continuation;
+  for (let token = rest(answer.contents); token && extra > 0; extra--) {
+    // What has loaded already is worth showing without the rest.
+    try { answer = await api('browse', {continuation: token}); } catch { break; }
     const got = shelves(answer.continuationContents);
     const loose = got.length ? [] : items(answer.onResponseReceivedActions);
     if (loose.length && out.shelves.length) out.shelves.at(-1).items.push(...loose);
@@ -117,6 +122,7 @@ async function page(id, extra) {
     else break;
     token = more(answer.continuationContents ?? answer.onResponseReceivedActions);
   }
+  if (related) try { out.shelves.push(...shelves((await api('browse', {continuation: related})).continuationContents).filter(s => s.title)); } catch {}
   // Songs on an album page leave out what the page's heading already says.
   if (id.startsWith('MPRE')) for (const s of out.shelves.slice(0, 1)) for (const i of s.items) if (i.id) {
     i.artist = !i.artist || / plays$/.test(i.artist) ? out.artist : i.artist;
@@ -174,35 +180,54 @@ const wanted = {
   },
 };
 
-let player, volume = 100;
+// The song last asked for, and whether it is to play.
+let player, volume = 100, asked = '', on = false, sought = null, start = 0;
+// YouTube goes on telling the old position for a while after a seek, and for as long as the song is paused.
+const position = () => {
+  const at = player.getCurrentTime() || 0;
+  if (sought && (Math.abs(at - sought.at) < 2 || on && Date.now() - sought.when > 5000)) sought = null;
+  return sought ? sought.at : at;
+};
 const report = () => {
-  if (player?.getPlayerState) send({type: 'state', state: player.getPlayerState(), id: player.getVideoData?.()?.video_id ?? '', at: player.getCurrentTime() || 0, length: player.getDuration() || 0});
+  if (player?.getPlayerState) send({type: 'state', state: player.getPlayerState(), id: player.getVideoData?.()?.video_id ?? '', at: position(), length: player.getDuration() || 0});
 };
 chrome.webview.addEventListener('message', async ({data: m}) => {
   switch (m.do) {
-    case 'load': player.setVolume(volume); player[m.play ? 'loadVideoById' : 'cueVideoById']({videoId: m.id, startSeconds: m.at}); break;
-    case 'play': player.playVideo(); break;
-    case 'pause': player.pauseVideo(); break;
-    case 'seek': player.seekTo(m.at, true); report(); break;
+    case 'load': [asked, on, sought, start] = [m.id, m.play, null, m.at]; player.setVolume(volume); player[m.play ? 'loadVideoById' : 'cueVideoById']({videoId: m.id, startSeconds: m.at}); break;
+    case 'play': on = true; player.playVideo(); break;
+    case 'pause': on = false; player.pauseVideo(); break;
+    // Seeking in a song that has not started, or has ended, would play it; seeking before the player has turned to it is an error.
+    case 'seek': if (!on && [-1, 0, 5].includes(player.getPlayerState()) || player.getVideoData?.()?.video_id !== asked) { start = m.at; player[on ? 'loadVideoById' : 'cueVideoById']({videoId: asked, startSeconds: m.at}); } else { sought = {at: m.at, when: Date.now()}; player.seekTo(m.at, true); } report(); break;
     case 'volume': volume = m.to; player.setVolume(volume); break;
     case 'get':
       try { send({type: 'page', n: m.n, page: await wanted[m.what](m.arg)}); }
       catch (e) { send({type: 'failed', n: m.n, why: String(e.message ?? e)}); }
   }
 });
+// A song that ran dry while the network was away stays stuck once it is back, so it is loaded again where it was.
+let away = false;
+const stuck = () => on && [-1, 3].includes(player?.getPlayerState?.());
+setInterval(async () => {
+  if (!stuck()) { away = false; return; }
+  const song = asked, back = await fetch('/generate_204', {cache: 'no-store', signal: AbortSignal.timeout(4000)}).then(() => true, () => false);
+  if (back && away && stuck() && song === asked) player.loadVideoById({videoId: asked, startSeconds: position() || start});
+  away = !back;
+}, 5000);
 window.onYouTubeIframeAPIReady = () => {
   player = new YT.Player('p', {
     width: '100%', height: '100%',
     playerVars: {autoplay: 0, controls: 0, disablekb: 1, fs: 0, rel: 0, iv_load_policy: 3, playsinline: 1, origin: ORIGIN},
     events: {
-      onReady: () => { send({type: 'ready', signed_in: !!secret()}); setInterval(report, 1000); },
+      onReady: () => { clearTimeout(late); send({type: 'ready', signed_in: !!secret()}); setInterval(report, 1000); },
       onStateChange: report,
-      onError: e => send({type: 'error', code: e.data}),
+      onError: e => { on = false; send({type: 'error', code: e.data, id: asked}); },
     },
   });
 };
+// The player's other parts can fail to load without a word.
+const late = setTimeout(() => send({type: 'offline'}), 30000);
 const s = document.createElement('script');
 s.src = 'https://www.youtube.com/iframe_api';
-s.onerror = () => send({type: 'offline'});
+s.onerror = () => { clearTimeout(late); send({type: 'offline'}); };
 document.head.append(s);
 </script>

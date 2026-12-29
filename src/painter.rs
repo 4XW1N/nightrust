@@ -547,6 +547,15 @@ impl Painter {
     pub fn unclip(&self) {
         unsafe { self.dc.PopAxisAlignedClip() }
     }
+    /// Everything up to `unfade` is seen as one picture of this opacity.
+    pub fn fade(&self, a: f32) {
+        let all = D2D_RECT_F { left: f32::MIN, top: f32::MIN, right: f32::MAX, bottom: f32::MAX };
+        let layer = D2D1_LAYER_PARAMETERS1 { contentBounds: all, maskTransform: Matrix3x2::identity(), opacity: a.clamp(0.0, 1.0), ..Default::default() };
+        unsafe { self.dc.PushLayer(&layer, None) }
+    }
+    pub fn unfade(&self) {
+        unsafe { self.dc.PopLayer() }
+    }
 
     fn gradient(&self, a: (f32, f32), b: (f32, f32), stops: &[(f32, Rgb, f32)]) -> Result<ID2D1LinearGradientBrush> {
         let stops: Vec<D2D1_GRADIENT_STOP> =

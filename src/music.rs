@@ -49,7 +49,11 @@ enum Message {
     State { state: i32, id: String, at: f32, length: f32 },
     Page { n: u32, page: Answer },
     Failed { n: u32, why: String },
-    Error { code: i32 },
+    Error {
+        code: i32,
+        #[serde(default)]
+        id: String,
+    },
     Offline,
 }
 
@@ -136,6 +140,9 @@ pub struct Player {
     failures: u32,
     loads: u32,
     offline: bool,
+    /// When a page that could not be reached is loaded again by itself, and how often that was needed in a row.
+    again: Option<Instant>,
+    tries: u32,
     next_n: u32,
     out: Vec<Value>,
     /// Requests being answered without the page.
@@ -180,6 +187,8 @@ impl Player {
             failures: 0,
             loads: 0,
             offline: false,
+            again: None,
+            tries: 0,
             next_n: 0,
             out: Vec::new(),
             direct: Vec::new(),
@@ -234,11 +243,13 @@ impl Player {
                 self.direct.retain(|d| Some(*d as u64) != n);
                 self.receive(&text);
             }
-            Err(request) => {
+            Err(mut request) => {
+                // Marked, or it would be asked directly again while the page starts.
+                request["page"] = true.into();
                 let n = request["n"].as_u64().unwrap_or(0) as u32;
                 self.direct.retain(|d| *d != n);
-                // Nobody waits for a page that was left meanwhile.
-                if self.pages.iter().any(|p| p.n == n && p.load == Load::Waiting) {
+                // Nobody waits for a page that was left meanwhile, or for the mix of an earlier song.
+                if self.radio.as_ref().is_some_and(|r| r.0 == n) || self.pages.iter().any(|p| p.n == n && p.load == Load::Waiting) {
                     self.out.push(request);
                 }
             }
@@ -250,8 +261,13 @@ impl Player {
         for p in self.pages[..last].iter_mut().filter(|p| p.load == Load::Waiting && self.direct.contains(&p.n)) {
             p.load = Load::Failed("This page did not load".into());
         }
-        if self.direct.drain(..).any(|n| n == self.pages.last().map_or(0, |p| p.n)) {
+        let lost = std::mem::take(&mut self.direct);
+        if lost.contains(&self.page().n) {
             self.fetch();
+        }
+        if let Some((_, id)) = self.radio.take_if(|r| lost.contains(&r.0)) {
+            let n = self.get("radio", &id);
+            self.radio = Some((n, id));
         }
     }
 
@@ -301,7 +317,11 @@ impl Player {
             Kind::Shelf | Kind::Queue => return self.page_mut().load = Load::Done,
         };
         // Without a connection the hidden page never got going.
-        self.refresh |= std::mem::take(&mut self.offline);
+        if std::mem::take(&mut self.offline) {
+            self.refresh = true;
+            self.again = None;
+            self.note.clear();
+        }
         let n = self.get(what, &arg);
         let p = self.page_mut();
         (p.n, p.load) = (n, Load::Waiting);
@@ -373,10 +393,24 @@ impl Player {
         let n = self.get("radio", &id);
         self.radio = Some((n, id));
     }
-    /// Plays a list from one of its songs.
-    pub fn play_list(&mut self, items: &[Item], id: &str) {
+    /// Fills the queue with a mix made from this song. If it is playing already, it plays on.
+    pub fn start_radio(&mut self, item: Item) {
+        let title = item.title.clone();
+        if self.wants && !self.ahead && self.song().is_some_and(|s| s.id == item.id) {
+            let id = item.id.clone();
+            self.queue = vec![item];
+            (self.at, self.added) = (0, 0);
+            let n = self.get("radio", &id);
+            self.radio = Some((n, id));
+        } else {
+            self.play_song(item);
+        }
+        self.tell(format!("Radio mix of “{title}”"));
+    }
+    /// Plays a list from its item `n`; the same song can be in it more than once.
+    pub fn play_list(&mut self, items: &[Item], n: usize) {
         self.queue = items.iter().filter(|i| !i.id.is_empty()).cloned().collect();
-        self.at = self.queue.iter().position(|i| i.id == id).unwrap_or(0);
+        self.at = items.iter().take(n).filter(|i| !i.id.is_empty()).count();
         (self.radio, self.added) = (None, 0);
         self.load(0.0);
     }
@@ -418,6 +452,15 @@ impl Player {
         self.stopped();
         self.asleep = true;
     }
+    /// Starts with the page closed, for a user known to be signed in whose lists come directly.
+    pub fn rest(&mut self) {
+        self.sleep();
+        self.signed_in = true;
+        let n = self.page().n;
+        if self.page().load != Load::Done && !self.direct.contains(&n) && !self.out.iter().any(|m| m["n"] == n) {
+            self.fetch();
+        }
+    }
     /// Whether the closed page is needed again, for music or for a list.
     pub fn wakes(&mut self) -> bool {
         let needed = self.asleep && (self.rouse || self.wants || self.out.iter().any(|m| m["do"] == "get"));
@@ -428,12 +471,28 @@ impl Player {
         }
         needed
     }
+    /// Loads a page that could not be reached again once its wait is over, as Try again does.
+    pub fn retry(&mut self) {
+        if self.again.is_none_or(|t| Instant::now() < t) {
+            return;
+        }
+        self.again = None;
+        if matches!(self.page().load, Load::Failed(_)) {
+            self.fetch();
+        }
+        // Pages without a request of their own, such as the queue, need the player too.
+        if std::mem::take(&mut self.offline) {
+            self.refresh = true;
+            self.note.clear();
+        }
+    }
     /// The page is going away; `Ready` picks the song up again.
     pub fn restart(&mut self) {
         self.stopped();
         self.refresh = true;
     }
     pub fn stopped(&mut self) {
+        self.again = None;
         self.position = self.position();
         self.playing = false;
         self.ready = false;
@@ -537,6 +596,7 @@ impl Player {
             Message::Ready { signed_in, zone } => {
                 self.zone = zone;
                 self.ready = true;
+                (self.again, self.tries) = (None, 0);
                 // A page that was only slow must not be loaded again.
                 if std::mem::take(&mut self.offline) {
                     self.note.clear();
@@ -571,8 +631,8 @@ impl Player {
                 if changed && matches!(self.page().kind, Kind::Home | Kind::Library) || self.page().load != Load::Done && !asked {
                     self.fetch();
                 }
-                if let Some((_, id)) = self.radio.take() {
-                    self.out.retain(|m| m["what"] != "radio");
+                let (direct, out) = (&self.direct, &self.out);
+                if let Some((_, id)) = self.radio.take_if(|r| !direct.contains(&r.0) && !out.iter().any(|m| m["n"] == r.0)) {
                     let n = self.get("radio", &id);
                     self.radio = Some((n, id));
                 }
@@ -648,9 +708,10 @@ impl Player {
                     p.load = Load::Failed(why);
                 }
             }
-            Message::Error { code } => {
-                // About the song before; the next one is still being looked for.
-                if self.ahead {
+            Message::Error { code, id } => {
+                // About the song before; the next one is still being looked for, or on its way to the page.
+                let other = !id.is_empty() && self.song().is_none_or(|s| s.id != id);
+                if self.ahead || other || self.out.iter().any(|m| m["do"] == "load") {
                     return;
                 }
                 // Paused while it was loading: nothing was to play, so nothing else may start.
@@ -679,6 +740,10 @@ impl Player {
             }
             Message::Offline => {
                 self.offline = true;
+                // A short drop heals quickly. Spotify's page may still come for three minutes, so it gets that long.
+                let wait = if self.service == Service::Spotify { 180 } else { (3 << self.tries.min(5)).min(60) };
+                self.tries += 1;
+                self.again = Some(Instant::now() + Duration::from_secs(wait));
                 self.note = format!("Can't reach {}. Check the internet connection.", self.service.name());
                 // What has loaded already stays readable.
                 if self.page().load != Load::Done {
@@ -760,9 +825,69 @@ mod tests {
         assert!(p.take_messages().iter().any(|m| m["do"] == "get"));
     }
     #[test]
+    fn a_page_out_of_reach_is_tried_again_by_itself() {
+        let mut p = Player::new(1.0);
+        let wait = |p: &Player| p.again.unwrap().saturating_duration_since(Instant::now()).as_secs_f32().round();
+        for secs in [3.0, 6.0, 12.0, 24.0, 48.0, 60.0, 60.0] {
+            p.receive(r#"{"type":"offline"}"#);
+            assert_eq!(wait(&p), secs);
+            p.retry();
+            assert!(!p.refresh && !p.note.is_empty(), "too early");
+            p.again = Some(Instant::now());
+            p.retry();
+            assert!(std::mem::take(&mut p.refresh) && p.note.is_empty() && p.page().load == Load::Waiting);
+            p.retry();
+            assert!(!p.refresh, "once is enough");
+        }
+        // The page is back: its lists are asked for, and the next drop starts from a short wait.
+        p.receive(r#"{"type":"ready","signed_in":false}"#);
+        assert!(p.take_messages().iter().any(|m| m["do"] == "get"));
+        p.receive(r#"{"type":"offline"}"#);
+        assert_eq!(wait(&p), 3.0);
+        // Try again does not leave a second load behind.
+        p.fetch();
+        assert!(std::mem::take(&mut p.refresh) && p.again.is_none());
+        // On the queue there is nothing to ask for, but the player is still needed.
+        let mut p = Player::new(1.0);
+        p.pages = vec![Page::new(Kind::Queue)];
+        p.page_mut().load = Load::Done;
+        p.receive(r#"{"type":"offline"}"#);
+        p.again = Some(Instant::now());
+        p.retry();
+        assert!(p.refresh && p.note.is_empty());
+        // Spotify's page may only be slow.
+        let mut p = Player::of(Service::Spotify, 1.0);
+        p.receive(r#"{"type":"offline"}"#);
+        assert_eq!(wait(&p), 180.0);
+    }
+    #[test]
+    fn a_late_error_of_the_song_before_does_not_skip_the_new_one() {
+        let mut p = ready();
+        p.play_list(&[song("a"), song("b"), song("c")], 0);
+        loaded(&mut p);
+        // Chosen in the same moment, so the page has not heard of it yet.
+        p.play_queued(1);
+        p.receive(r#"{"type":"error","code":150,"id":"a"}"#);
+        p.receive(r#"{"type":"error","code":150}"#);
+        assert_eq!((loaded(&mut p), p.at), (vec!["b".to_string()], 1));
+        p.receive(r#"{"type":"error","code":150,"id":"a"}"#);
+        assert!(p.at == 1 && p.note.is_empty());
+        p.receive(r#"{"type":"error","code":150,"id":"b"}"#);
+        assert_eq!(p.at, 2);
+    }
+    #[test]
+    fn a_song_twice_in_a_list_plays_from_the_one_pressed() {
+        let mut p = ready();
+        let album = Item { list: "x".into(), ..Item::default() };
+        p.play_list(&[album, song("a"), song("b"), song("a"), song("c")], 3);
+        assert_eq!((p.at, p.queue.len()), (2, 4));
+        p.skip();
+        assert_eq!(p.song().map(|s| s.id.as_str()), Some("c"));
+    }
+    #[test]
     fn the_queue_plays_on_by_itself() {
         let mut p = ready();
-        p.play_list(&[song("a"), song("b")], "a");
+        p.play_list(&[song("a"), song("b")], 0);
         assert_eq!(loaded(&mut p), ["a"]);
         say(&mut p, 1, "a", 0.0);
         assert!(p.playing && p.length() == 180.0);
@@ -790,8 +915,9 @@ mod tests {
     fn songs_that_cannot_play_are_skipped_but_not_forever() {
         let mut p = ready();
         let list: Vec<Item> = (0..9).map(|n| song(&n.to_string())).collect();
-        p.play_list(&list, "0");
+        p.play_list(&list, 0);
         for _ in 0..6 {
+            p.take_messages();
             p.receive(r#"{"type":"error","code":150}"#);
         }
         assert_eq!(p.at, 3);
@@ -812,7 +938,7 @@ mod tests {
     fn the_length_of_the_song_before_is_not_shown() {
         let mut p = Player::of(Service::Spotify, 1.0);
         p.receive(r#"{"type":"ready","signed_in":true}"#);
-        p.play_list(&[song("a"), song("b")], "a");
+        p.play_list(&[song("a"), song("b")], 0);
         p.take_messages();
         p.receive(r#"{"type":"state","state":3,"id":"a","at":0,"length":140}"#);
         assert_eq!(p.length(), 200.0);
@@ -823,7 +949,7 @@ mod tests {
     fn a_song_that_is_still_loading_can_be_paused() {
         let mut p = Player::of(Service::Spotify, 1.0);
         p.receive(r#"{"type":"ready","signed_in":true}"#);
-        p.play_list(&[song("a"), song("b")], "a");
+        p.play_list(&[song("a"), song("b")], 0);
         assert_eq!(loaded(&mut p), ["a"]);
         p.set_playing(false);
         assert!(!p.playing && p.take_messages().iter().any(|m| m["do"] == "pause"));
@@ -837,7 +963,8 @@ mod tests {
         let mut p = ready();
         p.clear(Service::Spotify);
         p.receive(r#"{"type":"ready","signed_in":false}"#);
-        p.play_list(&[song("a"), song("b")], "a");
+        p.play_list(&[song("a"), song("b")], 0);
+        p.take_messages();
         p.receive(r#"{"type":"error","code":1000}"#);
         assert!(p.at == 0 && !p.playing && p.note.contains("Sign in"));
         // Its page is not renewed: that would cut into the music.
@@ -850,7 +977,7 @@ mod tests {
     #[test]
     fn a_new_page_picks_the_song_up_again() {
         let mut p = ready();
-        p.play_list(&[song("a")], "a");
+        p.play_list(&[song("a")], 0);
         assert_eq!(loaded(&mut p), ["a"]);
         say(&mut p, 1, "a", 42.0);
         p.stopped();
@@ -880,7 +1007,7 @@ mod tests {
         assert!(!p.idle_for(soon));
         std::thread::sleep(soon * 2);
         assert!(p.idle_for(soon));
-        p.play_list(&[song("a"), song("b")], "a");
+        p.play_list(&[song("a"), song("b")], 0);
         p.take_messages();
         say(&mut p, 1, "a", 42.0);
         assert!(!p.idle_for(Duration::from_secs(60)) && !p.wakes());
@@ -918,7 +1045,7 @@ mod tests {
     fn after_the_last_song_play_starts_ours_again() {
         let mut p = Player::of(Service::Spotify, 1.0);
         p.receive(r#"{"type":"ready","signed_in":true}"#);
-        p.play_list(&[song("a")], "a");
+        p.play_list(&[song("a")], 0);
         assert_eq!(loaded(&mut p), ["a"]);
         say(&mut p, 1, "a", 170.0);
         say(&mut p, 0, "a", 0.0);
@@ -933,7 +1060,7 @@ mod tests {
     fn pausing_a_song_that_is_still_loading_starts_nothing_else() {
         let mut p = Player::of(Service::Spotify, 1.0);
         p.receive(r#"{"type":"ready","signed_in":true}"#);
-        p.play_list(&[song("a"), song("b")], "a");
+        p.play_list(&[song("a"), song("b")], 0);
         assert_eq!(loaded(&mut p), ["a"]);
         p.set_playing(false);
         assert!(p.take_messages().iter().any(|m| m["do"] == "pause"));
@@ -956,7 +1083,7 @@ mod tests {
     fn the_hidden_page_is_renewed_now_and_then() {
         let mut p = ready();
         let list: Vec<Item> = (0..30).map(|n| song(&n.to_string())).collect();
-        p.play_list(&list, "0");
+        p.play_list(&list, 0);
         for _ in 0..SONGS_PER_PAGE {
             assert!(!p.refresh);
             p.command(Command::Next);
@@ -1109,7 +1236,7 @@ mod tests {
                 4 => self.p.open_artist(&song(&id)),
                 5 | 6 => self.p.back(),
                 7 => self.p.play_song(song(&id)),
-                8 => self.p.play_list(&[song("s0"), song("s1"), song("s2")], &id),
+                8 => self.p.play_list(&[song("s0"), song("s1"), song("s2")], id[1..].parse::<usize>().unwrap_or(0) % 3),
                 9 | 10 => self.p.command(Command::Next),
                 11 => self.p.command(Command::Previous),
                 12 | 13 => self.p.command(Command::Toggle),
@@ -1243,5 +1370,77 @@ mod tests {
         p.take_messages();
         p.receive(&json!({"type": "page", "n": n, "page": {"shelves": [{"items": [{"id": "b", "title": "B"}]}]}}).to_string());
         assert_eq!(loaded(&mut p), ["b"]);
+    }
+
+    #[test]
+    fn a_radio_mix_keeps_the_song_that_plays() {
+        let mut m = Player::new(1.0);
+        m.play_list(&[song("a"), song("b"), song("c")], 1);
+        m.receive(r#"{"type":"ready","signed_in":true}"#);
+        m.take_messages();
+        m.start_radio(song("b"));
+        assert_eq!((m.queue.len(), m.at), (1, 0));
+        assert!(m.note.contains("Radio mix"));
+        assert!(!m.out.iter().any(|m| m["do"] == "load"), "the song must not start again");
+        let n = m.radio.clone().unwrap().0;
+        m.receive(&format!(r#"{{"type":"page","n":{n},"page":{{"shelves":[{{"items":[{{"id":"b"}},{{"id":"x"}}]}}]}}}}"#));
+        assert_eq!(m.queue.iter().map(|i| i.id.as_str()).collect::<String>(), "bx");
+        // Another song starts at once.
+        m.start_radio(song("d"));
+        assert!(m.out.iter().any(|m| m["do"] == "load" && m["id"] == "d"));
+    }
+    #[test]
+    fn a_radio_mix_comes_directly_or_from_the_page() {
+        let can = |r: &Value| r["page"].is_null() && r["what"] == "radio";
+        let mut p = Player::of(Service::Spotify, 1.0);
+        p.start_radio(song("a"));
+        let first = p.take_direct(can).pop().unwrap();
+        // The page getting ready meanwhile asks nothing twice.
+        p.receive(r#"{"type":"ready","signed_in":true}"#);
+        assert!(p.take_direct(can).is_empty());
+        assert_eq!(p.radio.as_ref().unwrap().0, first["n"].as_u64().unwrap() as u32);
+        // Refused: the page is asked.
+        p.answered(Err(first));
+        assert!(p.take_direct(can).is_empty());
+        assert!(p.out.iter().any(|m| m["what"] == "radio" && m["page"] == true));
+        // Lost on the way: asked again.
+        p.start_radio(song("b"));
+        let lost = p.take_direct(can).pop().unwrap();
+        p.end_direct();
+        assert_ne!(p.take_direct(can).pop().unwrap()["n"], lost["n"]);
+        // The mix of an earlier song is of no use.
+        p.start_radio(song("c"));
+        p.answered(Err(lost));
+        assert!(!p.out.iter().any(|m| m["what"] == "radio" && m["arg"] == "b" && m["page"] == true));
+    }
+    /// With lists that come directly, the page stays closed until a song is played or a request fails.
+    #[test]
+    fn the_page_stays_closed_while_lists_come_directly() {
+        let can = |r: &Value| r["page"].is_null();
+        let mut p = Player::of(Service::Spotify, 1.0);
+        p.rest();
+        assert!(p.asleep && p.signed_in);
+        let home = p.take_direct(can).pop().unwrap();
+        assert_eq!(home["what"], "home");
+        assert!(!p.wakes());
+        // Showing the window again asks nothing twice.
+        p.rest();
+        assert!(p.take_direct(can).is_empty() && !p.wakes());
+        p.answered(Ok(json!({"type": "page", "n": home["n"], "page": {"shelves": []}}).to_string()));
+        assert_eq!(p.page().load, Load::Done);
+        assert!(!p.wakes());
+
+        p.open(Kind::Search("laufey".into()));
+        let search = p.take_direct(can).pop().unwrap();
+        assert!(!p.wakes());
+        p.answered(Err(search));
+        assert!(p.take_direct(can).is_empty(), "a refused request must go to the page");
+        assert!(p.wakes());
+
+        let mut p = Player::of(Service::Spotify, 1.0);
+        p.rest();
+        p.take_direct(can);
+        p.play_song(Item { id: "a".into(), ..Item::default() });
+        assert!(p.wakes(), "sound needs the page");
     }
 }

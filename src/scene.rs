@@ -9,6 +9,16 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::core::{PCWSTR, w};
 use windows_numerics::Matrix3x2;
 
+/// The logo reveal `t` seconds in, over everything, on a display scaled by `k`.
+pub fn reveal(p: &mut Painter, w: f32, h: f32, k: f32, t: f32) {
+    p.fade(1.0 - crate::reveal::handover(t));
+    p.fill(rect(0.0, 0.0, w, h), 0.0, Rgb::BLACK, 1.0);
+    // In steps of four pixels, for which the letters are drawn at their very size.
+    let size = ((w.min(h) * 0.09).clamp(40.0 * k, 96.0 * k) / 4.0).round() * 4.0;
+    crate::reveal::logo(p, w / 2.0, h / 2.0, size, w.min(h) * 0.62, t, crate::look::TEXT);
+    p.unfade();
+}
+
 const UI: &str = "Segoe UI Variable Display";
 pub const ICONS: &str = "Segoe Fluent Icons";
 const CLOCK: Rgb = Rgb(0.60, 0.575, 0.535);

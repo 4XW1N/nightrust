@@ -29,6 +29,8 @@ mod music;
 mod package;
 mod painter;
 mod player;
+#[path = "../../src/reveal.rs"]
+mod reveal;
 #[path = "../../src/styles.rs"]
 mod styles;
 mod thumbs;
@@ -176,10 +178,10 @@ pub extern "system" fn Java_com_nightrust_player_Native_back(env: JNIEnv, _: JCl
     floats(&env, with(|p| p.back().code()).unwrap_or_default())
 }
 
-/// The app was opened: the start screen makes its entrance.
+/// The app was opened: the logo makes its entrance.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nightrust_player_Native_introduce(_: JNIEnv, _: JClass) {
-    with(|p| p.shell.introduce());
+    with(|p| p.introduce());
 }
 
 /// Room taken by Android's own bars.
@@ -265,6 +267,7 @@ pub extern "system" fn Java_com_nightrust_player_Native_refused(mut env: JNIEnv,
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nightrust_player_Native_script(env: JNIEnv, _: JClass) -> jstring {
     let s = with(|p| {
+        p.music.retry();
         if std::mem::take(&mut p.music.refresh) {
             return "reload".to_string();
         }

@@ -1,5 +1,5 @@
 //! `nightrust --shot <what> <seconds> <out.bmp> [lyricsfile.json [style]]`: renders one frame without
-//! opening a window. `what` is a style name, `night`, `desktop`, `player:<image>`, `panel` or
+//! opening a window. `what` is a style name, `night`, `desktop`, `reveal`, `player:<image>`, `panel` or
 //! `library:<items.json>`, whose songs and lists are shown as a search with the first song playing;
 //! `library:<items.json>#<pixels>` scrolls down first. NIGHTRUST_MENU opens a song's menu there. NIGHTRUST_SPOTIFY chooses Spotify. NIGHTRUST_DESIGN and NIGHTRUST_EDGE choose
 //! the look and the edge light by name.
@@ -76,6 +76,10 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
                 let v = View { cy: h * cfg.position, size, h: size * 7.0, shadow: true, ..night };
                 styles::draw(cfg.style, &mut p, &song, t, v, pal);
             }
+            "reveal" => {
+                p.fill(rect(0.0, 0.0, w, h), 0.0, Look::of(cfg.design, pal).raised, 1.0);
+                scene::reveal(&mut p, w, h, 1.0, t);
+            }
             "panel" => {
                 let info = Info {
                     title: "", artist: "", status: Status::Idle, song: &song, t, displays: 1, autostart: false,
@@ -121,7 +125,7 @@ fn library(
     let mut m = Player::new(0.7);
     (m.ready, m.playing) = (true, true);
     let first = shelves.first().and_then(|s| s.items.first()).cloned().ok_or("no songs in file")?;
-    m.play_list(&shelves[0].items, &first.id);
+    m.play_list(&shelves[0].items, 0);
     let state = serde_json::json!({ "type": "state", "state": 1, "id": first.id, "at": t, "length": first.duration });
     m.receive(&state.to_string());
     m.note.clear();
