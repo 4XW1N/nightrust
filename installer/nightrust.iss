@@ -1,6 +1,6 @@
 ; Makes the installer that the animated setup (installer\setup) carries and runs silently.
 ; Run installer\build.ps1 to make the finished nightrust-setup-<version>.exe.
-#define Version "3.1.0"
+#define Version "3.2.0"
 #ifndef Bin
   #define Bin "..\target\release"
 #endif
@@ -38,6 +38,7 @@ Source: "{#Bin}\nightrust.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\vendor\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Bin}\adblock\*"; Excludes: "\_metadata"; DestDir: "{app}\adblock"; Flags: ignoreversion recursesubdirs
 Source: "nightrust.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 
 ; 0.1.0 had the music player as a separate app; it is part of nightrust now.
 [InstallDelete]

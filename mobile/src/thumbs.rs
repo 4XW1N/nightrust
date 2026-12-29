@@ -93,7 +93,7 @@ impl Thumbs {
 /// Google's pictures come in any size, written at the end of the address. Spotify's come in three.
 fn sized(url: &str, size: u32) -> String {
     const ALBUM: &str = "/image/ab67616d0000";
-    if let Some(at) = url.find(ALBUM).map(|i| i + ALBUM.len()).filter(|at| url.contains(".scdn.co") && url.is_char_boundary(at + 4)) {
+    if let Some(at) = url.find(ALBUM).map(|i| i + ALBUM.len()).filter(|at| (url.contains(".scdn.co/") || url.contains(".spotifycdn.com/")) && url.is_char_boundary(at + 4)) {
         return format!("{}{}{}", &url[..at], if size > 300 { "b273" } else { "1e02" }, &url[at + 4..]);
     }
     match url.rfind("=w") {
@@ -148,6 +148,7 @@ mod tests {
         assert_eq!(sized("https://lh3.googleusercontent.com/a=w60-h60-l90-rj", 226), "https://lh3.googleusercontent.com/a=w226-h226-l90-rj");
         assert_eq!(sized("https://i.ytimg.com/vi/x/hq.jpg?s=w1", 226), "https://i.ytimg.com/vi/x/hq.jpg?s=w1");
         assert_eq!(sized("https://i.scdn.co/image/ab67616d00004851abc", 544), "https://i.scdn.co/image/ab67616d0000b273abc");
+        assert_eq!(sized("https://image-cdn-ak.spotifycdn.com/image/ab67616d00004851abc", 544), "https://image-cdn-ak.spotifycdn.com/image/ab67616d0000b273abc");
         assert_eq!(sized("https://i.scdn.co/image/ab67616d0000", 544), "https://i.scdn.co/image/ab67616d0000");
     }
 }

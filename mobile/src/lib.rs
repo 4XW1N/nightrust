@@ -300,11 +300,15 @@ pub extern "system" fn Java_com_nightrust_player_Native_outside(_: JNIEnv, _: JC
 pub extern "system" fn Java_com_nightrust_player_Native_pause(_: JNIEnv, _: JClass) {
     with(|p| p.music.set_playing(false));
 }
-/// 1 previous, 2 play or pause, 3 next, for the buttons in Android's notification.
+/// 1 previous, 3 next, 4 play, 5 pause, for the notification, the lock screen and headsets.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nightrust_player_Native_command(_: JNIEnv, _: JClass, what: jint) {
     use media::Command;
-    with(|p| p.music.command(match what { 1 => Command::Previous, 2 => Command::Toggle, _ => Command::Next }));
+    with(|p| match what {
+        1 => p.music.command(Command::Previous),
+        4 | 5 => p.music.set_playing(what == 4),
+        _ => p.music.command(Command::Next),
+    });
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nightrust_player_Native_seek(_: JNIEnv, _: JClass, to: jfloat) {

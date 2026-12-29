@@ -1,7 +1,8 @@
 [package]
 name = "nightrust-setup"
-version = "3.1.0"
+version = "3.2.0"
 edition = "2024"
+license = "GPL-3.0-only"
 description = "Animated setup for NightRust"
 
 [dependencies]

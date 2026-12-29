@@ -3,6 +3,7 @@
 mod artwork;
 mod beat;
 mod config;
+mod direct;
 mod icons;
 mod keys;
 mod library;
@@ -505,6 +506,8 @@ struct App {
     media: media::Media,
     /// The built-in YouTube Music player.
     player: music::Player,
+    /// Answers lists without Spotify's page, while chosen and signed in.
+    direct: Option<direct::Direct>,
     thumbs: Thumbs,
     keys: Option<keys::Keys>,
     update: update::Shared,
@@ -597,6 +600,7 @@ impl App {
             let mut app = App {
                 palette: cfg.palette(),
                 player: music::Player::of(cfg.service, cfg.volume),
+                direct: None,
                 thumbs: Thumbs::new(),
                 keys: keys::Keys::new(overlay, WM_MEDIA).ok(),
                 update: Arc::new(std::sync::Mutex::new(update::State::Unknown)),
@@ -791,6 +795,7 @@ impl App {
     }
     /// Starts the engine over, which changes of service and ad blocking need.
     fn reopen_web(&mut self) {
+        self.end_direct();
         if self.cfg.built_in() && self.cfg.service == self.player.service {
             self.player.stopped();
         } else {
@@ -809,7 +814,13 @@ impl App {
         }
     }
 
+    fn end_direct(&mut self) {
+        self.direct = None;
+        self.player.end_direct();
+    }
+
     fn ask(&mut self, a: Ask) {
+        self.end_direct();
         self.player.stopped();
         match a {
             Ask::SignIn => web::sign_in(),
@@ -971,7 +982,19 @@ impl App {
         let Some(w) = &mut self.window else { return };
         w.library_drawn = None;
         match n {
-            web::Notice::Message(text) => self.player.receive(&text),
+            web::Notice::Message(text) => {
+                let was = self.player.ready;
+                self.player.receive(&text);
+                if !was && self.player.ready && self.cfg.direct() {
+                    if self.player.signed_in { web::session(|n| push(Event::Web(n))) } else { self.end_direct() }
+                }
+            }
+            web::Notice::Session(cookie) => {
+                if self.cfg.direct() && self.player.signed_in && self.direct.as_ref().is_none_or(|d| d.cookie != cookie) {
+                    self.end_direct();
+                    self.direct = Some(direct::Direct::new(cookie, self.player.zone.clone()));
+                }
+            }
             web::Notice::Still(still) => self.media.still.store(still, Ordering::Relaxed),
             web::Notice::SignedIn => {
                 if web::signing_in() {
@@ -1161,6 +1184,17 @@ impl App {
 
     /// Keeps the hidden page, the media watcher and Windows in step with our own player.
     fn run_player(&mut self) {
+        if let Some(d) = &self.direct {
+            for r in self.player.take_direct(direct::answers) {
+                d.ask(r);
+            }
+            for a in d.done() {
+                self.player.answered(a);
+                if let Some(w) = &mut self.window {
+                    w.library_drawn = None;
+                }
+            }
+        }
         if self.player.wakes() {
             self.open_web();
         } else if self.cfg.built_in() && self.cfg.service == Service::Spotify && !self.player.asleep && !web::signing_in()

@@ -68,7 +68,9 @@
     if (decodeURIComponent(location.pathname.replace(/^\/intl-[^/]+/, '')) !== decodeURIComponent(to)) {
       // What the old page showed must not be taken for the new one.
       const old = new Set(main().querySelectorAll('h1, [data-testid="track-row"], [data-encore-id="listRow"]'));
-      history.pushState({}, '', to);
+      // Spotify starts a song as soon as its page opens, which collides with our own start and leaves the
+      // song stuck at 0:00. This is the mark Spotify itself leaves to say that has been done.
+      history.pushState({}, '', to.startsWith('/track/') ? `${to}?autoplay_ok=1` : to);
       dispatchEvent(new PopStateEvent('popstate', { state: {} }));
       await until(() => ![...old].some(e => e.isConnected), 2500);
     }
@@ -165,30 +167,56 @@
   };
   // The bar's last button plays and pauses.
   const toggle = () => [...bar()?.querySelectorAll('button') ?? []].at(-1)?.click();
+  // The button only toggles, so it is not pressed again before the first press has taken effect.
+  let halted = -1e9;
+  const halt = () => {
+    if (paused() || performance.now() - halted < 700) return;
+    halted = performance.now();
+    toggle();
+  };
+  const resume = () => { halted = -1e9; if (paused()) toggle(); };
   let now = null; // {id, title, label}
   let latest = null; // the id of the song that last started
   // Something short that is not the song asked for.
   const advert = () => !!sound && !paused() && length() > 0 && length() < 62 && showing()[0] !== now?.title;
   const load = async m => {
     const mine = now = { id: m.id, title: null, label: null };
-    const b = await go(`/track/${m.id}`, () => by('track-view') && by('play-button', by('entity-play-button') ?? main()));
+    const button = () => by('track-view') && by('play-button', by('entity-play-button') ?? main());
+    const says = () => button()?.getAttribute('aria-label');
+    const b = await go(`/track/${m.id}`, button);
     if (now !== mine || !m.play) return;
     if (mine.off) { now = null; return; }
     if (!signedIn()) return send({ type: 'error', code: 1000 });
     mine.title = text(main().querySelector('h1'));
     const was = label(), before = length(), stopped = paused(), same = !!mine.title && showing()[0] === mine.title && (latest ?? m.id) === m.id;
     // For the song already there, Spotify's button would pause it.
+    const idle = !same || stopped ? says() : null;
     if (!same || stopped) b.click();
     mine.clicked = true;
     // Between two songs the bar is empty for a moment, and the old song sounds until the new one is there.
     const ours = () => sounding() && !paused() && !advert() && !!label() && (same || label() !== was || (length() > 0 && length() !== before) || (stopped && showing()[0] === mine.title));
     const began = await until(() => now !== mine || ours(), 15000);
     if (now !== mine) return;
-    if (mine.off && !advert()) { now = null; if (!paused()) toggle(); return; }
+    if (mine.off && !advert()) { now = null; halt(); return; }
     if (!began && !advert()) { now = null; return send({ type: 'error', code: 1001 }); }
     if (!began && !await until(() => now !== mine || ours(), 180000)) { now = null; return send({ type: 'error', code: 1001 }); }
     if (now !== mine) return;
-    if (mine.off) { now = null; if (!paused()) toggle(); return; }
+    if (mine.off) { now = null; halt(); return; }
+    // The bar can still name the song before for a while. Spotify's own choice can also push ours out just
+    // after it began: the track page's button then offers to play again, and ours is started once more.
+    for (let tries = 0, took = false; tries < 3; tries++, took = false) {
+      const lost = () => {
+        if (!idle || says() !== idle) { took ||= !!says(); return false; }
+        return took && sounding() && !paused() && !advert();
+      };
+      await until(() => now !== mine || mine.off || !mine.title || lost() || showing()[0] === mine.title, 4000);
+      if (now !== mine || mine.off || !mine.title || !idle || says() !== idle || !sounding() || paused() || advert()) break;
+      if (tries === 2) { now = null; halt(); return send({ type: 'error', code: 1001 }); }
+      button()?.click();
+      await until(() => now !== mine || mine.off || says() !== idle, 3000);
+    }
+    if (now !== mine) return;
+    if (mine.off) { now = null; halt(); return; }
     mine.clicked = false;
     mine.label = label();
     latest = m.id;
@@ -197,6 +225,9 @@
   let last = '';
   setInterval(() => {
     const moving = sounding();
+    // Whatever sounds without having been asked for is Spotify's own choice, often begun a moment after
+    // our song ended. NightRust would still show the old song, so it must not play on.
+    if (!now?.clicked && (now?.label ?? null) === null && !advert()) halt();
     if (!now) return;
     let state = 3, at = 0;
     if (now.label !== null) {
@@ -204,7 +235,7 @@
       if (label() && label() !== now.label) {
         const id = now.id, ad = advert();
         now = null;
-        if (!ad && !paused()) toggle();
+        if (!ad) halt();
         return send({ type: 'state', state: 0, id, at: 0, length: 0 });
       }
       state = moving && !paused() ? 1 : paused() ? 2 : 3;
@@ -237,12 +268,12 @@
         now = null;
         waiting.unshift(m); next(); break;
       case 'get': waiting.push(m); next(); break;
-      case 'play': if (paused()) toggle(); break;
+      case 'play': resume(); break;
       case 'pause':
         // A song still on its way is given up; Play asks for it again.
         for (let i = waiting.length; i--;) if (waiting[i].do === 'load') waiting.splice(i, 1);
         if (now && now.label === null) now.off = true;
-        if (!paused() && !(now?.clicked && !advert())) toggle(); break;
+        if (!(now?.clicked && !advert())) halt(); break;
       case 'seek': if (length()) sound.currentTime = Math.min(m.at, length() - 0.5); break;
       case 'volume': volume = m.to; if (sound) sound.volume = volume / 100; break;
     }

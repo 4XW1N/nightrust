@@ -21,7 +21,7 @@ import android.os.SystemClock;
 public class PlayService extends Service {
     /** What the buttons do; the activity owns the player. */
     interface Buttons {
-        /** 1 previous, 2 play or pause, 3 next. */
+        /** 1 previous, 3 next, 4 play, 5 pause (also a song that is still loading). */
         void press(int what);
         void seek(float to);
     }
@@ -77,9 +77,9 @@ public class PlayService extends Service {
         awake.setReferenceCounted(false);
         session = new MediaSession(this, "NightRust");
         session.setCallback(new MediaSession.Callback() {
-            @Override public void onPlay() { if (!playing) press(2); }
-            @Override public void onPause() { if (playing) press(2); }
-            @Override public void onStop() { if (playing) press(2); }
+            @Override public void onPlay() { press(4); }
+            @Override public void onPause() { press(5); }
+            @Override public void onStop() { press(5); }
             @Override public void onSkipToPrevious() { press(1); }
             @Override public void onSkipToNext() { press(3); }
             @Override public void onSeekTo(long to) { if (buttons != null) buttons.seek(to / 1000f); }
@@ -132,7 +132,7 @@ public class PlayService extends Service {
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setShowWhen(false)
             .addAction(action(android.R.drawable.ic_media_previous, "Previous", 1))
-            .addAction(playing ? action(android.R.drawable.ic_media_pause, "Pause", 2) : action(android.R.drawable.ic_media_play, "Play", 2))
+            .addAction(playing ? action(android.R.drawable.ic_media_pause, "Pause", 5) : action(android.R.drawable.ic_media_play, "Play", 4))
             .addAction(action(android.R.drawable.ic_media_next, "Next", 3))
             .setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken()).setShowActionsInCompactView(0, 1, 2))
             .build();

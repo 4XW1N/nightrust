@@ -94,7 +94,14 @@ It ends up in `target\installer`.
 
 - Contributors: [4XW1N](https://github.com/4XW1N), [advik1710](https://github.com/advik1710)
 - Lyrics: [LRCLIB](https://lrclib.net), and [NetEase Cloud Music](https://music.163.com) as a backup for word timings
+- Direct Spotify lists: translated to Rust from [Meld](https://github.com/advik1710/Meld) (GPL-3.0), a fork of [FrancescoGrazioso/Meld](https://github.com/FrancescoGrazioso/Meld)
 - Large album covers: Apple's iTunes Search
 - Ad blocking: [uBlock Origin Lite](https://github.com/uBlockOrigin/uBOL-home), included unmodified under the GPL-3.0
+
+## License
+
+NightRust is free software under the [GNU General Public License, version 3](LICENSE). It comes with no warranty.
+
+**Load Spotify lists directly** is off unless you switch it on. It uses your Spotify sign-in the way Spotify's web player does. Spotify hasn't approved this: it may break Spotify's terms, put your account at risk or stop working. Use it at your own risk.
 
 NightRust is not affiliated with YouTube, Google, Spotify, Apple or NetEase.

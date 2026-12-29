@@ -428,6 +428,13 @@ pub fn lamp(p: &mut Painter, mo: &mut Motion, at: &mut (f32, f32), input: &Input
 const X: f32 = 20.0;
 /// Height of a row with a switch.
 const TOGGLE: f32 = 32.0;
+/// Below the switch for direct.rs.
+const DISCLAIMER: [&str; 4] = [
+    "Uses your Spotify sign-in the way its web player",
+    "does. Spotify hasn't approved this: it may break its",
+    "terms, put your account at risk or stop working.",
+    "Use it at your own risk. Songs play as before.",
+];
 
 impl Panel {
     /// `k` is device pixels per logical pixel, `h` the visible height in logical pixels.
@@ -497,6 +504,16 @@ impl Panel {
                     changed = true;
                 }
                 y += TOGGLE;
+                if ui.toggle(x, y - 8.0, w, "Load Spotify lists directly (unofficial)", &mut cfg.spotify_direct) {
+                    out.push(Action::Service);
+                    changed = true;
+                }
+                y += TOGGLE;
+                for line in DISCLAIMER {
+                    ui.text(line, x, y - 8.0, 12.0, 400, Align::Left, look.muted);
+                    y += 16.0;
+                }
+                y += 8.0;
             }
         }
 

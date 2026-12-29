@@ -26,6 +26,8 @@ pub enum Notice {
     Message(String),
     /// Google's sign-in is done; the page can come back.
     SignedIn,
+    /// The cookie of the user's Spotify sign-in, asked for with `session`. Never to be stored or shown.
+    Session(String),
     /// The YouTube Music page crashed and has to be loaded again.
     Crashed,
 }
@@ -465,6 +467,31 @@ pub fn sign_out() {
             Ok(())
         }));
         from.GetCookies(PCWSTR::null(), &on_list)
+    });
+}
+
+/// Reads Spotify's sign-in cookie, for direct.rs. Ends in `Session` if there is one.
+pub fn session(notify: Notify) {
+    view(|_, w| unsafe {
+        let jar = w.cast::<ICoreWebView2_2>()?.CookieManager()?;
+        let on_list = GetCookiesCompletedHandler::create(Box::new(move |code, list| {
+            code?;
+            let list = list.ok_or(E_POINTER)?;
+            let mut n = 0;
+            list.Count(&mut n)?;
+            for i in 0..n {
+                let c = list.GetValueAtIndex(i)?;
+                let (mut name, mut value) = (PWSTR::null(), PWSTR::null());
+                c.Name(&mut name)?;
+                if take_pwstr(name) == "sp_dc" {
+                    c.Value(&mut value)?;
+                    notify(Notice::Session(take_pwstr(value)));
+                    break;
+                }
+            }
+            Ok(())
+        }));
+        jar.GetCookies(w!("https://open.spotify.com"), &on_list)
     });
 }
 

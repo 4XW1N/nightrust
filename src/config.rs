@@ -249,6 +249,8 @@ pub struct Config {
     pub spotify_built_in: bool,
     /// Let Spotify's hidden page load its check for robots, which takes about 25 MB.
     pub spotify_check: bool,
+    /// Ask Spotify for lists directly instead of reading them from its hidden page (direct.rs).
+    pub spotify_direct: bool,
     /// On the phone: browse and play Spotify in NightRust. Without it Spotify's own app is used.
     pub spotify_here: bool,
     /// Also show lyrics for music playing outside NightRust, such as in a browser.
@@ -300,6 +302,7 @@ impl Default for Config {
             service: Service::YouTubeMusic,
             spotify_built_in: false,
             spotify_check: false,
+            spotify_direct: false,
             spotify_here: true,
             follow_others: true,
             block_ads: true,
@@ -338,14 +341,29 @@ impl Default for Config {
 }
 
 pub fn data_dir() -> PathBuf {
+    // Tests must never touch the settings of the NightRust in use.
+    if cfg!(test) {
+        return std::env::temp_dir().join("nightrust-tests");
+    }
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     base.join("nightrust")
 }
 
 impl Config {
     pub fn load() -> Config {
-        let path = data_dir().join("config.json");
-        let Ok(text) = std::fs::read_to_string(&path) else { return Config::default() };
+        Config::read(&data_dir().join("config.json"))
+    }
+    fn read(path: &std::path::Path) -> Config {
+        // While another copy saves, the file can be out of reach for a moment.
+        let mut tries = 0;
+        let text = loop {
+            match std::fs::read_to_string(path) {
+                Ok(text) => break text,
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound && tries < 20 => tries += 1,
+                Err(_) => return Config::default(),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
         match serde_json::from_str::<Config>(&text) {
             Ok(mut c) => {
                 if std::mem::take(&mut c.material_you) {
@@ -362,20 +380,39 @@ impl Config {
             }
             Err(_) => {
                 // Keep a hand-edited file with a typo instead of silently overwriting it.
-                let _ = std::fs::rename(&path, path.with_extension("json.bad"));
+                let _ = std::fs::rename(path, path.with_extension("json.bad"));
                 Config::default()
             }
         }
     }
     pub fn save(&self) {
         let _ = std::fs::create_dir_all(data_dir());
+        self.write(&data_dir().join("config.json"));
+    }
+    fn write(&self, path: &std::path::Path) {
         if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(data_dir().join("config.json"), s);
+            // Written beside it and then swapped in, so nobody ever reads half a file.
+            let new = path.with_extension(format!("json.{}", std::process::id()));
+            if std::fs::write(&new, &s).is_err() {
+                return;
+            }
+            for _ in 0..20 {
+                if std::fs::rename(&new, path).is_ok() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let _ = std::fs::remove_file(&new);
+            let _ = std::fs::write(path, s);
         }
     }
     /// Whether NightRust draws the player itself and keeps the service's page hidden.
     pub fn built_in(&self) -> bool {
         self.service == Service::YouTubeMusic || self.spotify_built_in
+    }
+    /// Whether lists come from Spotify directly. Never with Spotify's own page on show.
+    pub fn direct(&self) -> bool {
+        self.service == Service::Spotify && self.spotify_built_in && self.spotify_direct
     }
     /// What the engine keeps out: adverts, or in Spotify's hidden page its check for robots.
     pub fn blocks(&self) -> bool {
@@ -396,6 +433,32 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_survive_being_read_while_they_are_saved() {
+        let dir = std::env::temp_dir().join(format!("nightrust-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let mine = Config { memory_limit: 777, ..Config::default() };
+        mine.write(&path);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let lost = std::thread::scope(|s| {
+            s.spawn(|| {
+                for _ in 0..1500 {
+                    mine.write(&path);
+                }
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            let mut lost = 0;
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                lost += (Config::read(&path).memory_limit != 777) as u32;
+            }
+            lost
+        });
+        let bad = path.with_extension("json.bad").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(lost == 0 && !bad, "{lost} readings lost the settings, set aside: {bad}");
+    }
 
     #[test]
     fn the_design_is_kept() {

@@ -258,7 +258,10 @@ impl Song {
         self.lines.iter().any(|l| l.start <= t && t < l.end)
     }
 
-    fn build(lines: Vec<Vec<Word>>, word_sync: bool) -> Option<Song> {
+    fn build(mut lines: Vec<Vec<Word>>, word_sync: bool) -> Option<Song> {
+        // Damaged files can hold times that are no number or years away.
+        let sound = |t: f32| t.abs() < 1e6;
+        lines.iter_mut().for_each(|l| l.retain(|w| sound(w.start) && sound(w.end)));
         let lines: Vec<Line> = lines.into_iter().filter(|w| !w.is_empty()).map(Line::new).collect();
         if lines.is_empty() {
             return None;
@@ -948,5 +951,62 @@ mod tests {
             println!("{} -> {:?}", t.0, r.as_ref().map(|s| s.as_ref().map(|s| (s.lines.len(), s.word_sync, s.loose))));
         }
         assert!(found.iter().all(|r| matches!(r, Ok(Some(_)))));
+    }
+
+    #[test]
+    fn damaged_lyrics_never_break_anything() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) as usize % below.max(1)
+        };
+        let good = [
+            "[00:01.00]Hello there, my (old) friend\n[00:04.50]♪\n[00:06.00][01:06.00]夜に駆ける 苦（にが）い?\n[00:09.00]مرحبا hello world!\n[ti:x]\n[00:12.00]",
+            "{\"t\":0}\n[1000,3000](1000,500,0)Hel(1500,500,0)lo (2000,900,0)world\n[5000,2000](5000,900,0)苦(5900,100,0)（にが）(6000,900,0)い\n[8000,10](8000,5,0)作词 : x",
+            "version: '1.0'\nlines:\n- text: Hello there\n  start_ms: 1000\n  end_ms: 3000\n  words:\n  - text: 'Hel'\n    start_ms: 1000\n  - text: 'lo '\n    start_ms: 1500\n  - text: there\n    start_ms: 2000\n    end_ms: 2900\n- text: สวัสดีชาวโลก\n  start_ms: 4000\n",
+            "Artist - Song (Official Video) [4K] feat. İ — Album (from \"X\") - Remastered 2011",
+        ];
+        let bits = ["[", "]", "(", ")", ",", ":", "-", " ", "\n", "0", "9", "99999999999", "nan", "inf", "-1", "1e38", "♪", "İ", "（", "）", "苦", "\u{200F}", "م", "?", "!", "\u{0}", "🌙", "[00:00.00]", "(0,0,0)", "text: ", "  "];
+        let mut found = std::collections::BTreeMap::<String, (usize, String)>::new();
+        for _ in 0..40_000 {
+            let mut t: Vec<char> = good[random(good.len())].chars().collect();
+            for _ in 0..1 + random(6) {
+                let (at, n) = (random(t.len()), random(8));
+                let to = (at + n).min(t.len());
+                match random(3) {
+                    0 => drop(t.drain(at..to)),
+                    1 => drop(t.splice(at..at, bits[random(bits.len())].chars())),
+                    _ => drop(t.splice(at..to, bits[random(bits.len())].chars())),
+                }
+            }
+            let t: String = t.into_iter().collect();
+            let run = std::panic::catch_unwind(|| {
+                let mut wrong = vec![];
+                normalize(&Track { title: t.clone(), artist: t.clone(), ..Track::default() });
+                clean_title(&t);
+                let songs: Vec<Song> = [Song::from_lrc(&t), Song::from_yrc(&t), Song::from_lyricsfile(&t)].into_iter().flatten().collect();
+                let donor = Song::from_lyricsfile(good[2]).unwrap();
+                for s in songs {
+                    for s in [s.clone().borrow_words(&donor), donor.clone().borrow_words(&s), s] {
+                        for l in s.lines.iter().chain(&s.phrases) {
+                            let mut order = visual_order(&l.words, l.rtl);
+                            order.sort();
+                            if order != (0..l.words.len()).collect::<Vec<_>>() { wrong.push("words lost in the order"); }
+                            if l.words.is_empty() { wrong.push("an empty line"); }
+                            if l.words.iter().any(|w| !w.start.is_finite() || !w.end.is_finite()) { wrong.push("a time that is no number"); }
+                            if l.words.iter().any(|w| w.end < w.start) { wrong.push("a word ends before it starts"); }
+                        }
+                        if s.phrases.iter().map(|p| p.words.len()).sum::<usize>() != s.words.len() { wrong.push("words lost in phrases"); }
+                    }
+                }
+                wrong
+            });
+            for w in run.unwrap_or(vec!["crash"]) {
+                found.entry(w.into()).or_insert((0, t.clone())).0 += 1;
+            }
+        }
+        assert!(found.is_empty(), "{found:#?}");
     }
 }

@@ -60,7 +60,7 @@ pub fn sized(url: &str, n: u32) -> String {
     // Spotify's album covers come in three sizes, told apart by this part of the address.
     const ALBUM: &str = "/image/ab67616d0000";
     if let Some(i) = url.find(ALBUM).map(|i| i + ALBUM.len())
-        && url.contains(".scdn.co/")
+        && (url.contains(".scdn.co/") || url.contains(".spotifycdn.com/"))
         && url.is_char_boundary(i + 4)
     {
         return format!("{}{}{}", &url[..i], if n > 300 { "b273" } else { "1e02" }, &url[i + 4..]);
@@ -1095,10 +1095,61 @@ mod tests {
     fn pictures() {
         assert_eq!(sized("https://i.scdn.co/image/ab67616d0000485174c7", 160), "https://i.scdn.co/image/ab67616d00001e0274c7");
         assert_eq!(sized("https://i.scdn.co/image/ab67616d00001e0274c7", 1000), "https://i.scdn.co/image/ab67616d0000b27374c7");
+        assert_eq!(sized("https://image-cdn-ak.spotifycdn.com/image/ab67616d0000485174c7", 1000), "https://image-cdn-ak.spotifycdn.com/image/ab67616d0000b27374c7");
         assert_eq!(sized("https://i.scdn.co/image/ab67616d0000", 160), "https://i.scdn.co/image/ab67616d0000");
         assert_eq!(sized("https://lh3.googleusercontent.com/ab=w60-h60-l90-rj", 160), "https://lh3.googleusercontent.com/ab=w160-h160-l90-rj");
         assert_eq!(sized("https://i.ytimg.com/vi/x/sd.jpg", 160), "https://i.ytimg.com/vi/x/sd.jpg");
         let c = square(Cover { w: 4, h: 2, bgra: (0..32).collect() });
         assert_eq!((c.w, c.h, c.bgra[0], c.bgra[8]), (2, 2, 4, 20));
+    }
+
+    #[test]
+    fn random_clicks_and_keys_never_break_it() {
+        let mut p = Painter::new().unwrap();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 20) as usize % below.max(1)
+        };
+        let names = ["", "Song", "مرحبا بالعالم", "夜に駆ける", "🌙🌙", "A very long name that goes on and on and does not fit anywhere at all, not even in the widest list there is"];
+        for round in 0..12 {
+            let (w, h) = [(900, 700), (420, 300), (1600, 900), (200, 120)][round % 4];
+            let target = p.offscreen(w, h).unwrap();
+            let service = if round % 3 == 0 { crate::config::Service::YouTubeMusic } else { crate::config::Service::Spotify };
+            let mut m = Player::of(service, 1.0);
+            m.fetch();
+            let (mut l, mut t) = (Library::default(), Thumbs::new());
+            for _ in 0..220 {
+                match random(9) {
+                    0 => m.receive(r#"{"type":"ready","signed_in":true}"#),
+                    1 | 2 => {
+                        for r in m.take_messages().into_iter().filter(|r| r["do"] == "get") {
+                            let items: Vec<_> = (0..random(40)).map(|k| {
+                                let name = names[random(names.len())];
+                                if random(3) == 0 { serde_json::json!({"list": format!("/playlist/{k}"), "title": name, "artist": name}) } else { serde_json::json!({"id": format!("s{k}"), "title": name, "artist": name, "album": name, "by": "/artist/x", "duration": random(9000)}) }
+                            }).collect();
+                            let shelves: Vec<_> = (0..random(5)).map(|_| serde_json::json!({"title": names[random(names.len())], "items": items})).collect();
+                            m.receive(&serde_json::json!({"type": "page", "n": r["n"], "page": {"title": "T", "shelves": shelves}}).to_string());
+                        }
+                    }
+                    3 => l.char([8, 13, 27, 47, 97, 0xD83C, 0xDF19, 32, 0x645, 1, 22][random(11)], &mut m),
+                    4 => l.key(8 + random(120) as u16, &mut m),
+                    _ => {
+                        let edge = [0.0, 30.0, h as f32 - 40.0][random(3)];
+                        (l.input.x, l.input.y) = (random(w as usize) as f32, if random(2) == 0 { edge } else { random(h as usize) as f32 });
+                        (l.input.press, l.input.down) = (random(2) == 0, random(2) == 0);
+                        (l.input.menu, l.input.wheel) = (random(4) == 0, [0.0, 60.0, -400.0, 1e6][random(4)]);
+                    }
+                }
+                p.begin(&target);
+                l.draw(&mut p, 1.0, w as f32, h as f32, Config::default().palette(), &mut m, &mut t, random(2) == 0);
+                p.end().unwrap();
+                (l.input.press, l.input.menu, l.input.wheel) = (false, false, 0.0);
+                assert!(m.queue.is_empty() || m.at < m.queue.len());
+                assert!(m.position().is_finite() && (0.0..=1.0).contains(&m.volume), "{} {}", m.position(), m.volume);
+            }
+        }
     }
 }

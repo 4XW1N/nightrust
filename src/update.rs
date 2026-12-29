@@ -198,4 +198,18 @@ mod tests {
     fn checksums() {
         assert_eq!(package::sha256(b"abc").unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
+
+    #[test]
+    fn damaged_answers_are_never_installed() {
+        let url = format!("{FILES}v9.9/nightrust-setup-9.exe");
+        let good: Vec<char> = reply("v9.9", &url, "\"sha256:AB\"").chars().collect();
+        for at in 0..good.len() {
+            for with in ["", "\"", "}", "0", "-", "é", "null", "../"] {
+                let t: String = good[..at].iter().copied().chain(with.chars()).chain(good[at + 1..].iter().copied()).collect();
+                if let Ok(Some(r)) = newer(&t, "1.0.0") {
+                    assert!(r.url.starts_with(FILES) && r.size <= MOST, "{t}");
+                }
+            }
+        }
+    }
 }
