@@ -174,6 +174,11 @@ fn shield(main: HWND, on: bool) {
     }
 }
 
+/// For the backdrop, which only has to be black.
+extern "system" fn plain(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let kind = if PANEL_HWND.get() == hwnd {
         Kind::Panel
@@ -555,6 +560,9 @@ struct App {
     update_checked: Option<Instant>,
     p: Painter,
     overlay: HWND,
+    /// Solid black right behind the overlay while a full-screen scene hides the desktop.
+    backdrop: HWND,
+    backdrop_shown: bool,
     /// None only while being replaced: a window can have just one swap chain at a time.
     surface: Option<Surface>,
     size: (f32, f32),
@@ -628,11 +636,21 @@ impl App {
                 hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
                 ..class
             });
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(plain),
+                lpszClassName: w!("nightrust-backdrop"),
+                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                ..class
+            });
             let all = monitors();
             let r = all.get(cfg.display).or(all.first()).copied().unwrap_or(RECT { left: 0, top: 0, right: 1280, bottom: 720 });
             let overlay =
                 create_window(w!("nightrust"), w!("nightrust overlay"), OVERLAY_BASE | OVERLAY_THROUGH, WS_POPUP, None, r)?;
             SetLayeredWindowAttributes(overlay, COLORREF(0), 255, LWA_ALPHA)?;
+            // Owned by a window that is never shown, which keeps it off the taskbar. It isn't a tool window
+            // itself, because live wallpapers don't pause for those.
+            let owner = create_window(w!("STATIC"), w!(""), WS_EX_TOOLWINDOW, WS_POPUP, None, RECT::default())?;
+            let backdrop = create_window(w!("nightrust-backdrop"), w!("NightRust"), WS_EX_TOPMOST, WS_POPUP, Some(owner), r)?;
             let (w, h) = (r.right - r.left, r.bottom - r.top);
             let p = Painter::new()?;
             let surface = Some(p.surface(overlay, w as u32, h as u32, true)?);
@@ -655,6 +673,8 @@ impl App {
                 media,
                 p,
                 overlay,
+                backdrop,
+                backdrop_shown: false,
                 surface,
                 size: (w as f32, h as f32),
                 origin: (r.left, r.top),
@@ -803,6 +823,24 @@ impl App {
         }
     }
 
+    /// The overlay is see-through to Windows even where it is black, so a live wallpaper behind it kept
+    /// playing and could come out in front. An opaque window in between really covers it.
+    fn back(&mut self, on: bool) {
+        if on == self.backdrop_shown {
+            return;
+        }
+        self.backdrop_shown = on;
+        unsafe {
+            if on {
+                let (x, y, w, h) = (self.origin.0, self.origin.1, self.size.0 as i32, self.size.1 as i32);
+                let _ = SetWindowPos(self.overlay, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                let _ = SetWindowPos(self.backdrop, Some(self.overlay), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            } else {
+                let _ = ShowWindow(self.backdrop, SW_HIDE);
+            }
+        }
+    }
+
     /// (Re)creates the overlay's swap chain to fit its display.
     fn place(&mut self) -> Result<()> {
         let all = monitors();
@@ -813,6 +851,8 @@ impl App {
         }
         self.origin = (r.left, r.top);
         self.size = (w as f32, h as f32);
+        // The next frame puts it back at the new place.
+        self.back(false);
         self.interval = refreshes(refresh_rate(*r));
         self.surface = None;
         self.p.flush();
@@ -1488,9 +1528,9 @@ impl App {
         }
 
         if on {
-            let goal = if full { 1.0 } else { 0.0 };
             let step = dt / 0.45;
-            self.curtain = if goal > self.curtain { (self.curtain + step).min(1.0) } else { (self.curtain - step).max(0.0) };
+            self.curtain = if full { (self.curtain + step).min(1.0) } else { (self.curtain - step).max(0.0) };
+            self.back(full && self.curtain >= 1.0);
             self.update_player();
             let curtain = styles::smooth(self.curtain);
             let (w, h) = self.size;
