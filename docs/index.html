@@ -8,97 +8,165 @@
 <meta name="theme-color" content="#000000">
 <link rel="icon" href="favicon.ico">
 <style>
-:root{--rose:#f58c9a;--deep:#b3183f;--soft:#ede8e3;--grey:#a39b96;--line:#2a2426}
+/* Three sizes of type, one accent, twelve columns. */
+:root{--big:clamp(2.9rem,7.4vw,6.4rem);--mid:clamp(1.65rem,3.1vw,2.6rem);--text:1.0625rem;
+--accent:#f58c9a;--ink:#ede8e3;--quiet:#a39b96;--line:#2a2426;--ground:#000;--gap:24px}
+.day{--accent:#b3183f;--ink:#1c1214;--quiet:#685a58;--line:#d9cbc2;--ground:#f3ebe4}
 *{box-sizing:border-box;margin:0}
-html{background:#000;color:var(--soft);font:17px/1.6 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;scroll-behavior:smooth}
-h1,h2,.lyric{font-family:"Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;letter-spacing:-.02em;text-wrap:balance}
-a{color:var(--rose)}
-:focus-visible{outline:2px solid var(--rose);outline-offset:4px;border-radius:4px}
-.hero{position:relative;min-height:100svh;display:grid;place-content:center;justify-items:center;text-align:center;padding:48px 20px;overflow:hidden}
-#sky{position:absolute;inset:0;width:100%;height:100%}
-.hero>:not(#sky){position:relative}
-.moon{width:132px;height:132px}
-h1{font-size:clamp(3rem,10vw,5.5rem);line-height:1.1;font-weight:700;margin-top:12px}
-.lyric{min-height:1.5em;font-size:clamp(1.35rem,4.6vw,2.3rem);font-weight:700;color:var(--rose);margin:12px 0 28px}
-.lyric span{display:inline-block;white-space:pre;animation:melt .55s cubic-bezier(.2,.7,.2,1) both}
-.lyric.out{opacity:0;filter:blur(8px);transition:.35s}
-@keyframes melt{from{opacity:0;filter:blur(12px);transform:translateY(.28em) scale(.8)}}
-.get{display:inline-block;background:var(--rose);color:#1a080d;font-weight:600;text-decoration:none;padding:13px 32px;border-radius:11px;transition:background .15s}
-.get:hover{background:#ffb3bd}
-.small{color:var(--grey);font-size:.9rem;margin-top:14px}
-main{max-width:1080px;margin:auto;padding:0 20px 96px}
-section{padding-top:96px}
-h2{font-size:clamp(1.7rem,4vw,2.5rem);line-height:1.2;margin-bottom:12px}
-p{max-width:62ch}
-section>p{color:var(--grey)}
+html{background:#000;color:var(--ink);font:var(--text)/1.6 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;scroll-behavior:smooth;scroll-padding-top:72px}
+h1,h2,h3{font-size:var(--text);font-weight:600;line-height:1.3}
+h1,h2,.verse p,.pick label,.clock{font-family:"Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;letter-spacing:-.025em;text-wrap:balance}
+h1,.verse p,.clock{font-size:var(--big);line-height:1.04;font-weight:700}
+h2{font-size:var(--mid);line-height:1.15;font-weight:700}
+a{color:var(--accent)}
 img{display:block;width:100%;height:auto}
-.shot{border:1px solid var(--line);border-radius:12px;overflow:hidden;aspect-ratio:16/9}
-.night{margin-top:28px}
-.verse{height:260vh;padding:0}
-.verse p{position:sticky;top:0;min-height:100vh;max-width:none;display:flex;flex-wrap:wrap;align-content:center;gap:0 .26em;font:700 clamp(2.3rem,7.6vw,5.4rem)/1.16 "Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;letter-spacing:-.02em;color:var(--soft)}
-.verse span{--on:1;opacity:calc(.13 + .87*var(--on));filter:blur(calc((1 - var(--on))*5px));transform:translateY(calc((1 - var(--on))*.18em))}
-.verse .hot{color:var(--rose)}
-.tiles{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:16px;margin-top:32px}
-.tile{grid-column:span 2;position:relative;overflow:hidden;border:1px solid var(--line);border-radius:18px;background:#0b090a;transition:transform .35s cubic-bezier(.3,1.7,.5,1),border-color .2s}
-.tile:hover{transform:translateY(-6px) scale(1.025);border-color:var(--rose);z-index:1}
-.style{aspect-ratio:4/3;background:#000}
-.style img{height:100%;object-fit:cover;transform:scale(var(--z,1.25));transform-origin:var(--o,50% 60%)}
-.style h3{position:absolute;left:18px;bottom:14px}
-h3{font-size:1.15rem;line-height:1.3;font-weight:600}
-.does{padding:24px;min-height:250px;display:flex;flex-direction:column}
-.does p{color:var(--grey);margin-top:6px;font-size:.97rem}
-.does.wide{grid-column:span 3}
-.does.short{min-height:0}
-.does.lit{background:var(--rose);border-color:var(--rose);color:#1a080d}
-.does.lit p{color:#4a1420}
-.art{flex:1;min-height:84px;margin-bottom:22px;display:flex;align-items:center;gap:7px}
-.bars{align-items:flex-end}
-.bars i{flex:1;max-width:16px;height:76px;border-radius:5px;background:#1a080d;transform-origin:bottom;animation:beat 1.1s ease-in-out infinite alternate}
-@keyframes beat{from{transform:scaleY(.18)}to{transform:scaleY(1)}}
-.edge i{width:100%;height:84px;border-radius:12px;box-shadow:inset 0 0 26px 2px #d8142e,inset 0 0 0 1px var(--rose);animation:glow 1.8s ease-in-out infinite alternate}
-@keyframes glow{from{opacity:.4}}
-.song{flex-direction:column;align-items:stretch;justify-content:center;gap:14px}
-.song b{font-size:1.3rem;font-weight:700}
-.song i{height:5px;border-radius:3px;background:linear-gradient(var(--rose),var(--rose)) no-repeat 0/100% #2a2426;animation:play 7s linear infinite}
-@keyframes play{from{background-size:0 100%}to{background-size:100% 100%}}
-.idle{font:700 3.6rem/1 "Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;color:var(--rose)}
-.idle small{font-size:1.1rem;color:var(--grey);align-self:flex-end;padding-bottom:8px}
-.look img{aspect-ratio:558/800;object-fit:cover;object-position:top}
-.look h3{padding:14px 18px}
-.gets{display:flex;flex-wrap:wrap;gap:12px;justify-content:center}
-h3+ol{margin-top:8px}
-.ways{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:32px;margin-top:28px}
+:focus-visible{outline:2px solid var(--accent);outline-offset:4px;border-radius:6px}
+.grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:var(--gap);width:100%;max-width:1248px;margin-inline:auto;padding-inline:var(--gap)}
+.night,.day{background:var(--ground);color:var(--ink)}
+.quiet{color:var(--quiet)}
+
+#trail{position:fixed;z-index:4;inset:0;width:100%;height:100%;pointer-events:none}
+.bar{position:fixed;z-index:5;inset:12px 0 auto;pointer-events:none}
+.bar nav{grid-column:1/-1;display:flex;align-items:center;gap:28px;height:52px;margin-inline:-16px;padding-inline:16px;border-radius:16px;pointer-events:auto;transition:background .3s}
+.bar.on nav{background:#0d0a0bf2}
+.bar a{color:#ede8e3;text-decoration:none;background:linear-gradient(#f58c9a,#f58c9a) no-repeat 0 100%/0 2px;transition:background-size .25s;padding:4px 0}
+.bar a:not(.name):hover{background-size:100% 2px}
+.bar .name{display:flex;align-items:center;gap:10px;font-weight:700;margin-right:auto}
+.bar svg{width:24px;height:24px;transition:transform .5s cubic-bezier(.3,1.6,.5,1)}
+.bar .name:hover svg{transform:rotate(-28deg)}
+
+.hero{position:relative;min-height:100svh;display:grid;align-content:end;padding-block:96px 64px;overflow:hidden;overflow:clip}
+#sky{position:absolute;inset:0;width:100%;height:100%}
+.hero .grid{position:relative}
+.hero h1{grid-column:1/span 7}
+.hero .say{grid-column:1/span 5;color:var(--quiet)}
+.hero .act{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:12px 24px}
+.still-moon{position:absolute;left:71%;top:43%;width:min(38vw,64vh);transform:translate(-50%,-50%)}
+.gl .still-moon{display:none}
+.l{display:inline-block;white-space:pre}
+.js .l{animation:melt .6s cubic-bezier(.2,.7,.2,1) both;animation-delay:calc(var(--i)*26ms)}
+@keyframes melt{from{opacity:0;filter:blur(12px);color:var(--accent);transform:translateY(.3em) scale(.82)}}
+.js .late{animation:late .7s .75s both}
+@keyframes late{from{opacity:0;transform:translateY(14px)}}
+
+/* The download button is a sticker on a thick key. Pointing at it peels the corner at --p from the
+   right, along a line leaning 65 degrees; the flap is the peeled part mirrored in that line. Pressing sinks it. */
+@property --p{syntax:"<length>";inherits:true;initial-value:-14px}
+.get{--p:-14px;--fold:calc(100% - var(--p));position:relative;display:inline-block;padding-bottom:8px;color:#1a080d;font-weight:600;line-height:54px;text-decoration:none;white-space:nowrap;-webkit-tap-highlight-color:transparent;transition:--p .45s cubic-bezier(.3,1.3,.5,1)}
+.get::before{content:"";position:absolute;inset:8px 0 0;border-radius:18px;background:#8a1231}
+.get:hover,.get:focus-visible,.get:active,.get.gone{--p:50px}
+.key{position:relative;display:block;height:54px;transition:transform .16s cubic-bezier(.3,1.5,.5,1)}
+.get:active .key,.get.down .key{transform:translateY(7px);transition-duration:.06s}
+.under,.face,.flap{position:absolute;inset:0;border-radius:18px}
+.under{background:#b3183f}
+.face{position:relative;display:block;height:54px;padding:0 60px 0 24px;background:#f58c9a;clip-path:polygon(0 0,calc(var(--fold) + 12.6px) 0,calc(var(--fold) - 12.6px) 100%,0 100%)}
+.curl{position:absolute;inset:0;pointer-events:none;filter:drop-shadow(-2px 3px 3px #1a080d80)}
+.flap{background:linear-gradient(115deg,#d9b9bb,#f7e6e4 70%);background-size:64px 100%;background-position:100% 0;background-repeat:no-repeat;clip-path:polygon(calc(var(--fold) + 12.6px) 0,101% 0,101% 100%,calc(var(--fold) - 12.6px) 100%);transform-origin:var(--fold) 50%;transform:rotate(-65deg) scaleY(-1) rotate(65deg)}
+.get svg{position:absolute;right:18px;top:17px;width:20px;height:20px;fill:none;stroke:#1a080d;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.get .under svg{right:12px;stroke:#fff}
+.get .tick{display:none;stroke-dasharray:20;animation:tick .35s both}
+@keyframes tick{from{stroke-dashoffset:20}}
+.get.gone .under .arrow{display:none}.get.gone .tick{display:block}
+
+/* A song line sung by scrolling, while a circle turns night into day or day into night. */
+.verse{height:250vh}
+.verse>div{position:sticky;top:0;height:100vh;overflow:hidden}
+.side{position:absolute;inset:0;display:grid;align-content:center}
+.side p{grid-column:1/span 10}
+.side+.side{clip-path:circle(calc(var(--open,0)*1%) at var(--from))}
+.w{display:inline-block;opacity:calc(.16 + .84*var(--on,1));transform:translateY(calc((1 - var(--on,1))*.16em))}
+.hot{color:var(--accent)}
+html:not(.js) .verse,html:not(.js) .verse>div{height:auto}
+html:not(.js) .verse>div{position:static}
+html:not(.js) .side{position:static;padding-block:128px 32px}
+html:not(.js) .side+.side{display:none}
+
+section{padding-block:112px;overflow-x:clip}
+section+section{padding-top:32px}
+.head{grid-column:1/span 7}
+.lead{grid-column:1/span 6;color:var(--quiet);margin-bottom:24px}
+.js .head .w{opacity:0}
+.js .head.in .w{opacity:1;animation:melt .6s cubic-bezier(.2,.7,.2,1) both;animation-delay:calc(var(--i)*55ms)}
+
+.stage{grid-column:span 8;position:relative;aspect-ratio:16/9;border-radius:18px;overflow:hidden;background:#000}
+.stage img{position:absolute;inset:0;height:100%;object-fit:cover;opacity:0;transform:scale(1.06);transition:opacity .45s,transform .9s cubic-bezier(.2,.7,.2,1)}
+.pick{grid-column:span 4;border:0;padding:0;min-width:0;display:flex;flex-direction:column;justify-content:space-between}
+.pick legend{position:absolute;clip-path:inset(50%)}
+.pick label{position:relative;display:block;font-size:var(--mid);line-height:1.5;font-weight:700;color:var(--quiet);cursor:pointer;border-radius:6px;transition:color .2s,transform .35s cubic-bezier(.3,1.6,.5,1)}
+.pick label:hover{color:var(--ink);transform:translateX(8px)}
+.pick label:active{transform:translateX(4px)}
+.pick label:has(:checked){color:var(--accent)}
+.pick label:has(:focus-visible){outline:2px solid var(--accent);outline-offset:2px}
+.pick input{position:absolute;opacity:0;pointer-events:none}
+.show:has([value=butter]:checked) .butter,.show:has([value=silk]:checked) .silk,.show:has([value=fisheye]:checked) .fisheye,.show:has([value=wall]:checked) .wall,.show:has([value=constellation]:checked) .constellation,.show:has([value=code]:checked) .code{opacity:1;transform:none}
+
+.lights .pick{grid-column:1/span 4}
+.lights .stage{grid-column:5/span 8}
+
+.look{grid-column:span 4}
+.look img{aspect-ratio:558/800;object-fit:cover;object-position:top;border-radius:18px;transition:transform .5s cubic-bezier(.2,.7,.2,1)}
+.look:hover img{transform:translateY(-8px)}
+.look h3{margin-top:16px}
+
 /* The light is a turning picture behind a black screen that leaves only the edge free. */
 @property --turn{syntax:"<angle>";inherits:false;initial-value:0deg}
-.lamp{aspect-ratio:16/10;background:#000;display:grid;place-items:center}
-.lamp h3{position:relative}
-.lamp i{position:absolute;inset:0;--light:conic-gradient(from var(--turn),transparent 0 8%,#d8142e 24%,var(--rose) 40%,transparent 56%);background:var(--light);animation:turn 6s linear infinite}
-.lamp i::after{content:"";position:absolute;inset:7px;border-radius:12px;background:#000;filter:blur(5px)}
+.lamp{display:grid;place-items:center}
+.lamp i{position:absolute;inset:0;background:var(--light);animation:turn 6s linear infinite;--light:conic-gradient(from var(--turn),#0000 0 8%,#8f4350 24%,#f58c9a 40%,#0000 56%)}
+.lamp::after{content:"";position:absolute;inset:14px;border-radius:16px;background:#000;filter:blur(12px)}
+.lamp .clock{position:relative;z-index:1;font-variant-numeric:tabular-nums}
 @keyframes turn{to{--turn:360deg}}
-.breathe i{--light:linear-gradient(120deg,var(--rose),#d8142e);animation:breathe 2.4s ease-in-out infinite alternate}
 @keyframes breathe{from{opacity:.2}}
-.comet i{--light:conic-gradient(from var(--turn),transparent 0 72%,#d8142e 88%,#ffd9de 99%,transparent);animation-duration:3.2s}
-.waves i{--light:repeating-conic-gradient(from var(--turn),transparent 0deg,#d8142e 30deg,var(--rose) 45deg,transparent 90deg);animation-duration:12s}
-.sparkle i{--light:repeating-conic-gradient(from 4deg,transparent 0 9deg,var(--rose) 11deg,transparent 13deg 24deg);animation:breathe .9s steps(4) infinite alternate}
-.cross i{--light:conic-gradient(from var(--turn),transparent 0 30%,var(--rose) 42%,transparent 50%),conic-gradient(from calc(var(--turn)*-1),transparent 0 30%,#d8142e 42%,transparent 50%);animation-duration:4.5s}
-/* Only hidden when the script is there to bring them back. */
-.js .pop{opacity:0}
-.js .pop.in{opacity:1;animation:pop .75s cubic-bezier(.2,1.5,.4,1) backwards;animation-delay:calc(var(--i,0)*85ms)}
-@keyframes pop{from{opacity:0;transform:translateY(70px) scale(.72) rotate(var(--r,-3deg))}}
-.js .rise{opacity:0;transform:translateY(36px);transition:opacity .7s,transform .7s cubic-bezier(.2,.7,.2,1)}
-.js .rise.in{opacity:1;transform:none}
-ol{margin:20px 0 28px;padding-left:1.3em;color:var(--grey)}
+.show:has([value=breathe]:checked) i{--light:#f58c9a;animation:breathe 2.4s ease-in-out infinite alternate}
+.show:has([value=comet]:checked) i{--light:conic-gradient(from var(--turn),#0000 0 72%,#8f4350 88%,#ffd9de 99%,#0000);animation-duration:3.2s}
+.show:has([value=waves]:checked) i{--light:repeating-conic-gradient(from var(--turn),#0000 0deg,#8f4350 30deg,#f58c9a 45deg,#0000 90deg);animation-duration:12s}
+.show:has([value=sparkle]:checked) i{--light:repeating-conic-gradient(from 4deg,#0000 0 9deg,#f58c9a 11deg,#0000 13deg 24deg);animation:breathe .9s steps(4) infinite alternate}
+.show:has([value=cross]:checked) i{--light:conic-gradient(from var(--turn),#0000 0 30%,#f58c9a 42%,#0000 50%),conic-gradient(from calc(var(--turn)*-1),#0000 0 30%,#8f4350 42%,#0000 50%);animation-duration:4.5s}
+
+/* Two logos on the two sides of one coin. --k sweeps between the drawing (0) and its characters (1). */
+.coin{grid-column:7/span 6;grid-row:1/span 3;position:relative;width:min(100%,520px);aspect-ratio:1;justify-self:end}
+.coin svg,.coin canvas{position:absolute;inset:0;width:100%;height:100%}
+.js .coin{--cut:calc(var(--k,0)*124% - 12%)}
+.js .coin svg{-webkit-mask:linear-gradient(115deg,#0000 calc(var(--cut) - 6%),#000 calc(var(--cut) + 6%));mask:linear-gradient(115deg,#0000 calc(var(--cut) - 6%),#000 calc(var(--cut) + 6%))}
+.js .coin canvas{-webkit-mask:linear-gradient(115deg,#000 calc(var(--cut) - 6%),#0000 calc(var(--cut) + 6%));mask:linear-gradient(115deg,#000 calc(var(--cut) - 6%),#0000 calc(var(--cut) + 6%))}
+.js .coin .ytm,.js .coin.back .spotify{visibility:hidden}
+.js .coin.back .ytm{visibility:visible}
+html:not(.js) .coin{display:flex;gap:var(--gap);align-items:center;aspect-ratio:auto}
+html:not(.js) .coin svg{position:static;flex:1;height:auto}
+html:not(.js) .coin canvas{display:none}
+.players{align-items:start;min-height:min(520px,100vw)}
+.players .head{grid-column:1/span 6;align-self:end}
+.players .lead{grid-column:1/span 5}
+
+.wide{grid-column:1/-1;border-radius:18px;overflow:hidden}
+.js .wide img{transform:scale(calc(1.18 - .18*var(--near,1)))}
+.fact{grid-column:span 4;border-top:1px solid var(--line);padding-block:20px 28px}
+.fact p,.way .quiet{color:var(--quiet);margin-top:6px}
+.way{grid-column:span 6}
+ol{margin:16px 0 28px;padding-left:1.3em;color:var(--quiet)}
 li{padding:4px 0}
-b{color:var(--soft)}
-footer{border-top:1px solid var(--line);padding:28px 20px;color:var(--grey);font-size:.88rem}
-footer p{max-width:1040px;margin:auto}
-footer nav{max-width:1040px;margin:0 auto 14px;display:flex;flex-wrap:wrap;gap:8px 24px}
-@media(max-width:860px){.tile,.does.wide{grid-column:span 3}.tile.look{grid-column:span 2}}
-@media(max-width:560px){section{padding-top:72px}.tiles{gap:12px}.does,.does.wide{grid-column:1/-1;min-height:0}.style h3{left:12px;bottom:9px;font-size:1rem}.look h3{padding:8px 10px;font-size:.88rem}.ways{grid-template-columns:minmax(0,1fr)}}
-.motion{margin-top:18px;padding:8px 14px;border:1px solid var(--line);border-radius:8px;background:none;color:var(--grey);font:inherit;font-size:.9rem;cursor:pointer}
-.motion:hover{color:var(--soft);border-color:var(--grey)}
-html:not(.js) .verse{height:auto}html:not(.js) .verse p{position:static;min-height:60vh}
-html:not(.js),html:not(.js) *{animation:none!important;transition:none!important;scroll-behavior:auto!important}
+li b{color:var(--ink)}
+footer{border-top:1px solid var(--line);padding-block:32px 48px}
+footer p{grid-column:1/span 8;color:var(--quiet)}
+footer div div{grid-column:10/span 3;display:grid;gap:8px;justify-items:start}
+#motion{padding:0;border:0;background:none;color:var(--accent);font:inherit;text-decoration:underline;cursor:pointer}
+
+@media(max-width:820px){
+:root{--gap:16px}
+.bar a:not(.name):not(.keep){display:none}
+.hero{padding-bottom:40px}
+.hero h1,.hero .say,.side p,.head,.lead,.stage,.pick,.way,footer p,footer div div{grid-column:1/-1}
+.still-moon{left:50%;top:30%;width:62vw}
+section{padding-block:72px}
+.pick{display:grid;grid-template-columns:1fr 1fr;column-gap:16px}
+.look,.fact{grid-column:1/-1}
+.looks{display:flex;overflow-x:auto;scroll-snap-type:x mandatory;flex-wrap:nowrap}
+.looks .look{flex:0 0 72%;scroll-snap-align:center}
+.lights .pick{order:2;grid-column:1/-1}
+.lights .stage{grid-column:1/-1}
+.players .head,.players .lead,.coin{grid-column:1/-1;grid-row:auto}
+.coin{justify-self:center;width:min(100%,360px)}
+}
+html:not(.js),html:not(.js) *,html:not(.js) ::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
 </style>
 </head>
 <body>
@@ -109,171 +177,414 @@ try { motion = localStorage.getItem('motion'); } catch {}
 motion = motion ? motion === 'on' : !matchMedia('(prefers-reduced-motion: reduce)').matches;
 document.documentElement.classList.toggle('js', motion);
 </script>
-<header class="hero">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f9b4bd"/><stop offset="1" stop-color="#dd6078"/></linearGradient>
+  <mask id="m"><rect width="32" height="32" fill="#fff"/><circle cx="21" cy="11.5" r="11.5" fill="#000"/></mask>
+  <symbol id="moon" viewBox="0 0 32 32"><circle cx="15.5" cy="16.5" r="14" fill="url(#g)" mask="url(#m)"/></symbol>
+</svg>
+<header class="bar" id="bar"><div class="grid"><nav aria-label="Main">
+  <a class="name" href="#top"><svg aria-hidden="true"><use href="#moon"/></svg>NightRust</a>
+  <a href="#styles">Styles</a><a href="#lights">Lights</a><a class="keep" href="#install">Install</a><a class="keep" href="https://github.com/4XW1N/nightrust">GitHub</a>
+</nav></div></header>
+
+<div class="hero night" id="top">
   <canvas id="sky" aria-hidden="true"></canvas>
-  <svg class="moon" viewBox="0 0 32 32" aria-hidden="true">
-    <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f9b4bd"/><stop offset="1" stop-color="#dd6078"/></linearGradient>
-    <mask id="m"><rect width="32" height="32" fill="#fff"/><circle cx="21" cy="11.5" r="11.5" fill="#000"/></mask></defs>
-    <circle cx="15.5" cy="16.5" r="14" fill="url(#g)" mask="url(#m)"/>
-  </svg>
-  <h1>NightRust</h1>
-  <p class="lyric" id="lyric" aria-hidden="true">Your music, with words that move</p>
-  <div class="gets"><a class="get" href="https://github.com/4XW1N/nightrust/releases/latest">Download for Windows</a><a class="get" href="https://github.com/4XW1N/nightrust/releases/latest">Download for Android</a></div>
-  <p class="small">Windows 10 (1809 or later) and Windows 11, 64-bit. Android 8 or later.</p>
-  <button class="motion" id="motion" type="button" hidden>Play animations</button>
-</header>
+  <svg class="still-moon" viewBox="0 0 32 32" aria-hidden="true"><use href="#moon"/></svg>
+  <div class="grid">
+    <h1 id="title">Lyrics that move with the music</h1>
+    <p class="say late">NightRust plays YouTube Music and Spotify, and puts every word on your screen as it is sung.</p>
+    <div class="act late">
+      <a class="get" id="get" href="https://github.com/4XW1N/nightrust/releases/latest"><span class="key"><span class="under" aria-hidden="true"><svg viewBox="0 0 20 20"><path class="arrow" d="M10 3v9M6 8.5l4 4 4-4M4 16.5h12"/><path class="tick" d="M4.5 10.5l4 4 7-8"/></svg></span><span class="face"><span class="label">Download for Windows</span><svg aria-hidden="true" viewBox="0 0 20 20"><path class="arrow" d="M10 3v9M6 8.5l4 4 4-4M4 16.5h12"/></svg></span><span class="curl" aria-hidden="true"><span class="flap"></span></span></span></a>
+      <a href="#install" id="other">Also for Android</a>
+    </div>
+  </div>
+</div>
+
 <main>
-  <section class="verse" id="verse"><p>Every word lands <span class="hot">exactly</span> when it is <span class="hot">sung.</span></p></section>
-  <section>
-    <h2 class="rise">Six ways to see a song</h2>
-    <p class="rise">Pick a style, and the words take the colours of the album cover. On Windows they float over your desktop.</p>
-    <div class="tiles">
-      <div class="tile style pop" style="--i:0;--r:-4deg"><img src="img/butter.jpg" width="960" height="540" loading="lazy" alt="Lyrics in the Butter style"><h3>Butter</h3></div>
-      <div class="tile style pop" style="--i:1;--r:3deg"><img src="img/silk.jpg" width="960" height="540" loading="lazy" alt="Lyrics in the Silk style"><h3>Silk</h3></div>
-      <div class="tile style pop" style="--i:2;--r:5deg"><img src="img/fisheye.jpg" width="960" height="540" loading="lazy" alt="Lyrics in the Fisheye style"><h3>Fisheye</h3></div>
-      <div class="tile style pop" style="--i:0;--r:-4deg"><img src="img/wall.jpg" width="960" height="540" loading="lazy" alt="Lyrics in the Wall style"><h3>Wall</h3></div>
-      <div class="tile style pop" style="--i:1;--r:3deg"><img src="img/constellation.jpg" width="960" height="540" loading="lazy" alt="Lyrics in the Constellation style"><h3>Constellation</h3></div>
-      <div class="tile style pop" style="--i:2;--r:5deg"><img src="img/code.jpg" width="960" height="540" loading="lazy" alt="Lyrics in the Code style"><h3>Code</h3></div>
-    </div>
-  </section>
-  <section>
-    <h2 class="rise">Three looks</h2>
-    <p class="rise">Liquid glass bends what is behind it. Expressive follows Material 3 and takes its colours from the album cover. Legacy is flat and quiet. Both apps have all three.</p>
-    <div class="tiles">
-      <div class="tile look pop" style="--i:0;--r:-4deg"><img src="img/look-glass.jpg" width="558" height="960" loading="lazy" alt="NightRust's settings in the Liquid glass look"><h3>Liquid glass</h3></div>
-      <div class="tile look pop" style="--i:1;--r:3deg"><img src="img/look-expressive.jpg" width="558" height="960" loading="lazy" alt="NightRust's settings in the Expressive look"><h3>Expressive</h3></div>
-      <div class="tile look pop" style="--i:2;--r:5deg"><img src="img/look-legacy.jpg" width="558" height="960" loading="lazy" alt="NightRust's settings in the Legacy look"><h3>Legacy</h3></div>
-    </div>
-  </section>
-  <section>
-    <h2 class="rise">Six lights for the edges</h2>
-    <p class="rise">Choose how the light moves around your screen, how thick it is and how far it glows.</p>
-    <div class="tiles">
-      <div class="tile lamp chase pop" style="--i:0;--r:-4deg"><i aria-hidden="true"></i><h3>Chase</h3></div>
-      <div class="tile lamp breathe pop" style="--i:1;--r:3deg"><i aria-hidden="true"></i><h3>Breathe</h3></div>
-      <div class="tile lamp comet pop" style="--i:2;--r:5deg"><i aria-hidden="true"></i><h3>Comet</h3></div>
-      <div class="tile lamp waves pop" style="--i:0;--r:-4deg"><i aria-hidden="true"></i><h3>Waves</h3></div>
-      <div class="tile lamp sparkle pop" style="--i:1;--r:3deg"><i aria-hidden="true"></i><h3>Sparkle</h3></div>
-      <div class="tile lamp cross pop" style="--i:2;--r:5deg"><i aria-hidden="true"></i><h3>Cross</h3></div>
-    </div>
-  </section>
-  <section>
-    <h2 class="rise">When you step away</h2>
-    <p class="rise">The night screen turns your display into a clock with lyrics and a soft glow. On Windows, the full-screen player can also open by itself once the computer has been idle for as long as you choose.</p>
-    <div class="shot night pop"><img src="img/night.jpg" width="1600" height="900" loading="lazy" alt="The night screen: a clock above animated lyrics, with a rose glow along the edges"></div>
-  </section>
-  <section>
-    <h2 class="rise">What it does on Windows</h2>
-    <div class="tiles">
-      <div class="tile does wide pop"><div class="art song" aria-hidden="true"><b>Hold the moon in your open hand</b><i></i></div><h3>Plays your music</h3><p>YouTube Music or Spotify, in NightRust's own window, with your own account.</p></div>
-      <div class="tile does wide lit pop" style="--i:1;--r:3deg"><div class="art bars" aria-hidden="true"><i style="animation-delay:-200ms;animation-duration:900ms"></i><i style="animation-delay:-700ms;animation-duration:1150ms"></i><i style="animation-delay:-100ms;animation-duration:760ms"></i><i style="animation-delay:-950ms;animation-duration:1300ms"></i><i style="animation-delay:-450ms;animation-duration:840ms"></i><i style="animation-delay:-1200ms;animation-duration:1010ms"></i><i style="animation-delay:-300ms;animation-duration:1220ms"></i><i style="animation-delay:-820ms;animation-duration:700ms"></i><i style="animation-delay:-560ms;animation-duration:1080ms"></i></div><h3>Moves with the loudness</h3><p>The glow swells when the song does.</p></div>
-      <div class="tile does pop"><div class="art edge" aria-hidden="true"><i></i></div><h3>Lights the edges</h3><p>Light runs around your screen in the colours of the album cover.</p></div>
-      <div class="tile does pop" style="--i:1;--r:4deg"><div class="art idle" aria-hidden="true">1–60 <small>min</small></div><h3>Opens when you leave</h3><p>The full-screen player appears after the idle time you set.</p></div>
-      <div class="tile does pop" style="--i:2;--r:-5deg"><div class="art idle" aria-hidden="true">No ads</div><h3>Blocks ads</h3><p>uBlock Origin Lite is built into the player. Some ads may still get through, and you can switch it off.</p></div>
-      <div class="tile does wide short pop"><h3>Follows other players</h3><p>Music playing in your browser or another app gets lyrics too.</p></div>
-      <div class="tile does wide short pop" style="--i:1;--r:3deg"><h3>Stays out of the way</h3><p>Clicks pass straight through the lyrics to whatever is behind them.</p></div>
-    </div>
-  </section>
-  <section>
-    <h2 class="rise">Install it</h2>
-    <div class="ways"><div>
-    <h3>On Windows</h3>
+<div class="night"><section id="players"><div class="grid players">
+  <h2 class="head">Spotify or YouTube Music</h2>
+  <p class="lead">Sign in to either one with your own account, and switch between them whenever you like.</p>
+  <div class="coin" id="coin" role="img" aria-label="The Spotify logo turning into the YouTube Music logo">
+    <svg class="spotify" viewBox="0 0 24 24"><path fill="#1ed760" d="M12 0C5.4 0 0 5.4 0 12s5.4 12 12 12 12-5.4 12-12S18.66 0 12 0zm5.521 17.34c-.24.359-.66.48-1.021.24-2.82-1.74-6.36-2.101-10.561-1.141-.418.122-.779-.179-.899-.539-.12-.421.18-.78.54-.9 4.56-1.021 8.52-.6 11.64 1.32.42.18.479.659.301 1.02zm1.44-3.3c-.301.42-.841.6-1.262.3-3.239-1.98-8.159-2.58-11.939-1.38-.479.12-1.02-.12-1.14-.6-.12-.48.12-1.021.6-1.141C9.6 9.9 15 10.561 18.72 12.84c.361.181.54.78.241 1.2zm.12-3.36C15.24 8.4 8.82 8.16 5.16 9.301c-.6.179-1.2-.181-1.38-.721-.18-.601.18-1.2.72-1.381 4.26-1.26 11.28-1.02 15.721 1.621.539.3.719 1.02.419 1.56-.299.421-1.02.599-1.559.3z"/></svg>
+    <svg class="ytm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.3" fill="#ffffff"/><path fill="#ff0033" d="M12 0C5.376 0 0 5.376 0 12s5.376 12 12 12 12-5.376 12-12S18.624 0 12 0zm0 19.104c-3.924 0-7.104-3.18-7.104-7.104S8.076 4.896 12 4.896s7.104 3.18 7.104 7.104-3.18 7.104-7.104 7.104zm0-13.332c-3.432 0-6.228 2.796-6.228 6.228S8.568 18.228 12 18.228s6.228-2.796 6.228-6.228S15.432 5.772 12 5.772zM9.684 15.54V8.46L15.816 12l-6.132 3.54z"/></svg>
+    <canvas></canvas>
+  </div>
+</div></section></div>
+<div class="verse" data-from="50% 100%"><div>
+  <div class="side night"><div class="grid"><p>Every word lands <span class="hot">exactly</span> when it is <span class="hot">sung</span></p></div></div>
+</div></div>
+
+<div class="day">
+<section id="styles"><div class="grid show">
+  <h2 class="head">Six ways to see a song</h2>
+  <p class="lead">Pick a style, and the words take the colours of the album cover. On Windows they float over your desktop.</p>
+  <div class="stage">
+    <img class="butter" src="img/butter.jpg" width="960" height="540" loading="lazy" alt="Lyrics in the Butter style">
+    <img class="silk" src="img/silk.jpg" width="960" height="540" loading="lazy" alt="Lyrics in the Silk style">
+    <img class="fisheye" src="img/fisheye.jpg" width="960" height="540" loading="lazy" alt="Lyrics in the Fisheye style">
+    <img class="wall" src="img/wall.jpg" width="960" height="540" loading="lazy" alt="Lyrics in the Wall style">
+    <img class="constellation" src="img/constellation.jpg" width="960" height="540" loading="lazy" alt="Lyrics in the Constellation style">
+    <img class="code" src="img/code.jpg" width="960" height="540" loading="lazy" alt="Lyrics in the Code style">
+  </div>
+  <fieldset class="pick"><legend>Lyrics style</legend>
+    <label><input type="radio" name="style" value="butter" checked>Butter</label>
+    <label><input type="radio" name="style" value="silk">Silk</label>
+    <label><input type="radio" name="style" value="fisheye">Fisheye</label>
+    <label><input type="radio" name="style" value="wall">Wall</label>
+    <label><input type="radio" name="style" value="constellation">Constellation</label>
+    <label><input type="radio" name="style" value="code">Code</label>
+  </fieldset>
+</div></section>
+<section>
+  <div class="grid"><h2 class="head">Three looks</h2>
+  <p class="lead">Both apps have all three, and you can switch at any time.</p></div>
+  <div class="grid looks">
+    <div class="look"><img src="img/look-glass.jpg" width="558" height="960" loading="lazy" alt="NightRust's settings in the Liquid glass look"><h3>Liquid glass</h3><p class="quiet">Bends what is behind it.</p></div>
+    <div class="look"><img src="img/look-expressive.jpg" width="558" height="960" loading="lazy" alt="NightRust's settings in the Expressive look"><h3>Expressive</h3><p class="quiet">Follows Material 3, coloured by the album cover.</p></div>
+    <div class="look"><img src="img/look-legacy.jpg" width="558" height="960" loading="lazy" alt="NightRust's settings in the Legacy look"><h3>Legacy</h3><p class="quiet">Flat and quiet.</p></div>
+  </div>
+</section>
+</div>
+
+<div class="verse" data-from="78% 0%"><div>
+  <div class="side day"><div class="grid"><p>Then the room goes dark and the <span class="hot">edges</span> light up</p></div></div>
+</div></div>
+
+<div class="night">
+<section id="lights"><div class="grid show lights">
+  <h2 class="head">Six lights for the edges</h2>
+  <p class="lead">Choose how the light moves around your screen, how thick it is and how far it glows.</p>
+  <fieldset class="pick"><legend>Edge light</legend>
+    <label><input type="radio" name="light" value="chase" checked>Chase</label>
+    <label><input type="radio" name="light" value="breathe">Breathe</label>
+    <label><input type="radio" name="light" value="comet">Comet</label>
+    <label><input type="radio" name="light" value="waves">Waves</label>
+    <label><input type="radio" name="light" value="sparkle">Sparkle</label>
+    <label><input type="radio" name="light" value="cross">Cross</label>
+  </fieldset>
+  <div class="stage lamp" aria-hidden="true"><i></i><span class="clock" id="clock">23:48</span></div>
+</div></section>
+<section><div class="grid">
+  <h2 class="head">When you step away</h2>
+  <p class="lead">The night screen turns your display into a clock with lyrics and a soft glow. On Windows it can open by itself after 1 to 60 idle minutes.</p>
+  <div class="wide" id="wide"><img src="img/night.jpg" width="1600" height="900" loading="lazy" alt="The night screen: a clock above animated lyrics, with a rose glow along the edges"></div>
+</div></section>
+<section><div class="grid">
+  <h2 class="head" style="margin-bottom:16px">What it does on Windows</h2><span style="grid-column:1/-1"></span>
+  <div class="fact"><h3>Plays your music</h3><p>YouTube Music or Spotify, in NightRust's own window, with your own account.</p></div>
+  <div class="fact"><h3>Moves with the loudness</h3><p>The glow swells when the song does.</p></div>
+  <div class="fact"><h3>Blocks ads</h3><p>uBlock Origin Lite is built into the player. Some ads may still get through, and you can switch it off.</p></div>
+  <div class="fact"><h3>Follows other players</h3><p>Music playing in your browser or another app gets lyrics too.</p></div>
+  <div class="fact"><h3>Stays out of the way</h3><p>Clicks pass straight through the lyrics to whatever is behind them.</p></div>
+  <div class="fact"><h3>Keeps to a memory limit</h3><p>Choose how much memory it may use when you install it, from 400 MB.</p></div>
+</div></section>
+<section id="install"><div class="grid">
+  <h2 class="head" style="margin-bottom:16px">Install it</h2><span style="grid-column:1/-1"></span>
+  <div class="way"><h3>On Windows</h3><p class="quiet">Windows 10 (1809 or later) or Windows 11, 64-bit.</p>
     <ol>
       <li>Download <b>nightrust-setup</b> from the latest release and open it.</li>
       <li>The file isn't signed, so Windows may show a warning. Choose <b>More info</b>, then <b>Run anyway</b>.</li>
-      <li>Choose a folder and a memory limit (400 MB or more) if you want different ones, then press <b>Install</b>. No administrator rights needed.</li>
+      <li>Change the folder or memory limit if you like, then press <b>Install</b>. No administrator rights needed.</li>
     </ol>
-    <a class="get" href="https://github.com/4XW1N/nightrust/releases/latest">Download for Windows</a>
-    </div><div>
-    <h3>On Android</h3>
+    <a class="get" href="https://github.com/4XW1N/nightrust/releases/latest"><span class="key"><span class="under" aria-hidden="true"><svg viewBox="0 0 20 20"><path class="arrow" d="M10 3v9M6 8.5l4 4 4-4M4 16.5h12"/><path class="tick" d="M4.5 10.5l4 4 7-8"/></svg></span><span class="face"><span class="label">Download for Windows</span><svg aria-hidden="true" viewBox="0 0 20 20"><path class="arrow" d="M10 3v9M6 8.5l4 4 4-4M4 16.5h12"/></svg></span><span class="curl" aria-hidden="true"><span class="flap"></span></span></span></a></div>
+  <div class="way"><h3>On Android</h3><p class="quiet">Android 8 or later.</p>
     <ol>
       <li>On your phone, download the file ending in <b>.apk</b> from the latest release and open it.</li>
       <li>Allow your browser or file app to install apps if Android asks.</li>
       <li>Press <b>Install</b>. It also updates an older NightRust.</li>
     </ol>
-    <a class="get" href="https://github.com/4XW1N/nightrust/releases/latest">Download for Android</a>
-    </div></div>
-  </section>
+    <a class="get" href="https://github.com/4XW1N/nightrust/releases/latest"><span class="key"><span class="under" aria-hidden="true"><svg viewBox="0 0 20 20"><path class="arrow" d="M10 3v9M6 8.5l4 4 4-4M4 16.5h12"/><path class="tick" d="M4.5 10.5l4 4 7-8"/></svg></span><span class="face"><span class="label">Download for Android</span><svg aria-hidden="true" viewBox="0 0 20 20"><path class="arrow" d="M10 3v9M6 8.5l4 4 4-4M4 16.5h12"/></svg></span><span class="curl" aria-hidden="true"><span class="flap"></span></span></span></a></div>
+</div></section>
+</div>
 </main>
-<footer><nav aria-label="Legal"><a href="privacy.html">Privacy policy</a><a href="terms.html">Terms of service</a></nav><p>Song titles and artists are sent to LRCLIB, and to NetEase Cloud Music as a backup, to find lyrics and to Apple's music catalogue to find covers. NightRust is not affiliated with YouTube, Spotify, Apple or NetEase. uBlock Origin Lite is included in the Windows app, unmodified, under the GPL-3.0.</p></footer>
+<footer class="night"><div class="grid"><p>Song titles and artists are sent to LRCLIB, and to NetEase Cloud Music as a backup, to find lyrics and to Apple's music catalogue to find covers. NightRust is not affiliated with YouTube, Spotify, Apple or NetEase. uBlock Origin Lite is included in the Windows app, unmodified, under the GPL-3.0.</p>
+<div><a href="privacy.html">Privacy policy</a><a href="terms.html">Terms of service</a><button id="motion" type="button" hidden></button></div></div></footer>
+
+<script id="glass" type="x-shader">
+precision highp float;
+uniform vec2 C, M; uniform float S, T, G; uniform sampler2D W;
+const vec2 CUT = vec2(.39, .36);
+mat3 turn;
+float hash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float shape(vec3 p) {
+  p = turn * p;
+  float a = length(p.xy) - 1., b = .82 - length(p.xy - CUT), h = max(.07 - abs(a - b), 0.) / .07;
+  float d = max(a, b) + h * h * .0175;
+  return length(vec2(max(d + .34, 0.), p.z)) - .34;
+}
+vec3 normal(vec3 p) {
+  vec2 e = vec2(.002, -.002);
+  return normalize(e.xyy * shape(p + e.xyy) + e.yyx * shape(p + e.yyx) + e.yxy * shape(p + e.yxy) + e.xxx * shape(p + e.xxx));
+}
+float stars(vec2 p) {
+  vec2 g = p * 7. + vec2(T * .05, 0.), c = floor(g);
+  float r = hash(c);
+  vec2 o = vec2(hash(c + 3.1), hash(c + 7.7)) * .8 + .1;
+  return step(.62, r) * smoothstep(.055 * r, 0., length(g - c - o)) * (.55 + .45 * sin(T * 1.3 + r * 40.));
+}
+float words(vec2 p) {
+  vec2 u = p / vec2(2.6, 1.95) + .5;
+  vec2 k = step(vec2(0.), u) * step(u, vec2(1.));
+  return texture2D(W, u).a * k.x * k.y;
+}
+vec3 light(vec3 r) {
+  vec3 c = vec3(1., .93, .9) * smoothstep(.45, .95, dot(r, normalize(vec3(-.5, .8, .35))));
+  c += vec3(.96, .45, .53) * smoothstep(.2, 1., dot(r, normalize(vec3(-.7, -.6, .1)))) * .9;
+  float a = T * .9;
+  c += vec3(1., .62, .68) * pow(max(dot(normalize(r.xy + 1e-4), vec2(cos(a), sin(a))), 0.), 10.) * 1.6;
+  return c;
+}
+void main() {
+  vec2 p = (gl_FragCoord.xy - C) / S;
+  float cx = cos(M.x), sx = sin(M.x), cy = cos(M.y), sy = sin(M.y);
+  turn = mat3(cx, 0., sx, 0., 1., 0., -sx, 0., cx) * mat3(1., 0., 0., 0., cy, -sy, 0., sy, cy);
+  vec3 col = vec3(.93, .87, .85) * stars(p) + vec3(.96, .55, .6) * words(p) * .3;
+  col += vec3(.96, .4, .48) * .1 * exp(-dot(p, p) * .7);
+  if (dot(p, p) < 1.3) {
+    vec3 o = vec3(p, 1.1), d = vec3(0., 0., -1.);
+    float t = 0., s = 1., near = 1.;
+    for (int i = 0; i < 56; i++) { s = shape(o + d * t); near = min(near, s); if (s < .001 || t > 2.3) break; t += s * .9; }
+    if (s < .004) {
+      vec3 a = o + d * t, n = normal(a), q = refract(d, n, .69);
+      float k = .03;
+      for (int i = 0; i < 36; i++) { s = -shape(a + q * k); if (s < .001) break; k += max(s, .004); }
+      vec3 b = a + q * k, m = -normal(b), e = refract(q, m, 1.45);
+      if (dot(e, e) < .1) e = reflect(q, m);
+      e.z = min(e.z, -.3);
+      vec2 far = e.xy * (b.z + 1.) / -e.z;
+      vec3 through = vec3(words(b.xy + far * .985), words(b.xy + far), words(b.xy + far * 1.015));
+      through *= smoothstep(.12, .5, n.z);
+      float f = .04 + .96 * pow(1. - max(n.z, 0.), 3.);
+      col = vec3(.17, .055, .075) * (.35 + k) + through * vec3(1.05, .82, .84);
+      col += vec3(.9, .8, .8) * stars(b.xy + far) + light(reflect(d, n)) * (f + .1) + light(reflect(q, m)) * .22;
+    } else {
+      col += vec3(.96, .5, .58) * (exp(-near * 9.) * .16 * smoothstep(1.3, .9, dot(p, p)) + max(1. - near * S / 1.5, 0.) * .4);
+    }
+  }
+  gl_FragColor = vec4(col * G, 1.);
+}
+</script>
 <script>
-const still = !motion, toggle = document.getElementById('motion');
+const $ = id => document.getElementById(id), root = document.documentElement, clamp = x => Math.min(1, Math.max(0, x));
+const still = !motion, toggle = $('motion');
 toggle.textContent = still ? 'Play animations' : 'Stop animations';
 toggle.hidden = false;
 toggle.onclick = () => { try { localStorage.setItem('motion', still ? 'on' : 'off'); } catch {} location.reload(); };
-if (!still) {
-  const seen = new IntersectionObserver(all => {
-    for (const e of all) if (e.isIntersecting) { e.target.classList.add('in'); seen.unobserve(e.target); }
-  }, {rootMargin: '0px 0px -8% 0px'});
-  document.querySelectorAll('.pop, .rise').forEach(e => seen.observe(e));
 
-  // The verse is sung by scrolling, and the hero sinks away behind it.
-  const verse = document.getElementById('verse'), line = verse.firstElementChild;
-  const words = [...line.childNodes].flatMap(n => n.textContent.trim().split(/\s+/).filter(Boolean).map(t => {
-    const w = document.createElement('span');
-    w.textContent = t;
-    w.className = n.className || '';
-    return w;
-  }));
-  line.replaceChildren(...words.flatMap(w => [w, ' ']));
-  const hero = document.querySelector('.hero'), moon = document.querySelector('.moon');
-  const clamp = x => Math.min(1, Math.max(0, x));
-  let queued = false;
-  const scrolled = () => {
-    queued = false;
-    const h = innerHeight, r = verse.getBoundingClientRect(), t = clamp((h * .45 - r.top) / (r.height - h * .75));
-    words.forEach((w, i) => w.style.setProperty('--on', clamp(t * (words.length + 1) - i).toFixed(3)));
-    const away = clamp(scrollY / h);
-    moon.style.transform = `translateY(${away * h * .32}px) rotate(${away * -50}deg) scale(${1 + away * .9})`;
-    hero.style.opacity = 1 - away * .85;
+// The first button is for the device that is looking.
+if (/Android/i.test(navigator.userAgent)) { $('get').querySelector('.label').textContent = 'Download for Android'; $('other').textContent = 'Also for Windows'; }
+for (const get of document.querySelectorAll('.get')) {
+  const label = get.querySelector('.label'), says = label.textContent;
+  const ready = () => { get.classList.remove('gone', 'down'); label.textContent = says; get.style.minWidth = ''; };
+  get.onclick = () => {
+    get.style.minWidth = get.offsetWidth + 'px';
+    get.classList.add('gone', 'down'); label.textContent = 'Opening GitHub';
+    setTimeout(() => get.classList.remove('down'), 160); setTimeout(ready, 4000);
   };
-  addEventListener('scroll', () => { if (!queued) { queued = true; requestAnimationFrame(scrolled); } }, {passive: true});
-  addEventListener('resize', scrolled);
-  scrolled();
+  addEventListener('pageshow', ready);
+}
+
+const tell = () => { $('clock').textContent = new Date().toTimeString().slice(0, 5); };
+tell(); setInterval(tell, 10000);
+
+// Words stay whole when a line wraps. Screen readers get the sentence, not its pieces.
+function split(el, letters) {
+  let n = 0;
+  if (el.matches('h1,h2')) el.setAttribute('aria-label', el.textContent);
+  const parts = [...el.childNodes].flatMap(c => c.textContent.trim().split(/\s+/).filter(Boolean).flatMap(t => {
+    const w = document.createElement('span');
+    w.className = 'w ' + (c.className || '');
+    w.style.setProperty('--i', n);
+    if (letters) w.replaceChildren(...[...t].map(x => { const s = document.createElement('span'); s.className = 'l'; s.textContent = x; s.style.setProperty('--i', n++); return s; }));
+    else { w.textContent = t; n++; }
+    if (el.matches('h1,h2')) w.setAttribute('aria-hidden', 'true');
+    return [w, ' '];
+  }));
+  el.replaceChildren(...parts);
+}
+
+const verses = [...document.querySelectorAll('.verse')], bar = $('bar'), hero = $('top'), wide = $('wide');
+let away = 0;
+if (!still) {
+  split($('title'), true);
+  const seen = new IntersectionObserver(all => { for (const e of all) if (e.isIntersecting) { e.target.classList.add('in'); seen.unobserve(e.target); } }, {rootMargin: '0px 0px -12% 0px'});
+  document.querySelectorAll('.head').forEach(h => { split(h); seen.observe(h); });
+  for (const v of verses) {
+    const box = v.firstElementChild, a = box.firstElementChild;
+    split(a.querySelector('p'));
+    const b = a.cloneNode(true);
+    b.setAttribute('aria-hidden', 'true');
+    b.classList.toggle('day'); b.classList.toggle('night');
+    b.style.setProperty('--from', v.dataset.from);
+    box.append(b);
+    v.sides = [a, b].map(s => [...s.querySelectorAll('.w')]);
+  }
+}
+// The coin: Spotify, its characters, a flip to YouTube Music's characters, YouTube Music, and back again.
+// The characters are drawn by ascii.rest (ascii.js), which stops by itself while the coin is off screen.
+function coin() {
+  const box = $('coin'), [front, back] = [...box.querySelectorAll('svg')].map(x => x.innerHTML), HALF = 7;
+  const ease = (t, a, b) => { const x = clamp((t - a) / (b - a)); return x * x * (3 - 2 * x); };
+  const angle = t => { const n = Math.floor(t / HALF); return Math.PI * (n + ease(t - n * HALF, 3.1, 4.5)); };
+  const side = sign => t => ({scale: [Math.max(sign * Math.cos(angle(t)), 0), 1]});
+  const art = ascii.parseSvg(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g id="s">${front}</g><g id="y">${back}</g></svg>`);
+  const look = {fit: 'viewBox', '#s': {motion: side(1), period: HALF * 2}, '#y': {motion: side(-1), period: HALF * 2}, '#ffffff': {char: '+'}};
+  const show = ascii.piece({name: 'coin', cols: 80, rows: 40, fps: 60, palette: ascii.svgPalette(art, look)}, (t, s) => {
+    const at = t % HALF;
+    box.style.setProperty('--k', ease(at, 1.3, 2.4) - ease(at, 5.2, 6.3));
+    box.classList.toggle('back', Math.cos(angle(t)) < 0);
+    ascii.drawSvg(s, art, t, look);
+  });
+  ascii.mount(box.querySelector('canvas'), show, {motion: true});
 }
 if (!still) {
-  const lines = ['Your music, with words that move', 'Quiet street, the city sleeps', 'Radio on and the lights down low', 'Hold the moon in your open hand', 'Every star is a window glowing'];
-  const el = document.getElementById('lyric');
-  let n = 0;
-  const show = () => {
-    el.classList.remove('out');
-    let i = 0;
-    // Words stay whole when the line wraps; letters inside them arrive one by one.
-    el.replaceChildren(...lines[n++ % lines.length].split(' ').flatMap(word => {
-      const w = document.createElement('span');
-      w.style.animation = 'none';
-      for (const c of word) {
-        const s = document.createElement('span');
-        s.textContent = c;
-        s.style.animationDelay = `${i++ * 45}ms`;
-        w.append(s);
-      }
-      return [w, ' '];
-    }));
-    setTimeout(() => el.classList.add('out'), 3600);
-    setTimeout(show, 4000);
-  };
-  show();
+  const near = new IntersectionObserver(all => {
+    if (!all.some(e => e.isIntersecting)) return;
+    near.disconnect();
+    const s = document.createElement('script');
+    s.src = 'ascii.js'; s.onload = coin;
+    document.head.append(s);
+  }, {rootMargin: '600px'});
+  near.observe($('coin'));
 }
-const cv = document.getElementById('sky'), cx = cv.getContext('2d');
-const stars = Array.from({length: 170}, () => ({u: Math.random(), a: Math.random() * 7, d: .35 + Math.random() * .65, r: Math.random()}));
-function draw(ms) {
-  const k = devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
-  if (cv.width !== Math.round(w * k) || cv.height !== Math.round(h * k)) { cv.width = Math.round(w * k); cv.height = Math.round(h * k); }
-  cx.setTransform(k, 0, 0, k, 0, 0);
-  cx.clearRect(0, 0, w, h);
-  for (const s of stars) {
-    const u = (s.u + ms / 1000 * .018 * s.d) % 1, d = 60 + u * u * Math.hypot(w, h) * .6;
-    cx.globalAlpha = Math.min(1, u * 5) * s.d * (.65 + .35 * Math.sin(ms / 700 + s.a * 9)) * .85;
-    cx.fillStyle = s.r > .5 ? '#f5b9c1' : '#ede8e3';
-    cx.beginPath();
-    cx.arc(w / 2 + Math.cos(s.a) * d, h * .36 + Math.sin(s.a) * d, .5 + s.d * u * 1.2, 0, 7);
-    cx.fill();
+let queued = false;
+function scrolled() {
+  queued = false;
+  const h = innerHeight;
+  bar.classList.toggle('on', scrollY > 40);
+  away = clamp(scrollY / h);
+  if (still) return;
+  for (const v of verses) {
+    const r = v.getBoundingClientRect();
+    if (r.bottom < 0 || r.top > h) continue;
+    const t = clamp((h * .5 - r.top) / (r.height - h * .75)), open = clamp((t - .42) / .5);
+    for (const side of v.sides) side.forEach((w, i) => w.style.setProperty('--on', clamp(t * 1.25 * (side.length + 1) - i).toFixed(3)));
+    // The circle's size is a share of the box's diagonal / √2, so 160% reaches every corner.
+    v.firstElementChild.lastElementChild.style.setProperty('--open', (open * open * (3 - 2 * open) * 160).toFixed(2));
   }
-  if (!still) requestAnimationFrame(draw);
+  const r = wide.getBoundingClientRect();
+  wide.style.setProperty('--near', clamp((h - r.top) / h).toFixed(3));
 }
-requestAnimationFrame(draw);
-if (still) addEventListener('resize', () => draw(0));
+addEventListener('scroll', () => { if (!queued) { queued = true; requestAnimationFrame(scrolled); } }, {passive: true});
+addEventListener('resize', scrolled);
+scrolled();
+
+// The hero: a crescent of glass, and a song sung behind it.
+(() => {
+  const cv = $('sky'), gl = cv.getContext('webgl', {alpha: false, antialias: false, powerPreference: 'low-power'});
+  if (!gl) return;
+  const make = (kind, src) => { const s = gl.createShader(kind); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+  const prog = gl.createProgram();
+  gl.attachShader(prog, make(gl.VERTEX_SHADER, 'attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}'));
+  gl.attachShader(prog, make(gl.FRAGMENT_SHADER, $('glass').textContent));
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { console.warn(gl.getProgramInfoLog(prog)); return; }
+  gl.useProgram(prog);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.bindAttribLocation(prog, 0, 'p');
+  gl.vertexAttribPointer(gl.getAttribLocation(prog, 'p'), 2, gl.FLOAT, false, 0, 0);
+  const u = Object.fromEntries(['C', 'M', 'S', 'T', 'G'].map(n => [n, gl.getUniformLocation(prog, n)]));
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+  for (const [k, v] of [[gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+  root.classList.add('gl');
+
+  const page = document.createElement('canvas'), cx = page.getContext('2d');
+  page.width = 1024; page.height = 768;
+  const lines = ['Hold the moon in your open hand', 'Quiet street the city sleeps', 'Radio on and the lights down low', 'Every star is a window glowing'].map(l => {
+    const w = l.split(' '), rows = [];
+    // About three rows of similar width.
+    for (const x of w) if (rows.length && (rows.at(-1).join(' ') + x).length < 12) rows.at(-1).push(x); else rows.push([x]);
+    return rows;
+  });
+  let drawn = '';
+  function sing(s) {
+    const each = 5.5, rows = lines[Math.floor(s / each) % lines.length], t = s % each;
+    const out = clamp((t - 4.8) / .6), key = Math.floor(s / each) + ':' + (t < 3.6 ? t.toFixed(2) : out.toFixed(2));
+    if (key === drawn) return;
+    drawn = key;
+    const size = 640 / Math.max(rows.length, 3);
+    cx.clearRect(0, 0, 1024, 768);
+    cx.fillStyle = '#fff'; cx.textBaseline = 'middle';
+    cx.font = `700 ${size}px "Segoe UI Variable Display","Segoe UI",system-ui,sans-serif`;
+    const fit = Math.min(1, 960 / Math.max(...rows.map(r => cx.measureText(r.join(' ')).width)));
+    cx.font = cx.font.replace(/[\d.]+px/, size * fit + 'px');
+    let n = 0;
+    rows.forEach((r, j) => {
+      let x = 512 - cx.measureText(r.join(' ')).width / 2;
+      for (const w of r) {
+        const on = clamp((t - n++ * .42) / .45), e = 1 - (1 - on) ** 3;
+        cx.globalAlpha = e * (1 - out);
+        cx.fillText(w, x, 384 + (j - (rows.length - 1) / 2) * size * fit * 1.02 + (1 - e) * 40);
+        x += cx.measureText(w + ' ').width;
+      }
+    });
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, page);
+  }
+
+  let k = Math.min(devicePixelRatio || 1, 1.75), mx = 0, my = 0, ax = 0, ay = 0, last = 0, slow = 0, going = false, start = null;
+  if (!still) hero.addEventListener('pointermove', e => { mx = e.clientX / innerWidth - .5; my = e.clientY / innerHeight - .5; });
+  function draw(ms) {
+    const w = cv.clientWidth, h = cv.clientHeight, small = w <= 820, s = still ? 3.7 : (ms - (start ??= ms)) / 1000;
+    if (cv.width !== Math.round(w * k) || cv.height !== Math.round(h * k)) { cv.width = Math.round(w * k); cv.height = Math.round(h * k); gl.viewport(0, 0, cv.width, cv.height); }
+    sing(s);
+    ax += (mx - ax) * .06; ay += (my - ay) * .06;
+    const size = (small ? Math.min(w * .36, h * .22) : Math.min(w * .2, h * .36)) * (1 + away * .7);
+    gl.uniform2f(u.C, w * (small ? .5 : .71) * k, h * (1 - (small ? .31 : .43) - away * .22) * k);
+    gl.uniform2f(u.M, Math.sin(s * .5) * .22 + ax * .9, Math.cos(s * .4) * .1 + ay * .6);
+    gl.uniform1f(u.S, size * k);
+    gl.uniform1f(u.T, s);
+    gl.uniform1f(u.G, (still ? 1 : clamp(s / 1.2)) * (1 - away * .7));
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (still || !going) return;
+    // A computer that can't keep up gets fewer pixels instead of fewer frames.
+    if (last && ms - last > 30 && ms - last < 400) slow++; else slow = Math.max(0, slow - .25);
+    if (slow > 20 && k > .6) { k *= .75; slow = 0; }
+    last = ms;
+    requestAnimationFrame(draw);
+  }
+  if (still) { requestAnimationFrame(draw); addEventListener('resize', () => requestAnimationFrame(draw)); return; }
+  new IntersectionObserver(([e]) => { const was = going; going = e.isIntersecting; last = 0; if (going && !was) requestAnimationFrame(draw); }).observe(hero);
+  cv.addEventListener('webglcontextlost', () => { going = false; root.classList.remove('gl'); cv.hidden = true; });
+})();
+
+// Squares on a grid light up under the mouse and fade behind it.
+if (!still) (() => {
+  const cv = document.createElement('canvas'), cx = cv.getContext('2d'), cell = 12, life = 900, lit = new Map();
+  cv.id = 'trail'; cv.setAttribute('aria-hidden', 'true');
+  document.body.append(cv);
+  let at = null, busy = false;
+  const fit = () => { const d = Math.min(devicePixelRatio || 1, 2); cv.width = innerWidth * d; cv.height = innerHeight * d; cx.scale(d, d); };
+  const wake = () => { if (!busy) { busy = true; requestAnimationFrame(draw); } };
+  function draw(now) {
+    for (const [key, q] of lit) {
+      cx.clearRect(q.x * cell, q.y * cell, cell, cell);
+      // The square under the mouse stays until the mouse moves on.
+      if (at && q.x === at.x && q.y === at.y) q.t = now;
+      const a = 1 - (now - q.t) / life;
+      if (a <= 0) { lit.delete(key); continue; }
+      cx.globalAlpha = Math.min(1, a) * .9; cx.fillStyle = q.c;
+      cx.fillRect(q.x * cell, q.y * cell, cell - 1.5, cell - 1.5);
+    }
+    busy = lit.size > (at ? 1 : 0);
+    if (busy) requestAnimationFrame(draw);
+  }
+  addEventListener('pointermove', e => {
+    if (e.pointerType !== 'mouse') return;
+    const x = Math.floor(e.clientX / cell), y = Math.floor(e.clientY / cell);
+    if (at && at.x === x && at.y === y) return;
+    const c = getComputedStyle(e.target).getPropertyValue('--accent').trim() || '#f58c9a', from = at || {x, y};
+    const n = Math.max(Math.abs(x - from.x), Math.abs(y - from.y), 1), t = performance.now();
+    for (let i = 1; i <= n; i++) { const px = Math.round(from.x + (x - from.x) * i / n), py = Math.round(from.y + (y - from.y) * i / n); lit.set(px + ',' + py, {x: px, y: py, c, t}); }
+    at = {x, y};
+    wake();
+  }, {passive: true});
+  root.addEventListener('pointerleave', () => { at = null; wake(); });
+  addEventListener('resize', () => { fit(); wake(); });
+  fit();
+})();
 </script>
 </body>
 </html>
