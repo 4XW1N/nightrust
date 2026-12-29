@@ -102,10 +102,86 @@ section+section{padding-top:32px}
 .lights .pick{grid-column:1/span 4}
 .lights .stage{grid-column:5/span 8}
 
-.look{grid-column:span 4}
-.look img{aspect-ratio:558/800;object-fit:cover;object-position:top;border-radius:18px;transition:transform .5s cubic-bezier(.2,.7,.2,1)}
-.look:hover img{transform:translateY(-8px)}
-.look h3{margin-top:16px}
+/* Three working players that share one song. Its picture is one wide drawing cut across the cards, so it is
+   whole once they meet. --lead and --trail say how open the sides facing the neighbours are, 1 to 0, and
+   --push how far a card still has to go. Material's colours are what the app makes from each cover. */
+.trio[data-song="0"]{--tint:#f58c9a;--s1:#2a0d1c;--s2:#b8475c;--moon:#ffd9d2;--h1:#6b2238;--h2:#2b0e1b;--mx:800px;--my:96px;--mb:#1f0f10;--mr:#3b2426;--mt:#f0e2e3;--mq:#d5bbbd;--mm:#ffb2ba;--mo:#650323;--mp:#70343d;--mk:#fedadd}
+.trio[data-song="1"]{--tint:#8fb4f5;--s1:#0a1430;--s2:#3f6bb0;--moon:#eaf2ff;--h1:#22427c;--h2:#0c1a38;--mx:400px;--my:84px;--mb:#0e131e;--mr:#212a3b;--mt:#e2e5ef;--mq:#bac1d3;--mm:#abc7fe;--mo:#00315b;--mp:#284872;--mk:#d7e3ff}
+.trio[data-song="2"]{--tint:#e8b04a;--s1:#1d1408;--s2:#b06a22;--moon:#fff0c4;--h1:#6a3c14;--h2:#2a1809;--mx:790px;--my:128px;--mb:#1a1203;--mr:#322819;--mt:#ebe4dc;--mq:#ccbfaf;--mm:#f1be69;--mo:#422d00;--mp:#5a431b;--mk:#f6dfc1}
+.trio{position:relative;grid-column:1/-1;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));padding-inline:32px}
+.trio>svg{position:absolute;width:0;height:0}
+.trio stop,.trio .hill,.trio .moon{transition:stop-color .7s,fill .7s,stroke .7s,transform .9s cubic-bezier(.3,1.2,.5,1)}
+.look{--lead:0;--trail:0;--push:0;--in:min(28px,var(--lead)*110px);--out:min(28px,var(--trail)*110px);position:relative;display:flex;flex-direction:column;height:460px;overflow:hidden;color:var(--t);background:var(--b);border-radius:var(--in) var(--out) var(--out) var(--in);transform:translate(calc(var(--push)*32px),calc(var(--push)*var(--push)*28px)) rotate(calc(var(--push)*4deg));transition:background .7s,color .7s}
+.look:nth-of-type(1){--in:28px;margin-right:-1px}.look:nth-of-type(3){--out:28px;margin-left:-1px}
+.look .art{position:absolute;top:0;left:calc(var(--n)*-100%);width:300%;height:100%}
+.look .line{position:relative;height:138px;display:grid;place-content:center;padding:16px;font:700 clamp(24px,2.6vw,34px)/1.1 "Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;letter-spacing:-.025em;text-align:center;color:#fff}
+.look .line span{display:inline-block;opacity:calc(.32 + .68*var(--on,0));transform:translateY(calc((1 - var(--on,0))*.14em))}
+.look .play{position:relative;display:flex;justify-content:center;align-items:center;gap:10px;height:64px;margin-bottom:12px}
+.look .body{position:relative;flex:1;display:flex;flex-direction:column;justify-content:space-between;padding:16px 24px 22px}
+.look:not(.glass) .body{background:var(--b);transition:background .7s}
+.look .quiet{color:var(--q);line-height:1.4}
+.look button{display:grid;place-items:center;width:48px;height:48px;padding:0;border:0;color:var(--t);background:var(--r);cursor:pointer;transition:transform .35s cubic-bezier(.3,1.6,.5,1),border-radius .35s cubic-bezier(.3,1.6,.5,1),background .3s,color .3s}
+.look button:active{transform:scale(.9);transition-duration:.08s}
+.look button svg{width:22px;height:22px;fill:currentColor}
+.look .go{width:60px;height:60px;color:var(--o);background:var(--m)}
+.look .go svg{width:26px;height:26px}
+.look .go .ii,.look.on .go .tri{display:none}.look.on .go .ii{display:block}
+.look :focus-visible,.look label:has(:focus-visible){outline:2px solid var(--m);outline-offset:3px}
+.look .seg{position:relative;display:grid;grid-template-columns:1fr 1fr;height:46px;padding:3px;border:0;min-width:0;border-radius:var(--round);background:var(--r)}
+.look .seg::before{content:"";position:absolute;inset:3px 50% 3px 3px;border-radius:calc(var(--round) - 3px);background:var(--pick);transition:transform .45s cubic-bezier(.3,1.35,.5,1),scale .25s,background .7s}
+.look .seg:has([value=ytm]:checked)::before{transform:translateX(100%)}
+.look .seg:active::before{scale:1.03 .92}
+.look .seg label{position:relative;display:grid;place-items:center;font-size:15px;font-weight:600;white-space:nowrap;color:var(--q);cursor:pointer;border-radius:var(--round);transition:color .3s}
+.look .seg label:has(:checked){color:var(--k)}
+.look .seg input,.look .sw input{position:absolute;opacity:0;pointer-events:none}
+.look .sw{display:flex;align-items:center;justify-content:space-between;font-size:15px;font-weight:600;cursor:pointer;border-radius:8px}
+.look .sw i{position:relative;width:52px;height:30px;border-radius:15px;background:var(--r);transition:background .3s}
+.look .sw i::after{content:"";position:absolute;left:3px;top:3px;width:24px;height:24px;border-radius:12px;background:var(--q);transition:transform .4s cubic-bezier(.3,1.5,.5,1),background .3s}
+.look .sw :checked+i{background:var(--m)}
+.look .sw :checked+i::after{transform:translateX(22px);background:var(--o)}
+.look .sw:active i::after{scale:1.12 .94}
+/* The edge light stays off the sides where the cards meet. */
+.look .rim{position:absolute;inset:0 -60px;border-radius:28px;pointer-events:none;opacity:0;box-shadow:inset 0 0 0 1.5px var(--tint),inset 0 0 26px var(--tint);transition:opacity .5s,box-shadow .7s}
+.look:nth-of-type(1) .rim{left:0}.look:nth-of-type(3) .rim{right:0}
+.look.lit .rim{opacity:1}
+
+.look input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:32px;margin:0;background:none;cursor:pointer;touch-action:pan-y;--done:linear-gradient(var(--m),var(--m)) 0/calc(var(--at,0)*(100% - var(--tw)) + var(--cut)) 100% no-repeat,var(--rest)}
+.look input::-webkit-slider-runnable-track{height:var(--th);border-radius:var(--tr);background:var(--done)}
+.look input::-moz-range-track{height:var(--th);border-radius:var(--tr);background:var(--done)}
+.look input::-webkit-slider-thumb{-webkit-appearance:none;width:var(--tw);height:var(--tall);margin-top:calc((var(--th) - var(--tall))/2);border:0;border-radius:var(--tw);background:var(--knob);box-shadow:var(--ring);transition:scale .25s cubic-bezier(.3,1.6,.5,1)}
+.look input::-moz-range-thumb{width:var(--tw);height:var(--tall);border:0;border-radius:var(--tw);background:var(--knob);box-shadow:var(--ring)}
+
+.glass{--b:#0e0d0d;--t:#fff;--q:#ffffffc4;--r:#ffffff1c;--m:var(--tint);--o:#140d0d;--pick:#e6e0d9;--k:#140d0d;--round:23px;--th:6px;--tr:3px;--tw:30px;--tall:20px;--cut:8px;--rest:#ffffff3d;--knob:#ffffffe8;--ring:0 1px 6px #0006}
+.glass .body{background:linear-gradient(#0e0d0d00,#0e0d0d8c 45%)}
+.glass button{border-radius:50%}
+.glass button,.glass .seg,.glass .sw i{background:linear-gradient(150deg,#ffffff38,#ffffff0d 55%,#ffffff21);box-shadow:inset 0 0 0 1px #ffffff2e,inset 1px 1.5px 1px -.5px #ffffffb0,inset -1px -1.5px 1px -.5px #ffffff66,0 6px 18px #0000003d;-webkit-backdrop-filter:blur(5px) saturate(1.4);backdrop-filter:var(--bend,blur(5px)) saturate(1.4)}
+.glass .go{color:var(--o)}
+.glass button:hover{background:linear-gradient(150deg,#ffffff52,#ffffff1f 55%,#ffffff38)}
+.glass input:active::-webkit-slider-thumb{scale:1.25;background:#ffffff80}
+.glass .sw i::after{width:28px;background:#fffffff0}
+.glass .sw :checked+i::after{transform:translateX(18px);background:#fff}
+
+.you{--b:var(--mb);--t:var(--mt);--q:var(--mq);--r:var(--mr);--m:var(--mm);--o:var(--mo);--pick:var(--mp);--k:var(--mk);--round:23px;--th:16px;--tr:8px;--tw:4px;--tall:32px;--cut:-4px;--rest:linear-gradient(var(--mp),var(--mp)) 100%/calc((1 - var(--at,0))*(100% - 4px) - 4px) 100% no-repeat;--knob:var(--mm);--ring:none}
+.you button{border-radius:24px;background:var(--mp);color:var(--mk)}
+.you button:not(.go){width:42px}
+.you .go{width:76px;border-radius:30px;background:var(--mm);color:var(--mo)}
+.you.on .go{border-radius:18px}
+.you button:active{border-radius:12px;transform:scale(1.08,.96)}
+.you button:hover{filter:brightness(1.1)}
+.you .sw i{box-shadow:inset 0 0 0 2px var(--q)}
+.you .sw i::after{scale:.68}
+.you .sw :checked+i{box-shadow:none}.you .sw :checked+i::after{scale:1}
+
+.flat{--b:#0e0d0d;--t:#e6e0d9;--q:#a39c94;--r:#1b1919;--m:var(--tint);--o:#140d0d;--pick:#2b2927;--k:#e6e0d9;--round:12px;--th:4px;--tr:2px;--tw:14px;--tall:14px;--cut:7px;--rest:#2b2927;--knob:var(--t);--ring:none}
+.flat button{border-radius:12px;background:#1b1919}
+.flat button:hover{background:#2b2927}
+.flat .go,.flat .go:hover{background:var(--tint)}
+.flat .sw i{border-radius:9px;background:#2b2927}.flat .sw i::after{border-radius:6px}
+
+@media(min-width:821px) and (min-height:680px){
+.js #looks{height:240vh;padding:0}
+.js #looks .pin{position:sticky;top:0;height:100vh;display:grid;align-content:center;padding-top:56px}
+}
 
 /* The light is a turning picture behind a black screen that leaves only the edge free. */
 @property --turn{syntax:"<angle>";inherits:false;initial-value:0deg}
@@ -122,15 +198,14 @@ section+section{padding-top:32px}
 .show:has([value=cross]:checked) i{--light:conic-gradient(from var(--turn),#0000 0 30%,#f58c9a 42%,#0000 50%),conic-gradient(from calc(var(--turn)*-1),#0000 0 30%,#8f4350 42%,#0000 50%);animation-duration:4.5s}
 
 /* Two logos on the two sides of one coin. --k sweeps between the drawing (0) and its characters (1).
-   The disc leaves its place in the page (.free) and follows the reader down. */
-.coin{grid-column:7/span 6;grid-row:1/span 3;position:relative;width:min(100%,520px);aspect-ratio:1;justify-self:end}
-.disc{position:absolute;z-index:4;left:0;top:0;width:100%;height:100%;pointer-events:none;transform-origin:0 0}
-.disc.free{position:fixed;will-change:transform}
+   The section holds still while scrolling turns the coin over once. */
+.coin{grid-column:7/span 6;grid-row:1/span 3;position:relative;width:min(100%,520px,72vh);aspect-ratio:1;justify-self:end}
+.disc{position:absolute;inset:0}
 .disc svg,.disc canvas{position:absolute;inset:0;width:100%;height:100%}
 .disc{--cut:calc(var(--k,0)*124% - 12%)}
 .js .disc svg{-webkit-mask:linear-gradient(115deg,#0000 calc(var(--cut) - 6%),#000 calc(var(--cut) + 6%));mask:linear-gradient(115deg,#0000 calc(var(--cut) - 6%),#000 calc(var(--cut) + 6%))}
 .disc canvas{display:none;-webkit-mask:linear-gradient(115deg,#000 calc(var(--cut) - 6%),#0000 calc(var(--cut) + 6%));mask:linear-gradient(115deg,#000 calc(var(--cut) - 6%),#0000 calc(var(--cut) + 6%))}
-.disc.typed:not(.small) .fine,.disc.typed.small .rough{display:block}
+.disc.typed canvas{display:block}
 .js .disc .ytm,.js .disc.back .spotify{visibility:hidden}
 .js .disc.back .ytm{visibility:visible}
 html:not(.js) .coin{aspect-ratio:auto}
@@ -139,6 +214,9 @@ html:not(.js) .disc svg{position:static;flex:1;height:auto}
 .players{align-items:start;min-height:min(520px,100vw)}
 .players .head{grid-column:1/span 6;align-self:end}
 .players .lead{grid-column:1/span 5}
+.js #players{height:250vh;padding:0}
+.js .players{position:sticky;top:0;height:100vh;min-height:0;grid-template-rows:1fr auto 1fr}
+.js .coin{align-self:center}
 
 .wide{grid-column:1/-1;border-radius:18px;overflow:hidden}
 .js .wide img{transform:scale(calc(1.18 - .18*var(--near,1)))}
@@ -153,6 +231,16 @@ footer p{grid-column:1/span 8;color:var(--quiet)}
 footer div div{grid-column:10/span 3;display:grid;gap:8px;justify-items:start}
 #motion{padding:0;border:0;background:none;color:var(--accent);font:inherit;text-decoration:underline;cursor:pointer}
 
+/* The logo reveal. While html has .intro, the first screen waits behind it. */
+#intro{display:none;position:fixed;z-index:10;inset:0;overflow:hidden}
+.intro #intro{display:block}
+#intro .dark{position:absolute;inset:0;background:#000}
+#intro .logo{position:absolute;left:0;top:0;display:flex;align-items:center;gap:calc(var(--u)*10);font-size:calc(var(--u)*17);font-weight:700;line-height:1.6;white-space:pre;color:#ede8e3;transform-origin:0 0}
+#intro svg{flex:none;width:calc(var(--u)*24);height:calc(var(--u)*24);overflow:visible}
+#intro b{display:inline-block;opacity:0}
+.intro .l,.intro .late{animation:none;opacity:0}
+.intro .bar .name{visibility:hidden}
+
 @media(max-width:820px){
 :root{--gap:16px}
 .bar a:not(.name):not(.keep){display:none}
@@ -161,17 +249,18 @@ footer div div{grid-column:10/span 3;display:grid;gap:8px;justify-items:start}
 .still-moon{left:50%;top:30%;width:62vw}
 section{padding-block:72px}
 .pick{display:grid;grid-template-columns:1fr 1fr;column-gap:16px}
-.look,.fact{grid-column:1/-1}
-.looks{display:flex;overflow-x:auto;scroll-snap-type:x mandatory;flex-wrap:nowrap}
-.looks .look{flex:0 0 72%;scroll-snap-align:center}
+.fact{grid-column:1/-1}
+.trio{grid-template-columns:minmax(0,1fr);padding:0}
+.look{height:440px;border-radius:var(--in) var(--in) var(--out) var(--out);transform:translateY(calc(var(--push)*36px)) rotate(calc((var(--lead) - var(--trail))*1.5deg))}
+.look:nth-of-type(n){margin:0 0 -1px}
+.look .line{font-size:32px}
+.look:nth-of-type(n) .rim{inset:-60px 0}.look:nth-of-type(1) .rim{top:0}.look:nth-of-type(3) .rim{bottom:0}
 .lights .pick{order:2;grid-column:1/-1}
 .lights .stage{grid-column:1/-1}
 .players .head,.players .lead,.coin{grid-column:1/-1;grid-row:auto}
-.coin{justify-self:center;width:min(100%,360px)}
+.coin{justify-self:center;width:min(100%,360px,50vh)}
+.js .players{grid-template-rows:auto;align-content:center}
 }
-/* Keeps a free strip at the right edge, where the coin rides along. */
-@media(min-width:821px){.js .grid{width:min(1248px,100%);max-width:calc(100% - 192px);padding-inline:0;margin-inline:auto}}
-@media(max-width:820px){.js .fact,.js .way,.js section .lead,.js section .head,.js footer p,.js footer div div{padding-right:60px}}
 html:not(.js),html:not(.js) *,html:not(.js) ::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
 </style>
 </head>
@@ -182,6 +271,15 @@ let motion = null;
 try { motion = localStorage.getItem('motion'); } catch {}
 motion = motion ? motion === 'on' : !matchMedia('(prefers-reduced-motion: reduce)').matches;
 document.documentElement.classList.toggle('js', motion);
+// The logo reveal plays when the page opens at the top, not on links into the page or on the way back from another page here.
+let played = Promise.resolve();
+{
+  let low = 0;
+  try { low = +sessionStorage.getItem('y'); } catch {}
+  addEventListener('pagehide', () => { try { sessionStorage.setItem('y', scrollY); } catch {} });
+  const how = performance.getEntriesByType('navigation')[0]?.type, inside = document.referrer.startsWith(location.origin + '/') && /^http/.test(location.origin);
+  if (motion && !location.hash && how !== 'back_forward' && !(how === 'reload' ? low > 50 : inside)) document.documentElement.classList.add('intro');
+}
 </script>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f9b4bd"/><stop offset="1" stop-color="#dd6078"/></linearGradient>
@@ -192,6 +290,52 @@ document.documentElement.classList.toggle('js', motion);
   <a class="name" href="#top"><svg aria-hidden="true"><use href="#moon"/></svg>NightRust</a>
   <a href="#styles">Styles</a><a href="#lights">Lights</a><a class="keep" href="#install">Install</a><a class="keep" href="https://github.com/4XW1N/nightrust">GitHub</a>
 </nav></div></header>
+<div id="intro" aria-hidden="true"><div class="dark"></div><div class="logo"><svg viewBox="0 0 32 32"><mask id="im" maskUnits="userSpaceOnUse" x="0" y="0" width="32" height="32"><rect width="32" height="32" fill="#fff"/><circle r="11.5" fill="#000"/></mask><circle cx="15.5" cy="16.5" r="14" fill="url(#g)" mask="url(#im)"/></svg><span></span></div></div>
+<script>
+// A disc closes in, is cut into the moon, the name follows, and the logo flies to its place in the bar.
+if (document.documentElement.classList.contains('intro')) played = new Promise(open => {
+  const root = document.documentElement, box = document.getElementById('intro'), dark = box.firstElementChild, logo = dark.nextElementSibling;
+  const mark = logo.querySelector('svg'), cut = mark.querySelector('mask circle'), text = logo.querySelector('span');
+  const name = document.querySelector('.bar .name'), home = name.querySelector('svg');
+  const part = (t, a, b) => Math.min(1, Math.max(0, (t - a) / (b - a))), out = x => 1 - (1 - x) ** 4, both = x => x * x * (3 - 2 * x);
+  const spring = x => 1 - Math.cos(x * 7) * (1 - x) ** 2;
+  const letters = [...'NightRust'].map(c => { const b = document.createElement('b'); b.textContent = c; text.append(b); return b; });
+  let t = 0, last = 0, opened = false;
+  const reveal = () => { if (!opened) { opened = true; root.classList.remove('intro'); box.style.display = 'block'; name.style.visibility = 'hidden'; open(); } };
+  const finish = () => {
+    reveal(); t = 9; box.remove(); name.style.visibility = '';
+    for (const e of ['keydown', 'wheel', 'touchmove']) removeEventListener(e, finish);
+  };
+  for (const e of ['keydown', 'wheel', 'touchmove']) addEventListener(e, finish, {passive: true});
+  box.addEventListener('click', finish);
+  requestAnimationFrame(function draw(ms) {
+    if (t >= 9) return;
+    // A slow first frame holds the reveal up instead of skipping part of it.
+    t += Math.min(ms - (last || ms), 40) / 1000; last = ms;
+    if (t >= 2.3) return finish();
+    const w = root.clientWidth, h = innerHeight, u = Math.min(w * .72 / 116, h / 150, 5);
+    box.style.setProperty('--u', u + 'px');
+    const size = 24 * u, wide = logo.offsetWidth, tall = logo.offsetHeight, side = both(part(t, .85, 1.4)), fly = both(part(t, 1.7, 2.25));
+    const to = home.getBoundingClientRect(), k = 1 + (to.width / size - 1) * fly;
+    const x = (w - size) / 2 + (size - wide) / 2 * side, y = (h - tall) / 2;
+    const tx = to.left, ty = to.top + to.height / 2 - tall * k / 2;
+    logo.style.transform = `translate(${x + (tx - x) * fly}px,${y + (ty - y) * fly}px) scale(${k})`;
+    const grow = Math.min(w, h) * .95 / size;
+    mark.style.opacity = part(t, 0, .12);
+    mark.style.transform = `scale(${1 + (grow - 1) * (1 - out(part(t, 0, .65)))}) rotate(${-50 * (1 - spring(part(t, .45, 1.15)))}deg)`;
+    const c = out(part(t, .45, .95));
+    cut.setAttribute('cx', 21 + 20 * (1 - c)); cut.setAttribute('cy', 11.5 - 20 * (1 - c));
+    letters.forEach((b, i) => {
+      const e = out(part(t, .88 + i * .045, 1.3 + i * .045)), d = 1 - e;
+      b.style.opacity = e;
+      b.style.filter = d > .01 ? `blur(${d * 3 * u}px)` : 'none';
+      b.style.transform = d > .001 ? `translateX(${d * (4 + i * 2.5) * u}px)` : 'none';
+    });
+    if (t > 1.7) { reveal(); dark.style.opacity = 1 - both(part(t, 1.7, 2.2)); }
+    requestAnimationFrame(draw);
+  });
+});
+</script>
 
 <div class="hero night" id="top">
   <canvas id="sky" aria-hidden="true"></canvas>
@@ -214,7 +358,7 @@ document.documentElement.classList.toggle('js', motion);
     <div class="disc" id="disc">
     <svg class="spotify" viewBox="0 0 24 24"><path fill="#1ed760" d="M12 0C5.4 0 0 5.4 0 12s5.4 12 12 12 12-5.4 12-12S18.66 0 12 0zm5.521 17.34c-.24.359-.66.48-1.021.24-2.82-1.74-6.36-2.101-10.561-1.141-.418.122-.779-.179-.899-.539-.12-.421.18-.78.54-.9 4.56-1.021 8.52-.6 11.64 1.32.42.18.479.659.301 1.02zm1.44-3.3c-.301.42-.841.6-1.262.3-3.239-1.98-8.159-2.58-11.939-1.38-.479.12-1.02-.12-1.14-.6-.12-.48.12-1.021.6-1.141C9.6 9.9 15 10.561 18.72 12.84c.361.181.54.78.241 1.2zm.12-3.36C15.24 8.4 8.82 8.16 5.16 9.301c-.6.179-1.2-.181-1.38-.721-.18-.601.18-1.2.72-1.381 4.26-1.26 11.28-1.02 15.721 1.621.539.3.719 1.02.419 1.56-.299.421-1.02.599-1.559.3z"/></svg>
     <svg class="ytm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.3" fill="#ffffff"/><path fill="#ff0033" d="M12 0C5.376 0 0 5.376 0 12s5.376 12 12 12 12-5.376 12-12S18.624 0 12 0zm0 19.104c-3.924 0-7.104-3.18-7.104-7.104S8.076 4.896 12 4.896s7.104 3.18 7.104 7.104-3.18 7.104-7.104 7.104zm0-13.332c-3.432 0-6.228 2.796-6.228 6.228S8.568 18.228 12 18.228s6.228-2.796 6.228-6.228S15.432 5.772 12 5.772zM9.684 15.54V8.46L15.816 12l-6.132 3.54z"/></svg>
-    <canvas class="fine"></canvas><canvas class="rough"></canvas>
+    <canvas></canvas>
   </div></div>
 </div></section></div>
 <div class="verse" data-from="50% 100%"><div>
@@ -242,15 +386,20 @@ document.documentElement.classList.toggle('js', motion);
     <label><input type="radio" name="style" value="code">Code</label>
   </fieldset>
 </div></section>
-<section>
+<section id="looks"><div class="pin">
   <div class="grid"><h2 class="head">Three looks</h2>
-  <p class="lead">Both apps have all three, and you can switch at any time.</p></div>
-  <div class="grid looks">
-    <div class="look"><img src="img/look-glass.jpg" width="558" height="960" loading="lazy" alt="NightRust's settings in the Liquid glass look"><h3>Liquid glass</h3><p class="quiet">Bends what is behind it.</p></div>
-    <div class="look"><img src="img/look-expressive.jpg" width="558" height="960" loading="lazy" alt="NightRust's settings in the Expressive look"><h3>Expressive</h3><p class="quiet">Follows Material 3, coloured by the album cover.</p></div>
-    <div class="look"><img src="img/look-legacy.jpg" width="558" height="960" loading="lazy" alt="NightRust's settings in the Legacy look"><h3>Legacy</h3><p class="quiet">Flat and quiet.</p></div>
-  </div>
-</section>
+  <p class="lead">Both apps have all three, and you can switch at any time. Try them here.</p>
+  <div class="trio" id="trio" data-song="0">
+    <svg aria-hidden="true"><defs><linearGradient id="dusk" x1="0" y1="0" x2="0" y2="1"><stop stop-color="var(--s1)"/><stop offset="1" stop-color="var(--s2)"/></linearGradient>
+      <g id="scene"><path fill="url(#dusk)" d="M0 0h1200v250H0z"/><circle class="moon" r="66" fill="var(--moon)" style="transform:translate(var(--mx),var(--my))"/>
+      <path class="hill" fill="var(--h1)" d="M0 178C120 120 210 128 330 172S560 226 690 168s230-60 330-10 130 32 180 14v90H0z"/>
+      <path class="hill" fill="var(--h2)" d="M0 222c150-44 260-30 400-4s270 16 400-14 280-26 400 16v300H0z"/>
+      <g class="hill" fill="none" stroke="var(--s2)" stroke-opacity=".5"><path stroke-width="3" d="M-60 304q50-12 100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0"/><path stroke-width="4" d="M-20 338q50-14 100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0"/><path stroke-width="5" d="M-80 380q50-16 100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0"/><path stroke-width="6" d="M-40 428q50-18 100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0t100 0"/></g></g></defs></svg>
+    <div class="look glass" style="--n:0"><h3>Liquid glass</h3><p class="quiet">Bends what is behind it.</p></div>
+    <div class="look you" style="--n:1"><h3>Expressive</h3><p class="quiet">Material 3, coloured by the album cover.</p></div>
+    <div class="look flat" style="--n:2"><h3>Legacy</h3><p class="quiet">Flat and quiet.</p></div>
+  </div></div>
+</div></section>
 </div>
 
 <div class="verse" data-from="78% 0%"><div>
@@ -427,52 +576,35 @@ if (!still) {
     v.sides = [a, b].map(s => [...s.querySelectorAll('.w')]);
   }
 }
-// The coin: Spotify, its characters, a flip to YouTube Music's characters, YouTube Music, and back again.
-// Scrolling turns it. It starts in its own section, is big in the two sung scenes, and keeps to the corner elsewhere.
+// The coin: Spotify, its characters, a flip to YouTube Music's characters, then YouTube Music.
+// Scrolling through its section turns it, and scrolling back turns it back.
 // The characters are drawn by ascii.rest (ascii.js), which stops by itself while its canvas is hidden.
-const slot = $('coin'), disc = $('disc'), HALF = 7;
+const place = $('players'), disc = $('disc'), HALF = 7;
 const ease = (t, a, b) => { const x = clamp((t - a) / (b - a)); return x * x * (3 - 2 * x); };
 const angle = t => { const n = Math.floor(t / HALF); return Math.PI * (n + ease(t - n * HALF, 3.1, 4.5)); };
-let typed = false, rolling = false, before = 0;
-const now = {t: 0, off: 0, big: 0};
+let typed = false, rolling = false, before = 0, now = 0;
 function coin() {
   const [front, back] = [...disc.querySelectorAll('svg')].map(x => x.innerHTML);
   const side = sign => t => ({scale: [Math.max(sign * Math.cos(angle(t)), 0), 1]});
   const art = ascii.parseSvg(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g id="s">${front}</g><g id="y">${back}</g></svg>`);
   const look = {fit: 'viewBox', '#s': {motion: side(1), period: HALF * 2}, '#y': {motion: side(-1), period: HALF * 2}, '#ffffff': {char: '+'}};
-  for (const [name, cols] of [['fine', 80], ['rough', 36]])
-    ascii.mount(disc.querySelector('.' + name), ascii.piece({name, cols, rows: cols / 2, fps: 60, palette: ascii.svgPalette(art, look)}, (_, s) => ascii.drawSvg(s, art, now.t, look)), {motion: true});
+  ascii.mount(disc.querySelector('canvas'), ascii.piece({name: 'coin', cols: 80, rows: 40, fps: 60, palette: ascii.svgPalette(art, look)}, (_, s) => ascii.drawSvg(s, art, now, look)), {motion: true});
   typed = true;
   roll();
 }
-function follow(ms) {
-  const w = root.clientWidth, h = innerHeight, box = slot.getBoundingClientRect(), size = box.width;
-  const start = box.top + scrollY + size / 2 - h / 2, whole = Math.max(root.scrollHeight - h - start, 1), gone = scrollY - start;
-  // Whole turns only, so the page ends on a solid logo.
-  const want = {t: clamp(gone / whole) * Math.max(1, Math.round(whole / (h * 1.3))) * HALF, off: ease(gone, 0, h * .6), big: 0};
-  for (const v of verses) { const r = v.getBoundingClientRect(); want.big = Math.max(want.big, ease(h * .7 - r.top, 0, h * .6) * ease(r.bottom, h * .95, h * 1.3)); }
-  const step = 1 - Math.exp(-Math.min(ms - before, 50) / 90);
+function turn(ms) {
+  const r = place.getBoundingClientRect(), want = clamp(-r.top / (r.height - innerHeight)) * HALF;
+  now += (want - now) * (1 - Math.exp(-Math.min(ms - before, 50) / 90));
   before = ms;
-  let moving = false;
-  for (const k in now) { now[k] += (want[k] - now[k]) * step; if (Math.abs(want[k] - now[k]) < .002) now[k] = want[k]; else moving = true; }
-
-  const gap = w > 820 ? 24 : 12, margin = w > 820 ? Math.max((w - 1248) / 2, 96) : gap;
-  const small = w > 820 ? Math.min(Math.max(margin - 24, 72), 150) : 56, large = Math.min(h * .34, w * .5);
-  const mix = (a, b, x) => a + (b - a) * x;
-  const d = mix(small, large, now.big), right = mix(w > 820 ? 12 : gap, margin, now.big), low = mix(gap, h * .05, now.big);
-  const x = mix(box.left, w - right - d, now.off), y = mix(box.top, h - low - d, now.off), wide = mix(size, d, now.off);
-  const free = now.off > 0, at = now.t % HALF, k = typed ? ease(at, 1.3, 2.4) - ease(at, 5.2, 6.3) : 0;
-  disc.classList.toggle('free', free);
-  disc.style.width = disc.style.height = free ? size + 'px' : '';
-  disc.style.transform = free ? `translate(${x.toFixed(2)}px,${y.toFixed(2)}px) scale(${(wide / size).toFixed(4)})` : '';
+  if (Math.abs(want - now) < .002) now = want;
+  const k = typed ? ease(now, 1.3, 2.4) - ease(now, 5.2, 6.3) : 0;
   disc.style.setProperty('--k', k.toFixed(4));
   disc.classList.toggle('typed', k > 0);
-  disc.classList.toggle('small', wide < 190);
-  disc.classList.toggle('back', Math.cos(angle(now.t)) < 0);
-  rolling = moving;
-  if (moving) requestAnimationFrame(follow);
+  disc.classList.toggle('back', Math.cos(angle(now)) < 0);
+  rolling = now !== want;
+  if (rolling) requestAnimationFrame(turn);
 }
-function roll() { if (!still && !rolling) { rolling = true; before = performance.now() - 16; requestAnimationFrame(follow); } }
+function roll() { if (!still && !rolling) { rolling = true; before = performance.now() - 16; requestAnimationFrame(turn); } }
 if (!still) {
   const near = new IntersectionObserver(all => {
     if (!all.some(e => e.isIntersecting)) return;
@@ -482,6 +614,99 @@ if (!still) {
     document.head.append(s);
   }, {rootMargin: '600px'});
   near.observe(disc);
+}
+// The three looks. They are one player drawn three times: whatever is done to one happens to all.
+const trio = $('trio'), looks = [...trio.querySelectorAll('.look')], player = {song: 0, at: .3, on: false, lit: true, from: 'spotify'};
+const songs = [['Drive until', 'the morning', 'comes'], ['Hold the', 'moon in your', 'open hand'], ['Radio on', 'and the lights', 'down low']];
+looks.forEach((el, n) => {
+  const says = el.innerHTML, name = el.querySelector('h3').textContent;
+  el.innerHTML = `<svg class="art" viewBox="0 0 1200 480" preserveAspectRatio="xMidYMin slice" aria-hidden="true"><use href="#scene"/></svg><p class="line"></p>
+    <div class="play"><button type="button" data-step="2" aria-label="Previous song"><svg viewBox="0 0 24 24"><path d="M6 5h2.5v14H6zM19 5.6v12.8a.8.8 0 0 1-1.2.7L9.6 12l8.2-7.1a.8.8 0 0 1 1.2.7z"/></svg></button>
+    <button type="button" class="go"><svg class="tri" viewBox="0 0 24 24"><path d="M7 4.8v14.4a1 1 0 0 0 1.5.9l11.7-7.2a1 1 0 0 0 0-1.8L8.500 3.900A1 1 0 0 0 7 4.800z"/></svg><svg class="ii" viewBox="0 0 24 24"><rect x="6" y="4.500" width="4.200" height="15" rx="1.400"/><rect x="13.800" y="4.500" width="4.200" height="15" rx="1.400"/></svg></button>
+    <button type="button" data-step="1" aria-label="Next song"><svg viewBox="0 0 24 24"><path d="M15.500 5H18v14h-2.500zM5 5.600v12.800a.8.8 0 0 0 1.200.7l8.200-7.100-8.200-7.100A.8.8 0 0 0 5 5.600z"/></svg></button></div>
+    <div class="body"><div>${says}</div>
+    <div class="seg" role="radiogroup" aria-label="Music player"><label><input type="radio" name="from${n}" value="spotify">Spotify</label><label><input type="radio" name="from${n}" value="ytm">YouTube Music</label></div>
+    <input type="range" min="0" max="1" step=".001" aria-label="Position in the song">
+    <label class="sw">Edge light<input type="checkbox" role="switch"><i></i></label></div><i class="rim"></i>`;
+  el.setAttribute('role', 'group'); el.setAttribute('aria-label', name);
+  el.onclick = e => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.dataset.step) { player.song = (player.song + +b.dataset.step) % 3; player.at = 0; } else player.on = !player.on;
+    show();
+  };
+  el.oninput = e => {
+    const i = e.target;
+    if (i.type === 'range') player.at = +i.value; else if (i.type === 'radio') player.from = i.value; else player.lit = i.checked;
+    show();
+  };
+});
+let sung = [];
+function follow() {
+  sung.forEach((w, i) => w.style.setProperty('--on', clamp(player.at * 1.15 * sung.length - i).toFixed(3)));
+  for (const el of looks) { const i = el.querySelector('[type=range]'); i.value = player.at; i.style.setProperty('--at', player.at.toFixed(4)); }
+}
+let shown = -1, seen3 = false, ticking = false, tock = 0;
+function show() {
+  if (shown !== player.song) {
+    shown = player.song;
+    trio.dataset.song = shown;
+    looks.forEach((el, n) => { const b = document.createElement('b'); b.append(...songs[shown][n].split(' ').flatMap(t => { const w = document.createElement('span'); w.textContent = t; return [w, ' ']; })); el.querySelector('.line').replaceChildren(b); });
+    sung = [...trio.querySelectorAll('.line span')];
+  }
+  for (const el of looks) {
+    el.classList.toggle('on', player.on); el.classList.toggle('lit', player.lit);
+    el.querySelector('.go').setAttribute('aria-label', player.on ? 'Pause' : 'Play');
+    el.querySelector(`[value=${player.from}]`).checked = true;
+    el.querySelector('[role=switch]').checked = player.lit;
+  }
+  follow();
+  if (player.on && seen3 && !ticking) { ticking = true; tock = performance.now(); requestAnimationFrame(tick); }
+}
+function tick(ms) {
+  ticking = player.on && seen3;
+  if (!ticking) return;
+  player.at += Math.min(Math.max(ms - tock, 0), 100) / 9000;
+  tock = ms;
+  if (player.at >= 1) { player.at = 0; player.song = (player.song + 1) % 3; show(); } else follow();
+  requestAnimationFrame(tick);
+}
+show();
+let begun = still;
+new IntersectionObserver(([e]) => { seen3 = e.isIntersecting; if (seen3 && !begun) { begun = true; player.on = true; } show(); }, {threshold: .3}).observe(trio);
+
+// Glass that bends the picture behind it near its rim. Only Chromium can do this; others blur it instead.
+if (window.chrome && CSS.supports('backdrop-filter', 'url(#x)')) {
+  const defs = trio.querySelector('defs'), NS = 'http://www.w3.org/2000/svg';
+  const make = (tag, o) => { const e = document.createElementNS(NS, tag); for (const k in o) e.setAttribute(k, o[k]); return e; };
+  const bend = new ResizeObserver(all => { for (const {target: el} of all) {
+    const w = el.offsetWidth, h = el.offsetHeight, id = el.dataset.bend, R = Math.min(w, h) / 2, c = document.createElement('canvas');
+    if (!w) continue;
+    c.width = w; c.height = h;
+    const g = c.getContext('2d'), d = g.createImageData(w, h);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      // Every part is a pill: the distance to its middle line gives the distance to the rim.
+      const px = x + .5 - w / 2, py = y + .5 - h / 2, dx = px - Math.max(R - w / 2, Math.min(w / 2 - R, px)), l = Math.hypot(dx, py) || 1;
+      const m = clamp(l / R) ** 3 / l * 127, i = (y * w + x) * 4;
+      d.data[i] = 128 - dx * m; d.data[i + 1] = 128 - py * m; d.data[i + 2] = 128; d.data[i + 3] = 255;
+    }
+    g.putImageData(d, 0, 0);
+    const f = make('filter', {id, filterUnits: 'userSpaceOnUse', primitiveUnits: 'userSpaceOnUse', x: 0, y: 0, width: w, height: h, 'color-interpolation-filters': 'sRGB'});
+    f.append(make('feImage', {href: c.toDataURL(), x: 0, y: 0, width: w, height: h, preserveAspectRatio: 'none', result: 'map'}), make('feDisplacementMap', {in: 'SourceGraphic', in2: 'map', scale: R * .66, xChannelSelector: 'R', yChannelSelector: 'G'}));
+    $(id)?.remove(); defs.append(f);
+    el.style.setProperty('--bend', `url(#${id}) blur(1px)`);
+  } });
+  looks[0].querySelectorAll('button,.seg,.sw i').forEach((el, i) => { el.dataset.bend = 'bend' + i; bend.observe(el); });
+}
+
+// Side by side they close in while the section holds still; stacked, each seam closes as it scrolls up.
+function join(h) {
+  const box = trio.getBoundingClientRect(), hold = $('looks').getBoundingClientRect();
+  if (box.top > h * 1.5 || hold.bottom < -h) return;
+  const smooth = x => x * x * (3 - 2 * x), stacked = innerWidth <= 820, pinned = hold.height > h * 2;
+  const seam = n => 1 - smooth(clamp(stacked ? (h * .95 - box.top - looks[n].offsetTop) / (h * .4) : pinned ? (h * .1 - hold.top) / ((hold.height - h) * .7) : (h * .85 - box.top) / (h * .5)));
+  const a = seam(1), b = seam(2), push = stacked ? [0, a, a + b] : [-a, 0, a];
+  looks.forEach((el, n) => { el.style.setProperty('--lead', n ? (n === 1 ? a : b).toFixed(4) : 0); el.style.setProperty('--trail', n < 2 ? (n ? b : a).toFixed(4) : 0); el.style.setProperty('--push', push[n].toFixed(4)); });
 }
 let queued = false;
 function scrolled() {
@@ -499,6 +724,7 @@ function scrolled() {
     // The circle's size is a share of the box's diagonal / √2, so 160% reaches every corner.
     v.firstElementChild.lastElementChild.style.setProperty('--open', (open * open * (3 - 2 * open) * 160).toFixed(2));
   }
+  join(h);
   const r = wide.getBoundingClientRect();
   wide.style.setProperty('--near', clamp((h - r.top) / h).toFixed(3));
 }
@@ -583,7 +809,9 @@ scrolled();
     requestAnimationFrame(draw);
   }
   if (still) { requestAnimationFrame(draw); addEventListener('resize', () => requestAnimationFrame(draw)); return; }
-  new IntersectionObserver(([e]) => { const was = going; going = e.isIntersecting; last = 0; if (going && !was) requestAnimationFrame(draw); }).observe(hero);
+  // One frame behind the logo reveal gets the slow first draw out of the way.
+  requestAnimationFrame(draw);
+  played.then(() => { start = null; new IntersectionObserver(([e]) => { const was = going; going = e.isIntersecting; last = 0; if (going && !was) requestAnimationFrame(draw); }).observe(hero); });
   cv.addEventListener('webglcontextlost', () => { going = false; root.classList.remove('gl'); cv.hidden = true; });
 })();
 </script>
