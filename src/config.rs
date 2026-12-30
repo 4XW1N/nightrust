@@ -2,6 +2,9 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// The most minutes the sleep timer can run: a whole day.
+pub const LONGEST: u32 = 24 * 60;
+
 /// NightRust cannot play with less memory than this, in MB.
 pub const LEAST_MEMORY: u32 = 400;
 
@@ -273,6 +276,8 @@ pub struct Config {
     /// How the queue of the built-in player goes on.
     pub shuffle: bool,
     pub repeat: Repeat,
+    /// How long the sleep timer runs, in minutes.
+    pub sleep_minutes: u32,
     /// The most memory NightRust and its web view may hold together, in MB. Chosen in the setup.
     pub memory_limit: u32,
     /// Look for a new version once a day.
@@ -328,6 +333,7 @@ impl Default for Config {
             volume: 1.0,
             shuffle: false,
             repeat: Repeat::Off,
+            sleep_minutes: 30,
             memory_limit: LEAST_MEMORY,
             check_updates: true,
             #[cfg(windows)]
@@ -401,6 +407,7 @@ impl Config {
                 c.glow = c.glow.clamp(0.0, 1.0);
                 c.offset = c.offset.clamp(-3.0, 3.0);
                 c.over_stay = c.over_stay.clamp(0.0, 30.0);
+                c.sleep_minutes = c.sleep_minutes.clamp(1, LONGEST);
                 c
             }
             Err(_) => {

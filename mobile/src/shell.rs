@@ -127,11 +127,13 @@ pub(super) struct Room {
     pub(super) page: Rect,
     /// The settings start with a newer version.
     pub(super) news: bool,
+    /// The sleep timer runs, and its length can be set.
+    pub(super) timer: bool,
 }
 fn room(w: f32, h: f32, edges: (f32, f32)) -> Room {
     let u = super::layout(w, h).u;
     let (top, low) = (edges.0 + u * 0.15, edges.1 + u * 0.13);
-    Room { u, header: rect(0.0, 0.0, w, top), bar: rect(0.0, h - low, w, low), page: rect(0.0, top, w, h - low - top), news: false }
+    Room { u, header: rect(0.0, 0.0, w, top), bar: rect(0.0, h - low, w, low), page: rect(0.0, top, w, h - low - top), news: false, timer: false }
 }
 impl Room {
     /// The part of the page below the tabs.
@@ -184,7 +186,7 @@ impl Player {
     pub(super) fn room(&self) -> Room {
         use crate::update::State::*;
         let news = matches!(*self.update.lock().unwrap(), Available(_) | Downloading(_) | Installing);
-        Room { news, ..room(self.size.0, self.size.1, self.shell.edges) }
+        Room { news, timer: self.music.stop_time().is_some(), ..room(self.size.0, self.size.1, self.shell.edges) }
     }
 
     /// A finger comes down. Returns whether it is on the settings bar, or on the top of the open sheet.

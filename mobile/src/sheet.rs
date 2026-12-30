@@ -17,14 +17,19 @@ const TOGGLES: [&str; 8] = ["Edge lighting", "Icons in lyrics", "Match the album
 const SPOTIFY: usize = 4;
 const OVER: usize = 5;
 /// Name, lowest and highest value.
-const SLIDERS: [(&str, f32, f32); 5] = [
+const SLIDERS: [(&str, f32, f32); 7] = [
     ("Text size", 0.5, 1.8),
     ("Edge thickness", 0.0, 1.0),
     ("Glow spread", 0.0, 1.0),
     ("Lyrics timing", -2.0, 2.0),
     ("Stay over apps after pausing", 0.0, 30.0),
+    ("Hours", 0.0, 24.0),
+    ("Minutes", 0.0, 59.0),
 ];
 const STAY: usize = 4;
+/// These two stand below the sleep timer while it runs.
+const HOURS: usize = 5;
+const MINUTES: usize = 6;
 /// Kinds of edge light in a row.
 const EDGES: usize = 3;
 
@@ -113,7 +118,13 @@ pub(super) fn parts(r: &Room) -> (Vec<(Rect, Part)>, f32) {
     }
     v.push((rect(x, y, w, u * 0.14), Part::Stop));
     y += u * 0.14;
-    for i in 0..SLIDERS.len() {
+    if r.timer {
+        for i in [HOURS, MINUTES] {
+            v.push((rect(x, y, w, u * 0.16), Part::Slider(i)));
+            y += u * 0.16;
+        }
+    }
+    for i in 0..HOURS {
         v.push((rect(x, y, w, u * 0.16), Part::Slider(i)));
         y += u * 0.16;
     }
@@ -152,13 +163,29 @@ fn third(q: Rect, x: f32) -> usize {
 }
 
 impl Player {
-    fn value(&mut self, i: usize) -> &mut f32 {
+    fn value(&self, i: usize) -> f32 {
         match i {
-            0 => &mut self.cfg.size,
-            1 => &mut self.cfg.thickness,
-            2 => &mut self.cfg.glow,
-            STAY => &mut self.cfg.over_stay,
-            _ => &mut self.cfg.offset,
+            0 => self.cfg.size,
+            1 => self.cfg.thickness,
+            2 => self.cfg.glow,
+            STAY => self.cfg.over_stay,
+            HOURS => (self.music.minutes / 60) as f32,
+            MINUTES => (self.music.minutes % 60) as f32,
+            _ => self.cfg.offset,
+        }
+    }
+    fn set_value(&mut self, i: usize, v: f32) {
+        match i {
+            0 => self.cfg.size = v,
+            1 => self.cfg.thickness = v,
+            2 => self.cfg.glow = v,
+            STAY => self.cfg.over_stay = v,
+            HOURS | MINUTES => {
+                let (m, v) = (self.music.minutes, v as u32);
+                self.music.stop_after(if i == HOURS { v * 60 + m % 60 } else { m / 60 * 60 + v });
+                self.cfg.sleep_minutes = self.music.minutes;
+            }
+            _ => self.cfg.offset = v,
         }
     }
     fn switch(&mut self, i: usize) -> &mut bool {
@@ -184,8 +211,12 @@ impl Player {
         let (_, low, high) = SLIDERS[i];
         let v = low + (high - low) * ((x - q.x) / q.w).clamp(0.0, 1.0);
         // Whole steps, so that the middle can be found again.
-        let steps = if i == STAY { 1.0 } else { 20.0 };
-        *self.value(i) = ((v * steps).round() / steps).clamp(low, high);
+        let steps = if i >= STAY { 1.0 } else { 20.0 };
+        let v = ((v * steps).round() / steps).clamp(low, high);
+        // The sleep timer starts anew only when its length changes.
+        if v != self.value(i) {
+            self.set_value(i, v);
+        }
     }
 
     fn sheet_scroll(&mut self, by: f32) {
@@ -204,7 +235,7 @@ impl Player {
         let on: [f32; TOGGLES.len()] = std::array::from_fn(|i| *self.switch(i) as u8 as f32);
         let at: [f32; SLIDERS.len()] = std::array::from_fn(|i| {
             let (_, low, high) = SLIDERS[i];
-            ((*self.value(i) - low) / (high - low)).clamp(0.0, 1.0)
+            ((self.value(i) - low) / (high - low)).clamp(0.0, 1.0)
         });
         let s = &mut self.shell.sheet;
         let held = s.hold.as_ref().filter(|h| h.sliding != Some(false)).and_then(|h| h.slider);
@@ -479,10 +510,12 @@ impl Player {
             }
             Part::Slider(i) => {
                 let (name, low, high) = SLIDERS[i];
-                let v = *self.value(i);
+                let v = self.value(i);
                 let text = match i {
                     3 => format!("{v:+.2} s"),
                     STAY => format!("{v:.0} s"),
+                    HOURS => format!("{v:.0} h"),
+                    MINUTES => format!("{v:.0} min"),
                     _ => format!("{:.0}%", v * 100.0),
                 };
                 let (top, y) = (q.y + q.h * 0.32, q.y + q.h * 0.72);
@@ -724,7 +757,7 @@ mod tests {
         p.tap(x, y);
         assert!(p.preset_chosen(2));
         let (x, y) = find(&mut p, Part::Stop);
-        for want in ["15 min", "30 min", "45 min", "60 min", "End of song", "Off"] {
+        for want in ["30 min", "End of song", "Off"] {
             p.tap(x, y);
             assert_eq!(p.music.stop_name(), want);
         }
@@ -736,6 +769,43 @@ mod tests {
         assert_eq!(p.tap(x, y), Tap::Full);
         p.tap(w / 2.0, 5.0);
         assert!(!p.shell.settings);
+    }
+
+    #[test]
+    fn the_sleep_timer_takes_any_time_up_to_a_day() {
+        for (w, h) in SCREENS {
+            let mut p = open(w, h);
+            let shown = |p: &Player| parts(&p.room()).0.iter().filter(|(_, x)| [Part::Slider(HOURS), Part::Slider(MINUTES)].contains(x)).count();
+            assert_eq!(shown(&p), 0);
+            let (x, y) = find(&mut p, Part::Stop);
+            p.tap(x, y);
+            assert_eq!(shown(&p), 2);
+            let (all, _) = parts(&p.room());
+            for (i, (a, _)) in all.iter().enumerate() {
+                assert!(all[i + 1..].iter().all(|(b, _)| a.x + a.w <= b.x + 0.5 || b.x + b.w <= a.x + 0.5 || a.y + a.h <= b.y + 0.5 || b.y + b.h <= a.y + 0.5));
+            }
+            let mut set = |part: usize, to: f32| {
+                let (_, y) = find(&mut p, Part::Slider(part));
+                let q = parts(&p.room()).0.into_iter().find(|(_, x)| *x == Part::Slider(part)).unwrap().0;
+                let x = q.x + q.w * to / SLIDERS[part].2;
+                // Dragged there from the middle.
+                p.press_sheet(q.x + q.w / 2.0, y);
+                p.drag_sheet(q.x + q.w / 2.0 + 9.0, y);
+                p.drag_sheet(x, y);
+                p.shell.sheet.hold = None;
+                (p.music.stop_name(), p.cfg.sleep_minutes)
+            };
+            assert_eq!(set(HOURS, 7.0), ("7 h 30 min".into(), 450));
+            for m in 0..60 {
+                assert_eq!(set(MINUTES, m as f32).1, 420 + m);
+            }
+            assert_eq!(set(HOURS, 0.0), ("59 min".into(), 59));
+            assert_eq!(set(MINUTES, 0.0), ("1 min".into(), 1));
+            assert_eq!(set(HOURS, 24.0), ("24 h".into(), 1440));
+            let (x, y) = find(&mut p, Part::Stop);
+            p.tap(x, y);
+            assert_eq!((shown(&p), p.music.stop_name().as_str()), (0, "End of song"));
+        }
     }
 
     #[test]

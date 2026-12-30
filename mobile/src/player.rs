@@ -242,7 +242,7 @@ impl Player {
         let (send, news) = channel();
         let cfg = Config::load();
         let mut music = music::Player::new(1.0);
-        (music.shuffle, music.repeat) = (cfg.shuffle, cfg.repeat);
+        (music.shuffle, music.repeat, music.minutes) = (cfg.shuffle, cfg.repeat, cfg.sleep_minutes);
         Player {
             p: Painter::new(measure),
             palette: cfg.palette(),
@@ -737,7 +737,7 @@ mod tests {
         }));
         // Not what another test has just saved.
         p.cfg = Config::default();
-        (p.music.shuffle, p.music.repeat) = (p.cfg.shuffle, p.cfg.repeat);
+        (p.music.shuffle, p.music.repeat, p.music.minutes) = (p.cfg.shuffle, p.cfg.repeat, p.cfg.sleep_minutes);
         p.access = Access::Spotify;
         p.track = Track { title: "Song".into(), artist: "Someone".into(), duration: 200.0, ..Default::default() };
         p

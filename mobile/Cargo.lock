@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "nightrust-mobile"
-version = "3.3.0"
+version = "3.3.1"
 dependencies = [
  "icu_segmenter",
  "image",

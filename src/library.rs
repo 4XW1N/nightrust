@@ -1,6 +1,6 @@
 //! The left of the window for YouTube Music: search, lists of songs, the queue and the controls, all
 //! drawn here. Immediate mode, like the settings column.
-use crate::config::{Design, Palette, Repeat, Rgb};
+use crate::config::{Design, LONGEST, Palette, Repeat, Rgb};
 use crate::lyrics;
 use crate::media::{self, Command, Cover};
 use crate::menu::Menu;
@@ -47,8 +47,9 @@ enum Todo {
     All(Vec<Item>),
     Shuffled(Vec<Item>),
     Queued(usize),
-    /// The next choice of the sleep timer.
+    /// The next choice of the sleep timer, or so many minutes.
     Stop,
+    StopAfter(u32),
     Open(Kind),
     Shelf(usize),
     Retry,
@@ -318,7 +319,9 @@ impl Library {
 
         // Only what is inside the page area can be pointed at there.
         let inside = (TOP..h - BOTTOM).contains(&self.input.y) && self.input.x < w - 14.0 && self.drag.is_none();
-        let input = Input { x: if inside { self.input.x } else { -1.0 }, y: self.input.y, press: self.input.press || asked, menu: asked, down: self.input.down, ..Input::default() };
+        // A slider of the page follows the pointer everywhere, and nothing else is under it then.
+        let sliding = matches!(self.drag, Some("Hours" | "Minutes"));
+        let input = Input { x: if inside || sliding { self.input.x } else { -1.0 }, y: if sliding { -1e6 } else { self.input.y }, press: self.input.press || asked, menu: asked, down: self.input.down, ..Input::default() };
         let mut ui = Ui { p, k, pal, look, input: &input, drag: &mut self.drag, mo: &mut self.motion, a: 1.0 };
         // The page runs on under the floating bars. The flat ones have the space to themselves.
         if look.flat {
@@ -574,6 +577,7 @@ impl Library {
                 m.play_all(&l);
             }
             Some(Todo::Stop) => m.next_stop(),
+            Some(Todo::StopAfter(minutes)) => m.stop_after(minutes),
             Some(Todo::Queued(n)) => m.play_queued(n),
             Some(Todo::Open(kind)) => m.open(kind),
             Some(Todo::Shelf(n)) => m.open_shelf(n),
@@ -775,6 +779,17 @@ fn content(ui: &mut Ui, m: &Player, thumbs: &mut Thumbs, id: u64, w: f32, h: f32
             todo = Some(Todo::Stop);
         }
         y += 42.0;
+        if let Some((hours, minutes)) = m.stop_time() {
+            let (wide, mut a, mut b) = ((inner - 32.0) / 2.0, hours as f32, minutes as f32);
+            let moved = ui.slider(EDGE, y, wide, "Hours", &format!("{hours} h"), &mut a, 0.0, 24.0);
+            if ui.slider(EDGE + wide + 32.0, y, wide, "Minutes", &format!("{minutes} min"), &mut b, 0.0, 59.0) || moved {
+                let to = (a.round() as u32 * 60 + b.round() as u32).clamp(1, LONGEST);
+                if to != m.minutes {
+                    todo = Some(Todo::StopAfter(to));
+                }
+            }
+            y += 56.0;
+        }
         if m.queue.is_empty() {
             ui.text("Songs you play line up here", EDGE, y, 13.5, 400, Align::Left, look.muted);
         }
@@ -1027,6 +1042,47 @@ mod tests {
         assert_eq!(click(850.0, 30.0, &mut m), None);
         m.ready = true;
         assert_eq!(click(850.0, 30.0, &mut m), Some(Ask::SignIn));
+    }
+
+    #[test]
+    fn the_sleep_timer_is_set_with_sliders() {
+        let mut p = Painter::new().unwrap();
+        let target = p.offscreen(900, 700).unwrap();
+        let mut m = Player::new(1.0);
+        let song = |n: usize| Item { id: format!("s{n}"), title: "Song".into(), duration: 100.0, ..Item::default() };
+        m.play_list(&(0..5).map(song).collect::<Vec<_>>(), 0);
+        m.page_mut().kind = Kind::Queue;
+        let (mut l, mut t) = (Library::default(), Thumbs::new());
+        let mut at = |x: f32, y: f32, press: bool, down: bool, m: &mut Player| {
+            (l.input.x, l.input.y, l.input.press, l.input.down) = (x, y, press, down);
+            p.begin(&target);
+            l.draw(&mut p, 1.0, 900.0, 700.0, Config::default().palette(), m, &mut t, false);
+            p.end().unwrap();
+        };
+        let (button, line) = (TOP + 20.0, TOP + 4.0 + 42.0 + 28.0);
+        at(800.0, button, true, true, &mut m);
+        assert_eq!(m.stop_time(), Some((0, 30)));
+        at(800.0, button, false, false, &mut m);
+        // The pointer may leave the line, and even the page, while it drags.
+        let wide = (900.0 - EDGE * 2.0 - 32.0) / 2.0;
+        at(EDGE + 5.0, line, true, true, &mut m);
+        at(EDGE + wide * 7.0 / 24.0, line + 60.0, false, true, &mut m);
+        assert_eq!(m.stop_time(), Some((7, 30)));
+        at(EDGE + wide * 9.0 / 24.0, 5.0, false, true, &mut m);
+        assert_eq!(m.stop_time(), Some((9, 30)));
+        at(300.0, 300.0, false, false, &mut m);
+        for minute in [17, 0, 59] {
+            let x = EDGE + wide + 32.0 + wide * minute as f32 / 59.0;
+            at(x, line, true, true, &mut m);
+            at(x, line, false, false, &mut m);
+            assert_eq!(m.stop_time(), Some((9, minute)));
+        }
+        at(EDGE + wide, line, true, true, &mut m);
+        at(EDGE + wide, line, false, false, &mut m);
+        assert_eq!((m.minutes, m.stop_name().as_str(), m.at), (LONGEST, "24 h", 0));
+        at(800.0, button, true, true, &mut m);
+        at(800.0, button, false, false, &mut m);
+        assert_eq!((m.stop_name().as_str(), m.stop_time()), ("End of song", None));
     }
 
     #[test]

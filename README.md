@@ -29,7 +29,7 @@ On Windows and Android:
 - Plays YouTube Music or Spotify with your own account.
 - Shuffles, and repeats the queue or one song.
 - Lets you drag along the song to any place, play a song next, or take one out of the queue.
-- Stops the music with a sleep timer, after 15 to 60 minutes or at the end of the song.
+- Stops the music with a sleep timer, after any time from 1 minute to 24 hours or at the end of the song.
 - Lights the screen edges in one of six ways: Chase, Breathe, Comet, Waves, Sparkle or Cross.
 - Shows a night screen with a clock, or a full-screen player with the album cover.
 

@@ -677,7 +677,7 @@ impl App {
             }
             let media = media::start(cfg.follow_others);
             let mut player = music::Player::of(cfg.service, cfg.volume);
-            (player.shuffle, player.repeat) = (cfg.shuffle, cfg.repeat);
+            (player.shuffle, player.repeat, player.minutes) = (cfg.shuffle, cfg.repeat, cfg.sleep_minutes);
             let mut app = App {
                 palette: cfg.palette(),
                 player,
@@ -1436,9 +1436,11 @@ impl App {
     /// Keeps the hidden page, the media watcher and Windows in step with our own player.
     fn run_player(&mut self) {
         self.player.tick();
-        let modes = (self.player.shuffle, self.player.repeat);
-        if modes != (self.cfg.shuffle, self.cfg.repeat) {
-            (self.cfg.shuffle, self.cfg.repeat) = modes;
+        let modes = (self.player.shuffle, self.player.repeat, self.player.minutes);
+        // Not at every step of a slider that is being dragged.
+        let held = self.window.as_ref().is_some_and(|w| w.library_ui.input.down);
+        if !held && modes != (self.cfg.shuffle, self.cfg.repeat, self.cfg.sleep_minutes) {
+            (self.cfg.shuffle, self.cfg.repeat, self.cfg.sleep_minutes) = modes;
             self.cfg.save();
             if let Some(w) = &mut self.window {
                 w.library_drawn = None;

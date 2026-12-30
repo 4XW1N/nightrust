@@ -1,6 +1,6 @@
 //! What the built-in YouTube Music player is doing: the queue, the pages of songs and the messages
 //! exchanged with the hidden page (player.html) that makes the sound. Nothing here draws or blocks.
-use crate::config::{Repeat, Service};
+use crate::config::{LONGEST, Repeat, Service};
 use crate::lyrics::Track;
 use crate::media::Command;
 use serde::Deserialize;
@@ -28,12 +28,9 @@ pub struct Item {
 /// When the music stops by itself.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Stop {
-    /// So many minutes were chosen, and they are over at this time.
-    At(u32, Instant),
+    At(Instant),
     SongEnd,
 }
-/// The minutes to choose from.
-const STOPS: [u32; 4] = [15, 30, 45, 60];
 
 #[derive(Clone, Default, Debug, Deserialize)]
 #[serde(default)]
@@ -143,6 +140,8 @@ pub struct Player {
     pub shuffle: bool,
     pub repeat: Repeat,
     pub stop: Option<Stop>,
+    /// How long the sleep timer runs once it is started.
+    pub minutes: u32,
     pub volume: f32,
     /// The volume before it was muted.
     loud: f32,
@@ -215,6 +214,7 @@ impl Player {
             shuffle: false,
             repeat: Repeat::Off,
             stop: None,
+            minutes: 30,
             volume,
             loud: 0.5,
             position: 0.0,
@@ -630,8 +630,8 @@ impl Player {
     }
     /// Forgets the music, for when another service takes over.
     pub fn clear(&mut self, service: Service) {
-        let (shuffle, repeat, stop, loud) = (self.shuffle, self.repeat, self.stop, self.loud);
-        *self = Player { shuffle, repeat, stop, loud, ..Player::of(service, self.volume) };
+        let (shuffle, repeat, stop, minutes, loud) = (self.shuffle, self.repeat, self.stop, self.minutes, self.loud);
+        *self = Player { shuffle, repeat, stop, minutes, loud, ..Player::of(service, self.volume) };
     }
     pub fn of(service: Service, volume: f32) -> Player {
         Player { service, ..Player::new(volume) }
@@ -690,25 +690,41 @@ impl Player {
             self.skip();
         }
     }
-    /// The next choice of the sleep timer.
+    /// The sleep timer goes from off to the chosen time, to the end of the song, and off again.
     pub fn next_stop(&mut self) {
-        self.stop = match self.stop {
-            None => Some(STOPS[0]),
-            Some(Stop::At(m, _)) => STOPS.into_iter().find(|s| *s > m),
-            Some(Stop::SongEnd) => return self.stop = None,
+        match self.stop {
+            None => self.stop_after(self.minutes),
+            Some(Stop::At(_)) => self.stop = Some(Stop::SongEnd),
+            Some(Stop::SongEnd) => self.stop = None,
         }
-        .map_or(Some(Stop::SongEnd), |m| Some(Stop::At(m, Instant::now() + Duration::from_secs(m as u64 * 60))));
+    }
+    /// Starts the sleep timer, from now.
+    pub fn stop_after(&mut self, minutes: u32) {
+        self.minutes = minutes.clamp(1, LONGEST);
+        self.stop = Some(Stop::At(Instant::now() + Duration::from_secs(self.minutes as u64 * 60)));
+    }
+    /// The chosen hours and minutes, while the sleep timer runs by the clock.
+    pub fn stop_time(&self) -> Option<(u32, u32)> {
+        matches!(self.stop, Some(Stop::At(_))).then_some((self.minutes / 60, self.minutes % 60))
     }
     pub fn stop_name(&self) -> String {
         match self.stop {
             None => "Off".into(),
             Some(Stop::SongEnd) => "End of song".into(),
-            Some(Stop::At(_, t)) => format!("{} min", t.saturating_duration_since(Instant::now()).as_secs().div_ceil(60).max(1)),
+            Some(Stop::At(t)) => {
+                // Rounded up, so that a time just chosen is shown as it was chosen.
+                let left = (t.saturating_duration_since(Instant::now()).as_secs_f64() / 60.0).ceil().max(1.0) as u32;
+                match (left / 60, left % 60) {
+                    (0, m) => format!("{m} min"),
+                    (h, 0) => format!("{h} h"),
+                    (h, m) => format!("{h} h {m} min"),
+                }
+            }
         }
     }
     /// Stops the music once the sleep timer is over.
     pub fn tick(&mut self) {
-        if matches!(self.stop, Some(Stop::At(_, t)) if Instant::now() >= t) {
+        if matches!(self.stop, Some(Stop::At(t)) if Instant::now() >= t) {
             self.stop = None;
             if self.wants {
                 self.set_playing(false);
@@ -1095,17 +1111,17 @@ mod tests {
     fn the_sleep_timer_stops_the_music() {
         let mut p = ready();
         p.play_list(&list("ab"), 0);
-        let names: Vec<String> = (0..6)
+        let names: Vec<String> = (0..3)
             .map(|_| {
                 p.next_stop();
                 p.stop_name()
             })
             .collect();
-        assert_eq!(names, ["15 min", "30 min", "45 min", "60 min", "End of song", "Off"]);
-        p.stop = Some(Stop::At(15, Instant::now() + Duration::from_secs(60)));
+        assert_eq!(names, ["30 min", "End of song", "Off"]);
+        p.stop = Some(Stop::At(Instant::now() + Duration::from_secs(60)));
         p.tick();
         assert!(p.wants);
-        p.stop = Some(Stop::At(15, Instant::now()));
+        p.stop = Some(Stop::At(Instant::now()));
         p.tick();
         assert!(!p.wants && p.stop.is_none() && p.at == 0);
         p.set_playing(true);
@@ -1117,6 +1133,22 @@ mod tests {
         assert!(!p.wants && p.at == 1 && p.stop.is_none() && loaded(&mut p).is_empty());
         p.command(Command::Toggle);
         assert_eq!(loaded(&mut p), ["b"]);
+    }
+    #[test]
+    fn the_sleep_timer_takes_any_time_up_to_a_day() {
+        let mut p = ready();
+        assert_eq!(p.stop_time(), None);
+        for (m, name, time) in [(0, "1 min", (0, 1)), (59, "59 min", (0, 59)), (60, "1 h", (1, 0)), (437, "7 h 17 min", (7, 17)), (1439, "23 h 59 min", (23, 59)), (9999, "24 h", (24, 0))] {
+            p.stop_after(m);
+            assert_eq!((p.stop_name().as_str(), p.stop_time()), (name, Some(time)));
+        }
+        // It is remembered for the next time.
+        p.stop_after(95);
+        p.next_stop();
+        assert_eq!((p.stop, p.stop_time()), (Some(Stop::SongEnd), None));
+        p.next_stop();
+        p.next_stop();
+        assert_eq!(p.stop_name(), "1 h 35 min");
     }
     #[test]
     fn seeking_in_steps_stays_in_the_song() {
@@ -1149,9 +1181,9 @@ mod tests {
         let mut p = Player::new(1.0);
         p.set_shuffle(true);
         p.next_repeat();
-        p.next_stop();
+        p.stop_after(95);
         p.clear(Service::Spotify);
-        assert!(p.shuffle && p.repeat == Repeat::All && p.stop.is_some());
+        assert!(p.shuffle && p.repeat == Repeat::All && p.stop.is_some() && p.minutes == 95);
     }
     #[test]
     fn saving_and_artists() {
