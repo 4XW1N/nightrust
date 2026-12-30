@@ -1,12 +1,14 @@
 //! The full-screen player: what is playing, its lyrics, and where everything goes.
 use crate::artwork;
-use crate::config::{Config, Palette, Rgb, Style};
+use crate::config::{Config, Palette, Rgb};
 use crate::lyrics::{self, Song, Status, Track};
 use crate::media::Cover;
 use crate::painter::{Align, Fade, Icon, Measure, Painter, Rect, rect};
 use crate::styles::{self, View, smooth};
 #[path = "browse.rs"]
 mod browse;
+#[path = "controls.rs"]
+mod controls;
 #[path = "material.rs"]
 mod material;
 #[path = "night.rs"]
@@ -19,6 +21,7 @@ use crate::media::Command;
 use crate::music;
 use crate::thumbs::{self, Thumbs};
 use browse::Browse;
+use controls::Seeking;
 use night::Night;
 use crate::{package, update};
 use crate::look::{Look, Pulse};
@@ -124,6 +127,7 @@ pub struct Player {
     thumbs: Thumbs,
     browse: Browse,
     night: Night,
+    seeking: Seeking,
     /// A service's sign-in page is shown.
     pub signing: bool,
     track: Track,
@@ -166,6 +170,9 @@ pub struct Layout {
     pub previous: Rect,
     pub toggle: Rect,
     pub next: Rect,
+    /// Outside the other two; 10 seconds back and forwards for Spotify's app.
+    pub shuffle: Rect,
+    pub repeat: Rect,
     pub style: Rect,
     pub source: Rect,
     /// Opens the screen with the clock.
@@ -185,7 +192,8 @@ pub fn layout(w: f32, h: f32) -> Layout {
     let title = bar - u * 0.15;
     let top = if tall { h * 0.36 } else { h * 0.06 };
     let round = |x: f32, r: f32| rect(x - r, row - r, 2.0 * r, 2.0 * r);
-    let chip = |x: f32| rect(x - u * 0.115, row - u * 0.04, u * 0.23, u * 0.08);
+    // Level with "Full screen", beside the cover's top corner.
+    let chip = |x: f32| rect(x, h * 0.055, u * 0.23, u * 0.08);
     let cover_h = (w * 1.1).min(h * 0.52);
     Layout {
         cover: if tall { rect(0.0, 0.0, w, cover_h) } else { rect(0.0, 0.0, h.min(w * 0.6), h) },
@@ -198,8 +206,10 @@ pub fn layout(w: f32, h: f32) -> Layout {
         previous: round(cx - u * 0.19, u * 0.06),
         toggle: round(cx, u * 0.082),
         next: round(cx + u * 0.19, u * 0.06),
-        style: chip(cx - u * 0.37),
-        source: chip(cx + u * 0.37),
+        shuffle: round(cx - u * 0.36, u * 0.05),
+        repeat: round(cx + u * 0.36, u * 0.05),
+        style: chip(u * 0.05),
+        source: chip(u * 0.31),
         full: rect(w - u * 0.05 - u * 0.25, h * 0.055, u * 0.25, u * 0.08),
     }
 }
@@ -231,6 +241,8 @@ impl Player {
     pub fn new(measure: Measure) -> Player {
         let (send, news) = channel();
         let cfg = Config::load();
+        let mut music = music::Player::new(1.0);
+        (music.shuffle, music.repeat) = (cfg.shuffle, cfg.repeat);
         Player {
             p: Painter::new(measure),
             palette: cfg.palette(),
@@ -239,13 +251,14 @@ impl Player {
             cfg,
             access: Access::Nothing,
             shell: Shell::new(),
-            music: music::Player::new(1.0),
+            music,
             update: std::sync::Arc::new(std::sync::Mutex::new(update::State::Unknown)),
             update_checked: None,
             update_told: false,
             thumbs: Thumbs::new(),
             browse: Browse::new(),
             night: Night::new(),
+            seeking: Seeking::default(),
             signing: false,
             track: Track::default(),
             turn: 0,
@@ -295,6 +308,9 @@ impl Player {
         if !same || better {
             self.turn += 1;
             self.track = t;
+            if !same {
+                self.forget_seeking();
+            }
             if !same || cover.is_some() {
                 self.small = cover.clone();
             }
@@ -499,6 +515,7 @@ impl Player {
             self.ripple();
             return moving;
         }
+        moving |= self.step_seeking(t);
         let you = self.look.you;
         let black = if you { self.look.bg } else { Rgb::BLACK };
         // In Material the player grows out of the small one.
@@ -606,10 +623,13 @@ impl Player {
                 self.centred(l, s, a.y + a.h * 0.6, l.u * 0.042, 500, 0.7);
             }
         }
+        self.hint(l);
         let (title, artist) = (self.track.title.clone(), self.track.artist.clone());
         self.centred(l, &title, l.title, l.u * 0.058, 600, 1.0);
         self.centred(l, &artist, l.title + l.u * 0.08, l.u * 0.038, 500, 0.72);
 
+        // A finger on the bar shows its own place there.
+        let t = self.bar_time();
         if self.look.you {
             return self.controls(l, t, playing);
         }
@@ -632,9 +652,10 @@ impl Player {
                 self.p.fill(rect(to(from), b.y, to(end).min(done) - to(from), b.h), r, accent, 1.0);
             }
         }
-        let (kw, kh) = (l.u * 0.056, l.u * 0.036);
+        let lift = self.seeking.lift;
+        let (kw, kh) = (l.u * (0.056 + 0.022 * lift), l.u * (0.036 + 0.016 * lift));
         let x = b.x + kw / 2.0 + (b.w - kw) * at;
-        self.knob(rect(x - kw / 2.0, b.y + r - kh / 2.0, kw, kh), 0.0, accent, self.look.text.mix(self.look.bg, 0.65), b.x + b.w);
+        self.knob(rect(x - kw / 2.0, b.y + r - kh / 2.0, kw, kh), lift, accent, self.look.text.mix(self.look.bg, 0.65), b.x + b.w);
         let (y, s) = (b.y + b.h * 2.6, l.u * 0.029);
         self.p.text(&clock(t.min(long.max(0.0))), UI, b.x, y, s, 500, Align::Left, self.look.muted, 1.0);
         self.p.text(&clock(long), UI, b.x + b.w, y, s, 500, Align::Right, self.look.muted, 1.0);
@@ -650,6 +671,7 @@ impl Player {
             }
             self.p.icon(icon, x, y, half * if main { 0.4 } else { 0.48 }, if main { self.look.on_main } else { self.look.text }, 1.0);
         }
+        self.outer_buttons(l);
         let source = if self.access == Access::Spotify { "Spotify" } else { self.music.service.name() };
         for (r, label) in [(l.style, self.cfg.style.name()), (l.source, source), (l.full, "Full screen")] {
             // Dark enough for white covers.
@@ -682,19 +704,17 @@ impl Player {
             _ if l.previous.has(x, y) => Tap::Previous,
             _ if l.toggle.has(x, y) => Tap::Toggle,
             _ if l.next.has(x, y) => Tap::Next,
-            _ if l.style.has(x, y) || l.lyrics.has(x, y) => {
-                let all = Style::ALL;
-                let i = all.iter().position(|s| *s == self.cfg.style).unwrap_or(0);
-                self.cfg.style = all[(i + 1) % all.len()];
-                self.cfg.save();
+            _ if l.shuffle.has(x, y) => return self.tap_outer(false),
+            _ if l.repeat.has(x, y) => return self.tap_outer(true),
+            _ if l.style.has(x, y) => {
+                self.next_style();
                 Tap::Nothing
             }
+            // On the cover these lie over the lyrics, so they come first.
             Access::Spotify if l.source.has(x, y) => Tap::OpenSpotify,
             Access::Own if l.source.has(x, y) => Tap::Browse,
-            // The bar is thin, so touches near it count.
-            _ if self.track.duration > 1.0 && (y - l.bar.y).abs() < l.u * 0.05 && x > l.bar.x - l.u * 0.04 && x < l.bar.x + l.bar.w + l.u * 0.04 => {
-                Tap::Seek(((x - l.bar.x) / l.bar.w).clamp(0.0, 1.0) * self.track.duration)
-            }
+            _ if l.lyrics.has(x, y) => return self.tap_lyrics(l.lyrics, x),
+            _ if self.on_bar(&l, x, y) => return self.go(self.bar_place(&l, x)),
             _ => Tap::Nothing,
         };
         self.transport(tap)
@@ -704,6 +724,7 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Style;
 
     pub const SCREENS: [(f32, f32); 7] =
         [(1080.0, 2400.0), (2400.0, 1080.0), (720.0, 1280.0), (1280.0, 720.0), (1600.0, 2560.0), (2560.0, 1600.0), (2000.0, 1800.0)];
@@ -716,6 +737,7 @@ mod tests {
         }));
         // Not what another test has just saved.
         p.cfg = Config::default();
+        (p.music.shuffle, p.music.repeat) = (p.cfg.shuffle, p.cfg.repeat);
         p.access = Access::Spotify;
         p.track = Track { title: "Song".into(), artist: "Someone".into(), duration: 200.0, ..Default::default() };
         p
@@ -725,11 +747,15 @@ mod tests {
     fn everything_fits_on_every_screen() {
         for (w, h) in SCREENS {
             let l = layout(w, h);
-            let row = [l.style, l.previous, l.toggle, l.next, l.source];
-            for r in row.iter().chain([&l.bar, &l.lyrics, &l.full]) {
+            let row = [l.shuffle, l.previous, l.toggle, l.next, l.repeat];
+            let top = [l.style, l.source, l.full];
+            for r in row.iter().chain(&top).chain([&l.bar, &l.lyrics]) {
                 assert!(r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= w + 0.5 && r.y + r.h <= h, "{r:?} on {w}x{h}");
             }
-            assert!(row.windows(2).all(|p| p[0].x + p[0].w <= p[1].x + 1.0), "buttons overlap on {w}x{h}");
+            for r in [&row[..], &top] {
+                assert!(r.windows(2).all(|p| p[0].x + p[0].w <= p[1].x + 1.0), "buttons overlap on {w}x{h}");
+            }
+            assert!(h < w || l.style.y + l.style.h <= l.lyrics.y, "the lyrics hide a button on {w}x{h}");
             assert!(l.lyrics.y + l.lyrics.h <= l.title);
             assert!(l.title + l.u * 0.08 + l.u * 0.052 <= l.bar.y, "title meets the bar on {w}x{h}");
             assert!(l.bar.y + l.u * 0.062 <= l.toggle.y, "times meet the buttons on {w}x{h}");

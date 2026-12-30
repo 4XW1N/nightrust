@@ -218,6 +218,17 @@ impl Edge {
     }
 }
 
+/// What happens at the end of a song and of the queue.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Repeat {
+    #[default]
+    Off,
+    /// The queue starts over.
+    All,
+    /// The song starts over.
+    One,
+}
+
 /// The music service shown in the window.
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Service {
@@ -259,6 +270,9 @@ pub struct Config {
     pub block_ads: bool,
     /// Volume of the built-in YouTube Music player, 0..1.
     pub volume: f32,
+    /// How the queue of the built-in player goes on.
+    pub shuffle: bool,
+    pub repeat: Repeat,
     /// The most memory NightRust and its web view may hold together, in MB. Chosen in the setup.
     pub memory_limit: u32,
     /// Look for a new version once a day.
@@ -312,6 +326,8 @@ impl Default for Config {
             follow_others: true,
             block_ads: true,
             volume: 1.0,
+            shuffle: false,
+            repeat: Repeat::Off,
             memory_limit: LEAST_MEMORY,
             check_updates: true,
             #[cfg(windows)]

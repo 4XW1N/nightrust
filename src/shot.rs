@@ -51,8 +51,9 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         let sharp = p.image(c.w, c.h, &c.bgra)?;
         let soft = p.blurred(&sharp, c.w.min(c.h) as f32 * 0.035)?;
         let pal = Palette::from_cover(&c.bgra);
+        let now = scene::Controls { playing: true, modes: Some((true, crate::config::Repeat::One)), at: 83.0, length: 214.0, seeks: true, held: true };
         p.begin(&target);
-        scene::player(&mut p, w, h, Some(&CoverArt { sharp, soft }), "Title", "Artist", true, (0.0, 0.0), 1.0, &Look::of(cfg.design, pal), 1.0);
+        scene::player(&mut p, w, h, Some(&CoverArt { sharp, soft }), "Title", "Artist", &now, (0.0, 0.0), 1.0, &Look::of(cfg.design, pal), 1.0);
         glow(&mut p, pal);
         let style = rest.get(1).and_then(|n| Style::ALL.into_iter().find(|s| s.name().eq_ignore_ascii_case(n)));
         p.clip(rect(0.0, 0.0, w, h * scene::PLAYER_LYRICS_END));

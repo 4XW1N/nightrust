@@ -35,6 +35,8 @@ pub struct State {
     pub palette: Option<Palette>,
     /// This is our own YouTube Music player, which takes its commands directly.
     pub own: bool,
+    /// Whether it can jump to another place in the song.
+    pub seeks: bool,
 }
 
 /// What our own YouTube Music player is doing.
@@ -53,6 +55,8 @@ pub enum Command {
     Toggle,
     Next,
     Previous,
+    /// To this place in the song, in seconds.
+    Seek(f32),
 }
 
 pub struct Media {
@@ -79,6 +83,7 @@ pub fn start(others: bool) -> Media {
         cover: None,
         palette: None,
         own: false,
+        seeks: false,
     }));
     let (site, own) = (Arc::new(AtomicBool::new(true)), Arc::new(Mutex::new(None)));
     let still = Arc::new(AtomicBool::new(false));
@@ -163,6 +168,7 @@ impl Watcher {
         s.palette = None;
         s.status = Status::Idle;
         s.own = false;
+        s.seeks = false;
     }
 
     /// The session to follow: playing beats paused, then our own player, then music apps beat browser tabs, and tabs that
@@ -232,6 +238,10 @@ impl Watcher {
                 Command::Toggle => session.TryTogglePlayPauseAsync(),
                 Command::Next => session.TrySkipNextAsync(),
                 Command::Previous => session.TrySkipPreviousAsync(),
+                Command::Seek(to) => {
+                    let start = session.GetTimelineProperties()?.StartTime()?.Duration;
+                    session.TryChangePlaybackPositionAsync(start + (to.max(0.0) as f64 * 1e7) as i64)
+                }
             }
             .and_then(|op| op.join());
         }
@@ -285,6 +295,8 @@ impl Watcher {
         };
         self.last = now;
 
+        let seeks = duration > 0.0 && info.Controls().and_then(|c| c.IsPlaybackPositionEnabled()).unwrap_or(false);
+        self.shared.lock().unwrap().seeks = seeks;
         self.report(track, playing && !still, position, now, false, &changed);
 
         // Cover art also tends to lag behind the title.
@@ -323,6 +335,7 @@ impl Watcher {
         {
             let mut s = self.shared.lock().unwrap();
             (s.playing, s.position, s.at, s.own) = (playing, position, at, own);
+            s.seeks |= own;
             if matches!(changed, Change::None) {
                 return;
             }

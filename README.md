@@ -27,6 +27,9 @@ Both apps have all three. Expressive follows Material 3 and takes its colours fr
 On Windows and Android:
 
 - Plays YouTube Music or Spotify with your own account.
+- Shuffles, and repeats the queue or one song.
+- Lets you drag along the song to any place, play a song next, or take one out of the queue.
+- Stops the music with a sleep timer, after 15 to 60 minutes or at the end of the song.
 - Lights the screen edges in one of six ways: Chase, Breathe, Comet, Waves, Sparkle or Cross.
 - Shows a night screen with a clock, or a full-screen player with the album cover.
 
@@ -42,6 +45,7 @@ On Android:
 
 - Keeps YouTube Music playing in the background and with the screen off.
 - Shows the edge light and lyrics over other apps, if you switch it on.
+- Skips 10 seconds when you double tap the left or right side of the lyrics.
 
 Lyrics come from [LRCLIB](https://lrclib.net), with [NetEase Cloud Music](https://music.163.com) as a backup for word timings. Not every song has them, and some are timed by line instead of by word.
 
@@ -77,7 +81,12 @@ To show the edge light and lyrics over other apps, switch on **Show over other a
 | Ctrl+Alt+N | Night screen |
 | Ctrl+Alt+P | Full-screen player |
 | Ctrl+Alt+S | Next style |
-| Space | Play or pause, in the night screen or full-screen player |
+| Space | Play or pause |
+| Left, Right | Back or forward 5 seconds |
+| S | Shuffle on or off |
+| R | Repeat the queue, one song, or nothing |
+| M | Mute |
+| Up, Down | Volume, in the night screen or full-screen player |
 | Esc | Leave the night screen or full-screen player |
 
 ## Build it yourself

@@ -1,6 +1,6 @@
 //! The left of the window for YouTube Music: search, lists of songs, the queue and the controls, all
 //! drawn here. Immediate mode, like the settings column.
-use crate::config::{Design, Palette, Rgb};
+use crate::config::{Design, Palette, Repeat, Rgb};
 use crate::lyrics;
 use crate::media::{self, Command, Cover};
 use crate::menu::Menu;
@@ -8,7 +8,7 @@ use crate::motion::{Feel, Motion, ease_out, key};
 use crate::music::{Item, Kind, Load, Player, Shelf};
 use crate::painter::{Align, Painter, rect};
 use crate::panel::{Input, Shift, UI, Ui, lamp};
-use crate::scene::ICONS;
+use crate::scene::{ICONS, clock};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, mpsc};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
@@ -43,7 +43,12 @@ pub enum Ask {
 enum Todo {
     Song(Item),
     List(Vec<Item>, usize),
+    /// From its start, or shuffled.
+    All(Vec<Item>),
+    Shuffled(Vec<Item>),
     Queued(usize),
+    /// The next choice of the sleep timer.
+    Stop,
     Open(Kind),
     Shelf(usize),
     Retry,
@@ -194,11 +199,6 @@ pub fn sung(lines: &[lyrics::Line]) -> Vec<(f32, f32)> {
     out
 }
 
-fn clock(s: f32) -> String {
-    let s = s.max(0.0) as u32;
-    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
-}
-
 impl Ui<'_> {
     fn icon(&mut self, s: &str, x: f32, y: f32, size: f32, c: Rgb) {
         let k = self.k;
@@ -231,6 +231,11 @@ impl Ui<'_> {
     }
     /// A round button with an icon.
     fn round(&mut self, icon: &str, x: f32, y: f32, r: f32, size: f32, on: bool) -> bool {
+        self.switch(icon, x, y, r, size, on, false)
+    }
+    /// The same for something that can be on, which `lit` says.
+    #[allow(clippy::too_many_arguments)]
+    fn switch(&mut self, icon: &str, x: f32, y: f32, r: f32, size: f32, on: bool, lit: bool) -> bool {
         let look = self.look;
         let over = on && (self.input.x - x).hypot(self.input.y - y) < r;
         let id = key(("round", icon));
@@ -238,7 +243,10 @@ impl Ui<'_> {
         let s = self.press(id, over, 0.1);
         self.grow(x - r, y - r, r * 2.0, r * 2.0, s);
         self.faded(hover, |ui| ui.circle(x, y, r, if look.you { look.high } else { look.line }));
-        self.icon(icon, x, y, size, if on { look.text } else { look.muted.mix(look.bg, 0.5) });
+        self.icon(icon, x, y, size, if lit { look.accent } else if on { look.text } else { look.muted.mix(look.bg, 0.5) });
+        if lit {
+            self.circle(x, y + r * 0.76, 1.6, look.accent);
+        }
         self.p.reset();
         over && self.input.press
     }
@@ -317,12 +325,15 @@ impl Library {
             ui.p.clip(rect(0.0, TOP * k, w * k, view * k));
         }
         let (end, mut todo) = content(&mut ui, m, thumbs, id, w, h, TOP - scroll + 4.0);
-        let mut chosen = None;
+        let (mut chosen, mut queued) = (None, None);
         if asked {
             chosen = match todo.take() {
                 Some(Todo::Song(i)) => Some(i),
                 Some(Todo::List(l, n)) => l.into_iter().nth(n),
-                Some(Todo::Queued(n)) => m.queue.get(n).cloned(),
+                Some(Todo::Queued(n)) => {
+                    queued = Some(n);
+                    m.queue.get(n).cloned()
+                }
                 _ => None,
             };
         }
@@ -461,6 +472,13 @@ impl Library {
                 m.command(c);
             }
         }
+        if ui.switch("\u{E8B1}", mid - 90.0, y + 32.0, 16.0, 14.0, true, m.shuffle) {
+            m.set_shuffle(!m.shuffle);
+        }
+        let again = if m.repeat == Repeat::One { "\u{E8ED}" } else { "\u{E8EE}" };
+        if ui.switch(again, mid + 90.0, y + 32.0, 16.0, 14.0, true, m.repeat != Repeat::Off) {
+            m.next_repeat();
+        }
         let over = on && (ui.input.x - mid).hypot(ui.input.y - y - 32.0) < 20.0;
         if over && ui.input.press {
             m.command(Command::Toggle);
@@ -523,7 +541,9 @@ impl Library {
         }
         let vw = 90.0_f32.min(side - 90.0);
         let vx = w - EDGE - vw;
-        ui.icon("\u{E767}", vx - 20.0, y + 44.0, 15.0, look.muted);
+        if ui.round(if m.volume > 0.0 { "\u{E767}" } else { "\u{E74F}" }, vx - 21.0, y + 44.0, 14.0, 15.0, true) {
+            m.mute();
+        }
         if ui.clicked(vx - 6.0, y + 32.0, vw + 12.0, 24.0) {
             *ui.drag = Some("volume");
         }
@@ -547,6 +567,13 @@ impl Library {
         match todo {
             Some(Todo::Song(i)) => m.play_song(i),
             Some(Todo::List(l, n)) => m.play_list(&l, n),
+            Some(Todo::All(l)) => m.play_all(&l),
+            Some(Todo::Shuffled(l)) => {
+                // What plays now needs no shuffling on its way out.
+                m.shuffle = true;
+                m.play_all(&l);
+            }
+            Some(Todo::Stop) => m.next_stop(),
             Some(Todo::Queued(n)) => m.play_queued(n),
             Some(Todo::Open(kind)) => m.open(kind),
             Some(Todo::Shelf(n)) => m.open_shelf(n),
@@ -559,7 +586,9 @@ impl Library {
         if open {
             (self.input.x, self.input.press) = (kept.0, kept.1);
         } else if let Some(s) = chosen {
-            self.menu = Some(Menu::new(s, self.input.x, self.input.y));
+            let mut menu = Menu::new(s, self.input.x, self.input.y);
+            menu.queued = queued;
+            self.menu = Some(menu);
         }
         if let Some(menu) = &mut self.menu {
             menu.scroll -= if open { kept.2 } else { 0.0 };
@@ -581,6 +610,9 @@ impl Library {
         if !self.typing {
             match unit {
                 0x20 => m.command(Command::Toggle),
+                0x53 | 0x73 => m.set_shuffle(!m.shuffle), // S
+                0x52 | 0x72 => m.next_repeat(),           // R
+                0x4D | 0x6D => m.mute(),                  // M
                 0x06 | 0x2F => (self.typing, self.all, self.caret) = (true, !self.query.is_empty(), self.query.len()), // Ctrl+F, /
                 _ => {}
             }
@@ -642,8 +674,11 @@ impl Library {
                 _ => 0.0,
             };
             self.input.wheel -= by;
-            if key == VK_BROWSER_BACK {
-                m.back();
+            match key {
+                VK_BROWSER_BACK => m.back(),
+                VK_LEFT => m.seek_by(-5.0),
+                VK_RIGHT => m.seek_by(5.0),
+                _ => {}
             }
             return;
         }
@@ -736,6 +771,9 @@ fn content(ui: &mut Ui, m: &Player, thumbs: &mut Thumbs, id: u64, w: f32, h: f32
 
     if page.kind == Kind::Queue {
         ui.text("Queue", EDGE, y, 22.0, 600, Align::Left, look.text);
+        if ui.button(w - EDGE - 190.0, y, 190.0, &format!("Sleep timer: {}", m.stop_name()), m.stop.is_some()) && !ui.input.menu {
+            todo = Some(Todo::Stop);
+        }
         y += 42.0;
         if m.queue.is_empty() {
             ui.text("Songs you play line up here", EDGE, y, 13.5, 400, Align::Left, look.muted);
@@ -795,10 +833,16 @@ fn content(ui: &mut Ui, m: &Player, thumbs: &mut Thumbs, id: u64, w: f32, h: f32
         let first = page.shelves.iter().find(|s| songs(s) && !s.items.is_empty());
         if let Some(s) = first {
             let mut hit = false;
-            ui.faded(a, |ui| hit = ui.button(x, ty + 68.0, 96.0, "Play", true));
+            let mut mixed = false;
+            ui.faded(a, |ui| {
+                hit = ui.button(x, ty + 68.0, 96.0, "Play", true);
+                mixed = ui.button(x + 106.0, ty + 68.0, 96.0, "Shuffle", false);
+            });
             // The right button is for the songs, not for Play.
             if hit && !ui.input.menu {
-                todo = Some(Todo::List(s.items.clone(), 0));
+                todo = Some(Todo::All(s.items.clone()));
+            } else if mixed && !ui.input.menu {
+                todo = Some(Todo::Shuffled(s.items.clone()));
             }
         }
         y += if art { 168.0 } else if first.is_some() { 124.0 } else { 48.0 };
@@ -1051,7 +1095,7 @@ mod tests {
         assert!(l.menu.is_none());
         assert_eq!(m.queue.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["s1"]);
         click(&mut l, 300.0, second, true, &mut m);
-        click(&mut l, 320.0, line(3.0), false, &mut m);
+        click(&mut l, 320.0, line(4.0), false, &mut m);
         assert_eq!(m.page().kind, Kind::Artist("s1".into()));
     }
 
@@ -1132,7 +1176,7 @@ mod tests {
                             m.receive(&serde_json::json!({"type": "page", "n": r["n"], "page": {"title": "T", "shelves": shelves}}).to_string());
                         }
                     }
-                    3 => l.char([8, 13, 27, 47, 97, 0xD83C, 0xDF19, 32, 0x645, 1, 22][random(11)], &mut m),
+                    3 => l.char([8, 13, 27, 47, 97, 109, 114, 115, 0xD83C, 0xDF19, 32, 115, 114, 109, 0x645, 1, 22][random(11)], &mut m),
                     4 => l.key(8 + random(120) as u16, &mut m),
                     _ => {
                         let edge = [0.0, 30.0, h as f32 - 40.0][random(3)];

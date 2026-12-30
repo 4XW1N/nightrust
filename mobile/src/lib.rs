@@ -295,6 +295,7 @@ pub extern "system" fn Java_com_nightrust_player_Native_refused(mut env: JNIEnv,
 pub extern "system" fn Java_com_nightrust_player_Native_script(env: JNIEnv, _: JClass) -> jstring {
     let s = with(|p| {
         p.music.retry();
+        p.music.tick();
         if std::mem::take(&mut p.music.refresh) {
             return "reload".to_string();
         }

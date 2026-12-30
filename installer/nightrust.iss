@@ -1,6 +1,6 @@
 ; Makes the installer that the animated setup (installer\setup) carries and runs silently.
 ; Run installer\build.ps1 to make the finished nightrust-setup-<version>.exe.
-#define Version "3.2.3"
+#define Version "3.3.0"
 #ifndef Bin
   #define Bin "..\target\release"
 #endif

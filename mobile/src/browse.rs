@@ -25,6 +25,8 @@ enum What {
     /// Lists side by side, moved sideways.
     Strip(usize),
     Queued(usize),
+    /// "Play" and "Shuffle" for all songs of this shelf.
+    All(usize),
     Say(String),
     Retry,
     SignIn,
@@ -84,6 +86,11 @@ pub struct Parts {
 /// The glass inside a full-width strip `q`.
 fn floating(q: Rect, u: f32) -> Rect {
     rect(u * 0.03, q.y + u * 0.004, q.w - u * 0.06, q.h - u * 0.008)
+}
+
+/// The two buttons above a list's songs.
+fn pair(q: Rect, u: f32) -> [Rect; 2] {
+    [0.05, 0.37].map(|x| rect(u * x, q.y + u * 0.015, u * 0.3, u * 0.105))
 }
 
 /// A square `r` to each side of the middle of `q`.
@@ -212,6 +219,9 @@ impl Player {
                 if !s.title.is_empty() {
                     add(u * 0.12, What::Heading(n, few));
                 }
+                if !lists && matches!(page.kind, Kind::List(_)) {
+                    add(u * 0.14, What::All(n));
+                }
                 if lists && !whole {
                     add(card(u).1, What::Strip(n));
                 } else {
@@ -277,10 +287,16 @@ impl Player {
             return false;
         }
         let p = self.parts(&self.room());
+        let queued = self.places(&p).0.into_iter().find_map(|(q, what)| match what {
+            What::Queued(i) if p.list.has(x, y) && q.has(x, y) => Some(i),
+            _ => None,
+        });
         let Some(song) = self.song_at(&p, x, y) else { return false };
         self.let_go(true);
         self.browse.hold = None;
-        self.browse.menu = Some(Menu::new(song, x, y));
+        let mut menu = Menu::new(song, x, y);
+        menu.queued = queued;
+        self.browse.menu = Some(menu);
         true
     }
     fn song_at(&self, p: &Parts, x: f32, y: f32) -> Option<Item> {
@@ -380,6 +396,9 @@ impl Player {
     }
 
     fn press_on(&mut self, x: f32, y: f32) -> bool {
+        if self.press_song(x, y) {
+            return false;
+        }
         if self.starting() && self.shell.settings {
             if self.press_bar(x, y) {
                 return false;
@@ -417,6 +436,9 @@ impl Player {
         false
     }
     fn drag_on(&mut self, x: f32, y: f32) -> bool {
+        if self.drag_song(x) {
+            return true;
+        }
         if let (Some(menu), Some(last)) = (&mut self.browse.menu, &mut self.browse.menu_hold) {
             menu.scroll += *last - y;
             *last = y;
@@ -446,6 +468,9 @@ impl Player {
     }
     fn release_on(&mut self, vx: f32, vy: f32) -> Tap {
         let taken = vx.is_nan() || vy.is_nan();
+        if let Some(tap) = self.release_song(taken) {
+            return tap;
+        }
         let (vx, vy) = if taken { (0.0, 0.0) } else { (vx, vy) };
         self.release_bar(vy, taken);
         let finger = self.browse.drop.finger();
@@ -565,6 +590,11 @@ impl Player {
                         self.picture(&item.art, rect(x, q.y, w, w), u * 0.02, a);
                         self.words(&item, x, q.y + w + u * 0.07, w, u, false, a);
                     }
+                }
+                What::All(_) => {
+                    let [all, mixed] = pair(q, u);
+                    self.button(all, "Play", true);
+                    self.button(mixed, "Shuffle", false);
                 }
                 What::Say(s) if self.look.you && s == "Loading…" => self.loader(q.w / 2.0, mid, u * 0.045, a),
                 What::Say(s) => {
@@ -758,6 +788,7 @@ impl Player {
                 let real = i >= 0.0 && (i as usize) < self.music.page().shelves[n].items.len();
                 aim(rect(x0 + i * step, q.y, step - u * 0.03, q.h - u * 0.02), u * 0.02, k.text).filter(|_| real)
             }
+            What::All(_) => pair(q, u).into_iter().zip([k.on_main, k.text]).find(|b| b.0.has(x, y)).and_then(|(b, c)| aim(b, b.h / 2.0, c)),
             What::Retry | What::SignIn => {
                 let b = rect(q.w / 2.0 - u * 0.2, q.y, u * 0.4, u * 0.115);
                 aim(b, b.h / 2.0, k.on_main).filter(|_| b.has(x, y))
@@ -809,6 +840,19 @@ impl Player {
                 self.music.play_queued(i);
                 return Tap::ShowPlayer;
             }
+            What::All(n) => {
+                let [all, mixed] = pair(q, p.u);
+                if self.signed_out() || !all.has(x, y) && !mixed.has(x, y) {
+                    return Tap::Nothing;
+                }
+                if mixed.has(x, y) {
+                    self.music.shuffle = true;
+                }
+                let items = self.music.page().shelves[n].items.clone();
+                self.music.play_all(&items);
+                self.keep_modes();
+                return Tap::ShowPlayer;
+            }
             What::Retry => self.music.fetch(),
             What::SignIn if (x - q.w / 2.0).abs() < p.u * 0.2 => return Tap::SignIn,
             _ => {}
@@ -816,6 +860,14 @@ impl Player {
         Tap::Nothing
     }
 
+    /// Spotify plays nothing for a visitor. Says so if that is the case.
+    fn signed_out(&mut self) -> bool {
+        let out = self.music.service == crate::config::Service::Spotify && self.music.ready && !self.music.signed_in;
+        if out {
+            self.music.note = "Sign in to Spotify to play songs".into();
+        }
+        out
+    }
     /// Plays a song, or opens a list.
     fn pick(&mut self, shelf: usize, i: usize) -> Tap {
         let page = self.music.page();
@@ -826,12 +878,12 @@ impl Player {
             self.music.open(Kind::List(item.list));
             return Tap::Nothing;
         }
-        if self.music.service == crate::config::Service::Spotify && self.music.ready && !self.music.signed_in {
-            self.music.note = "Sign in to Spotify to play songs".into();
+        if self.signed_out() {
             return Tap::Nothing;
         }
+        let page = self.music.page();
         if matches!(page.kind, Kind::List(_) | Kind::Artist(_) | Kind::Shelf) {
-            let items = items.clone();
+            let items = page.shelves[shelf].items.clone();
             self.music.play_list(&items, i);
         } else {
             self.music.play_song(item);
@@ -1004,11 +1056,49 @@ mod tests {
             assert_eq!(p.tap(mx, my), Tap::Nothing);
             assert_eq!(p.music.queue.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["s1"]);
             p.hold(x, y);
-            let (mx, my) = line(&mut p, 3.0);
+            let (mx, my) = line(&mut p, 4.0);
             p.tap(mx, my);
             assert_eq!(p.music.page().kind, Kind::Artist("s1".into()));
             p.back();
             assert_eq!(p.music.page().kind, Kind::Home);
+        }
+    }
+
+    #[test]
+    fn songs_leave_the_queue_through_their_menu() {
+        for (w, h) in SCREENS {
+            let mut p = open(w, h);
+            let songs = p.music.page().shelves[0].items[..4].to_vec();
+            p.music.play_list(&songs, 0);
+            p.music.open(Kind::Queue);
+            let (x, y) = find(&p, What::Queued(1));
+            assert!(p.hold(x, y));
+            let r = p.room();
+            p.browse.menu.as_mut().unwrap().scroll = 1e6;
+            let (_, lines, row, rows) = p.menu_place(&r).unwrap();
+            assert_eq!(rows.last().unwrap().0, "Remove from queue");
+            p.tap(lines.x + lines.w / 2.0, lines.y + lines.h - row / 2.0);
+            assert_eq!(p.music.queue.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["s0", "s2", "s3"]);
+        }
+    }
+
+    #[test]
+    fn a_whole_list_plays_in_order_or_mixed() {
+        for (w, h) in SCREENS {
+            for mixed in [false, true] {
+                let mut p = open(w, h);
+                p.music.open(Kind::List("VL0".into()));
+                let n = p.music.take_messages().iter().rev().find(|m| m["do"] == "get").unwrap()["n"].clone();
+                let songs: Vec<_> = (0..30).map(|i| json!({"id": format!("s{i}"), "title": format!("Song {i}"), "duration": 200})).collect();
+                p.music.receive(&json!({"type": "page", "n": n, "page": {"shelves": [{"title": "", "items": songs}]}}).to_string());
+                p.frame(w, h, 0.0, false);
+                let q = p.places(&p.parts(&p.room())).0.into_iter().find(|q| q.1 == What::All(0)).unwrap().0;
+                let b = pair(q, p.room().u)[mixed as usize];
+                assert_eq!(p.tap(b.x + b.w / 2.0, b.y + b.h / 2.0), Tap::ShowPlayer);
+                let ids: Vec<_> = p.music.queue.iter().map(|i| i.id.clone()).collect();
+                assert_eq!((ids.len(), p.music.shuffle, p.cfg.shuffle), (30, mixed, mixed));
+                assert_eq!(ids == (0..30).map(|i| format!("s{i}")).collect::<Vec<_>>(), !mixed);
+            }
         }
     }
 

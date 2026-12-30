@@ -1,5 +1,5 @@
 //! Whole-screen pictures: edge glow, night screen, and the album-art player.
-use crate::config::{Edge, Palette, Rgb};
+use crate::config::{Edge, Palette, Repeat, Rgb};
 use crate::look::{EDGE_STEPS, Look, edge_light};
 use crate::media::Command;
 use crate::painter::{Align, Painter, rect};
@@ -94,20 +94,53 @@ pub struct CoverArt {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Button {
     Media(Command),
+    Shuffle,
+    Repeat,
     Night,
     Close,
 }
 
+/// What the buttons and the progress bar of the full-screen player show.
+#[derive(Clone, Copy, Default)]
+pub struct Controls {
+    pub playing: bool,
+    /// Shuffle and repeat, which only our own player has.
+    pub modes: Option<(bool, Repeat)>,
+    pub at: f32,
+    /// Zero while it is not known; then there is no bar.
+    pub length: f32,
+    pub seeks: bool,
+    /// The bar is being dragged.
+    pub held: bool,
+}
+
+/// The progress bar of the full-screen player: its left end, its middle line, and its width.
+pub fn progress(w: f32, h: f32) -> (f32, f32, f32) {
+    let wide = w.min(h) * 0.62;
+    ((w - wide) / 2.0, h * 0.932, wide)
+}
+/// How far along the bar this point is, 0..1, if it is on it.
+pub fn on_progress(w: f32, h: f32, x: f32, y: f32) -> Option<f32> {
+    let (left, mid, wide) = progress(w, h);
+    let near = h * 0.016;
+    ((y - mid).abs() < near && x > left - near && x < left + wide + near).then(|| ((x - left) / wide).clamp(0.0, 1.0))
+}
+
 /// (button, x, y, radius)
-pub fn buttons(w: f32, h: f32) -> [(Button, f32, f32, f32); 5] {
-    let (cx, y, r) = (w / 2.0, h * 0.86, h * 0.03);
-    [
+pub fn buttons(w: f32, h: f32, modes: bool) -> Vec<(Button, f32, f32, f32)> {
+    let (cx, y, r) = (w / 2.0, h * 0.86, w.min(h) * 0.03);
+    let mut all = vec![
         (Button::Media(Command::Previous), cx - r * 3.0, y, r),
         (Button::Media(Command::Toggle), cx, y, r * 1.25),
         (Button::Media(Command::Next), cx + r * 3.0, y, r),
         (Button::Night, w - r * 5.0, y, r),
         (Button::Close, w - r * 2.4, y, r),
-    ]
+    ];
+    if modes {
+        all.push((Button::Shuffle, cx - r * 5.6, y, r));
+        all.push((Button::Repeat, cx + r * 5.6, y, r));
+    }
+    all
 }
 
 /// Where lyrics go in the player: on the cover, clear of the title below.
@@ -136,7 +169,7 @@ pub fn player(
     cover: Option<&CoverArt>,
     title: &str,
     artist: &str,
-    playing: bool,
+    now: &Controls,
     mouse: (f32, f32),
     veil: f32,
     look: &Look,
@@ -171,25 +204,32 @@ pub fn player(
     let size = (h * 0.034).min(h * 0.034 * w * 0.8 / p.text_width(title, UI, h * 0.034, 700).max(1.0));
     p.text(title, UI, w / 2.0, h * 0.735, size, 700, Align::Center, Rgb::WHITE, alpha);
     p.text(artist, UI, w / 2.0, h * 0.778, h * 0.02, 500, Align::Center, Rgb::WHITE, 0.72 * alpha);
-    let r = h * 0.03 * 1.25;
+    let playing = now.playing;
+    let r = w.min(h) * 0.03 * 1.25;
     if !look.you && !look.flat {
         p.light(mouse, w, h, (h / 1080.0).max(1.0));
         p.behind(rect(0.0, h * 0.86 - r * 2.0, w, r * 4.0));
     }
-    for (b, x, y, r) in buttons(w, h) {
+    for (b, x, y, r) in buttons(w, h, now.modes.is_some()) {
         let over = (mouse.0 - x).hypot(mouse.1 - y) < r;
         let area = rect(x - r, y - r, r * 2.0, r * 2.0);
         let ground = Rgb(0.09, 0.085, 0.08);
         let main = matches!(b, Button::Media(Command::Toggle));
         // Expressive's play button is squarer while a song plays.
         let corner = if look.you && main && playing { r * 0.56 } else { r };
-        let ink = match (look.you, main) {
+        let lit = match (b, now.modes) {
+            (Button::Shuffle, Some((on, _))) => on,
+            (Button::Repeat, Some((_, repeat))) => repeat != Repeat::Off,
+            _ => false,
+        };
+        let ink = match (look.you, main || lit) {
+            (false, _) if lit => look.accent,
             (true, true) => look.on_main,
             (true, false) => look.on_pick,
             _ => Rgb::WHITE,
         };
         if look.you {
-            p.fill(area, corner, if main { look.main } else { look.pick }, alpha);
+            p.fill(area, corner, if main || lit { look.main } else { look.pick }, alpha);
         } else if look.flat {
             p.circle(x, y, r, ground, 0.72 * alpha);
         } else {
@@ -202,12 +242,68 @@ pub fn player(
             Button::Media(Command::Previous) => "\u{E892}",
             Button::Media(Command::Next) => "\u{E893}",
             Button::Media(Command::Toggle) if playing => "\u{E769}",
-            Button::Media(Command::Toggle) => "\u{E768}",
+            Button::Media(_) => "\u{E768}",
+            Button::Shuffle => "\u{E8B1}",
+            Button::Repeat if now.modes.is_some_and(|m| m.1 == Repeat::One) => "\u{E8ED}",
+            Button::Repeat => "\u{E8EE}",
             Button::Night => "\u{E708}",
             Button::Close => "\u{E711}",
         };
         let s = r * 0.8;
         // Icon glyphs span the em box: baseline sits at 1.02 em, their middle half an em above.
         p.text(icon, ICONS, x, y - s * 0.52, s, 400, Align::Center, ink, 0.95 * alpha);
+        if lit {
+            p.circle(x, y + r * 0.68, r * 0.07, ink, 0.95 * alpha);
+        }
+    }
+    if now.length > 0.0 {
+        let (left, mid, wide) = progress(w, h);
+        let done = (now.at / now.length).clamp(0.0, 1.0);
+        let near = now.seeks && (now.held || on_progress(w, h, mouse.0, mouse.1).is_some());
+        let thick = h * if near { 0.0065 } else { 0.0045 };
+        let color = if look.you { look.main } else { Rgb::WHITE };
+        p.fill(rect(left, mid - thick / 2.0, wide, thick), thick / 2.0, Rgb::WHITE, 0.24 * alpha);
+        p.fill(rect(left, mid - thick / 2.0, (wide * done).max(thick), thick), thick / 2.0, color, 0.95 * alpha);
+        if near {
+            p.circle(left + wide * done, mid, h * 0.0085, color, alpha);
+        }
+        let size = h * 0.0155;
+        for (secs, x, side) in [(now.at.min(now.length), left - size, Align::Right), (now.length, left + wide + size, Align::Left)] {
+            p.text(&clock(secs), UI, x, mid - size * 0.68, size, 500, side, Rgb::WHITE, 0.72 * alpha);
+        }
+    }
+}
+
+/// A place in a song, as minutes and seconds.
+pub fn clock(s: f32) -> String {
+    let s = s.max(0.0) as u32;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_screen_buttons_never_overlap() {
+        for (w, h) in [(1920.0, 1080.0), (3840.0, 2160.0), (1080.0, 1920.0), (1280.0, 1024.0), (3440.0, 1440.0)] {
+            let all = buttons(w, h, true);
+            for (n, a) in all.iter().enumerate() {
+                assert!(a.1 - a.3 > 0.0 && a.1 + a.3 < w, "{:?} is off a {w}x{h} display", a.0);
+                assert!(on_progress(w, h, a.1, a.2 + a.3).is_none(), "{:?} is on the bar", a.0);
+                for b in &all[n + 1..] {
+                    assert!((a.1 - b.1).hypot(a.2 - b.2) > a.3 + b.3, "{:?} and {:?} at {w}x{h}", a.0, b.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_bar_gives_the_place_under_the_mouse() {
+        let (left, mid, wide) = progress(1920.0, 1080.0);
+        assert_eq!(on_progress(1920.0, 1080.0, left, mid), Some(0.0));
+        assert_eq!(on_progress(1920.0, 1080.0, left + wide * 0.5, mid), Some(0.5));
+        assert_eq!(on_progress(1920.0, 1080.0, left + wide + 1.0, mid), Some(1.0));
+        assert_eq!(on_progress(1920.0, 1080.0, left + wide * 0.5, mid - 60.0), None);
     }
 }

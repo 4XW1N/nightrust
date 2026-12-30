@@ -37,6 +37,8 @@ pub(super) enum Part {
     Style(usize),
     Toggle(usize),
     Slider(usize),
+    /// The sleep timer.
+    Stop,
     /// How the edge light moves.
     Edge(usize),
     Preset(usize),
@@ -109,6 +111,8 @@ pub(super) fn parts(r: &Room) -> (Vec<(Rect, Part)>, f32) {
         v.push((rect(x, y, w, u * 0.12), Part::Toggle(i)));
         y += u * 0.12;
     }
+    v.push((rect(x, y, w, u * 0.14), Part::Stop));
+    y += u * 0.14;
     for i in 0..SLIDERS.len() {
         v.push((rect(x, y, w, u * 0.16), Part::Slider(i)));
         y += u * 0.16;
@@ -281,6 +285,10 @@ impl Player {
         let Some((q, part)) = parts(&r).0.into_iter().find(|(q, _)| q.has(x, at)) else { return Tap::Nothing };
         match part {
             Part::Head(_) | Part::Version => return Tap::Nothing,
+            Part::Stop => {
+                self.music.next_stop();
+                return Tap::Nothing;
+            }
             Part::Check => {
                 update::check(&self.update);
                 return Tap::Nothing;
@@ -347,7 +355,7 @@ impl Player {
             }
             Part::Style(_) => (q, u * 0.028, look.text),
             Part::Edge(_) => (q, u * 0.028, look.text),
-            Part::Toggle(_) | Part::Preset(_) => (q, u * 0.036, look.text),
+            Part::Toggle(_) | Part::Preset(_) | Part::Stop => (q, u * 0.036, look.text),
             Part::Check => (full_button(q, u), u * 0.05, look.text),
             Part::Head(_) | Part::Version | Part::Slider(_) => return None,
         };
@@ -440,6 +448,12 @@ impl Player {
                 let s = self.cut(&s, u * 0.032, 400, q.w - u * 0.02);
                 self.label(&format!("Version {}", update::VERSION), q.x, mid - u * 0.024, size, 500, Align::Left, self.look.text, 1.0);
                 self.label(&s, q.x, mid + u * 0.028, u * 0.032, 400, Align::Left, self.look.muted, 1.0);
+            }
+            Part::Stop => {
+                let on = self.music.stop.is_some();
+                self.label("Sleep timer", q.x, mid - u * 0.024, size, 500, Align::Left, self.look.text, 1.0);
+                self.label("For music that NightRust plays", q.x, mid + u * 0.028, u * 0.032, 400, Align::Left, self.look.muted, 1.0);
+                self.label(&self.music.stop_name(), q.x + q.w, mid, size, 600, Align::Right, if on { accent } else { self.look.muted }, 1.0);
             }
             Part::Check => self.button(full_button(q, u), "Check now", false),
             Part::Look => self.designs(q, u),
@@ -709,6 +723,11 @@ mod tests {
         let (x, y) = find(&mut p, Part::Preset(2));
         p.tap(x, y);
         assert!(p.preset_chosen(2));
+        let (x, y) = find(&mut p, Part::Stop);
+        for want in ["15 min", "30 min", "45 min", "60 min", "End of song", "Off"] {
+            p.tap(x, y);
+            assert_eq!(p.music.stop_name(), want);
+        }
         p.cfg.show_glow = false;
         let (x, y) = find(&mut p, Part::Edge(4));
         p.tap(x, y);

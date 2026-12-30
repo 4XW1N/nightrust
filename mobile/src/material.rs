@@ -191,8 +191,9 @@ impl Player {
         let l = super::layout(self.size.0, self.size.1);
         let [previous, toggle, next] = transport(&l);
         let (main, pick) = (self.look.on_main, self.look.on_pick);
-        [(toggle, main), (previous, pick), (next, pick), (chip(&l, l.style), text), (chip(&l, l.source), text), (l.full, text)]
+        [(toggle, main), (previous, pick), (next, pick), (l.style, text), (l.source, text), (l.full, text)]
             .into_iter()
+            .chain(self.outer_inks(&l))
             .find(|q| q.0.has(x, y))
             .map(|(r, c)| Aim { r, radius: r.h / 2.0, c })
     }
@@ -356,11 +357,12 @@ impl Player {
             self.p.icon(icon, r.x + r.w / 2.0, r.y + r.h / 2.0, r.h * 0.22, k.on_pick, 1.0);
         }
         self.play_button(toggle, playing, 1.0);
+        self.outer_buttons(l);
         let source = if self.access == super::Access::Spotify { "Spotify" } else { self.music.service.name() };
-        for (r, label) in [(chip(l, l.style), self.cfg.style.name()), (chip(l, l.source), source), (l.full, "Full screen")] {
+        for (r, label) in [(l.style, self.cfg.style.name()), (l.source, source), (l.full, "Full screen")] {
             let c = self.corner(r);
             self.p.fill(r, c, k.high, 1.0);
-            let s = u * if r.w < u * 0.21 { 0.0255 } else { 0.028 };
+            let s = u * 0.028;
             self.p.text(label, UI, r.x + r.w / 2.0, r.y + r.h / 2.0 - s * LINE_H / 2.0, s, 500, Align::Center, k.text, 1.0);
         }
     }
@@ -429,12 +431,6 @@ pub(super) fn thirds(q: Rect, u: f32) -> [Rect; 3] {
 pub(super) fn transport(l: &Layout) -> [Rect; 3] {
     let (t, d) = (l.toggle, l.u * 0.018);
     [l.previous, rect(t.x - d, t.y, t.w + 2.0 * d, t.h), l.next]
-}
-/// The lyrics style and source buttons have a ground here, so they keep clear of the edges.
-fn chip(l: &Layout, r: Rect) -> Rect {
-    let (w, away) = (l.u * 0.205, l.u * 0.005);
-    let x = r.x + r.w / 2.0 + if r.x < l.cx { away } else { -away };
-    rect(x - w / 2.0, r.y, w, r.h)
 }
 /// A pressed button gets a little wider.
 fn wider(r: Rect, k: f32) -> Rect {
@@ -563,7 +559,7 @@ mod tests {
         for (w, h) in SCREENS {
             let l = super::super::layout(w, h);
             let [a, b, c] = transport(&l).map(|r| wider(r, 1.2));
-            assert!(l.style.x + l.style.w <= a.x && a.x + a.w < b.x && b.x + b.w < c.x && c.x + c.w <= l.source.x, "{w}x{h}");
+            assert!(l.shuffle.x + l.shuffle.w < a.x && a.x + a.w < b.x && b.x + b.w < c.x && c.x + c.w < l.repeat.x, "{w}x{h}");
         }
     }
 }

@@ -5,7 +5,11 @@ use crate::music::{Item, Load, Player};
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Act {
+    /// Right after the current song.
+    Next,
     Queue,
+    /// Out of the queue.
+    Remove,
     /// Shows the libraries to choose from.
     Choose,
     /// Into this library; one without an address is Liked Songs.
@@ -21,12 +25,14 @@ pub struct Menu {
     pub x: f32,
     pub y: f32,
     pub scroll: f32,
+    /// Its place, when it was asked for in the queue.
+    pub queued: Option<usize>,
     choosing: bool,
 }
 
 impl Menu {
     pub fn new(song: Item, x: f32, y: f32) -> Menu {
-        Menu { song, x, y, scroll: 0.0, choosing: false }
+        Menu { song, x, y, scroll: 0.0, queued: None, choosing: false }
     }
     /// The lines of the menu. Those without an action only say something.
     pub fn rows(&self, m: &Player) -> Vec<(String, Option<Act>)> {
@@ -37,7 +43,12 @@ impl Menu {
                 _ => ("Add to a library".into(), Some(Act::Choose)),
             };
             let radio = ("Start radio mix".into(), Some(Act::Radio));
-            return vec![("Add to queue".into(), Some(Act::Queue)), save, radio, ("Go to artist".into(), Some(Act::Artist))];
+            let mut rows = vec![("Play next".into(), Some(Act::Next)), ("Add to queue".into(), Some(Act::Queue)), save, radio];
+            rows.push(("Go to artist".into(), Some(Act::Artist)));
+            if self.queued.is_some_and(|n| n != m.at) {
+                rows.push(("Remove from queue".into(), Some(Act::Remove)));
+            }
+            return rows;
         }
         let mut rows = vec![("Liked Songs".into(), Some(liked))];
         match m.choice.as_ref().map(|c| (&c.load, &c.lists)) {
@@ -51,7 +62,14 @@ impl Menu {
     /// Does what was chosen. Says whether the menu stays open.
     pub fn act(&mut self, act: Act, m: &mut Player) -> bool {
         match act {
+            Act::Next => m.add_next(self.song.clone()),
             Act::Queue => m.add(self.song.clone()),
+            Act::Remove => {
+                // The queue may have changed under the menu.
+                if let Some(n) = self.queued.filter(|n| m.queue.get(*n).is_some_and(|i| i.id == self.song.id)) {
+                    m.remove(n);
+                }
+            }
             Act::Choose => {
                 m.choose(&self.song);
                 (self.choosing, self.scroll) = (true, 0.0);
@@ -73,7 +91,7 @@ mod tests {
     fn libraries_are_offered_once_they_are_known() {
         let mut m = Player::new(1.0);
         let mut menu = Menu::new(Item { id: "a".into(), title: "A".into(), ..Item::default() }, 0.0, 0.0);
-        assert_eq!(menu.rows(&m).len(), 4);
+        assert_eq!(menu.rows(&m).len(), 5);
         assert!(menu.act(Act::Choose, &mut m));
         assert!(menu.rows(&m)[1].1.is_none());
         m.receive(r#"{"type":"ready","signed_in":true}"#);
@@ -85,11 +103,27 @@ mod tests {
         assert!(m.take_messages().iter().any(|m| m["what"] == "save" && m["arg"] == "a PL1"));
     }
     #[test]
+    fn a_queued_song_can_be_taken_out() {
+        let mut m = Player::new(1.0);
+        let songs: Vec<Item> = ["a", "b", "c"].map(|id| Item { id: id.into(), ..Item::default() }).into();
+        m.play_list(&songs, 0);
+        let mut menu = Menu { queued: Some(1), ..Menu::new(songs[1].clone(), 0.0, 0.0) };
+        let (name, act) = menu.rows(&m).pop().unwrap();
+        assert_eq!(name, "Remove from queue");
+        menu.act(act.clone().unwrap(), &mut m);
+        assert_eq!(m.queue.len(), 2);
+        // Another song is there by now.
+        menu.act(act.unwrap(), &mut m);
+        assert_eq!(m.queue.len(), 2);
+        let menu = Menu { queued: Some(0), ..Menu::new(songs[0].clone(), 0.0, 0.0) };
+        assert_eq!(menu.rows(&m).len(), 5, "the current song stays");
+    }
+    #[test]
     fn a_radio_mix_starts_from_the_menu() {
         for service in [Service::Spotify, Service::YouTubeMusic] {
             let mut m = Player::of(service, 1.0);
             let mut menu = Menu::new(Item { id: "a".into(), title: "A".into(), ..Item::default() }, 0.0, 0.0);
-            let (name, act) = menu.rows(&m)[2].clone();
+            let (name, act) = menu.rows(&m)[3].clone();
             assert_eq!(name, "Start radio mix");
             assert!(!menu.act(act.unwrap(), &mut m));
             assert_eq!(m.song().unwrap().id, "a");
@@ -98,6 +132,6 @@ mod tests {
     #[test]
     fn spotify_saves_to_liked_songs_directly() {
         let menu = Menu::new(Item::default(), 0.0, 0.0);
-        assert!(matches!(&menu.rows(&Player::of(Service::Spotify, 1.0))[1].1, Some(Act::Save(l)) if l.list.is_empty()));
+        assert!(matches!(&menu.rows(&Player::of(Service::Spotify, 1.0))[2].1, Some(Act::Save(l)) if l.list.is_empty()));
     }
 }

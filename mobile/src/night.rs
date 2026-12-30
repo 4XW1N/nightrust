@@ -162,7 +162,7 @@ impl Player {
             Tap::Previous => self.music.command(Command::Previous),
             Tap::Toggle => self.music.command(Command::Toggle),
             Tap::Next => self.music.command(Command::Next),
-            Tap::Seek(to) => self.music.seek(to),
+            Tap::Seek(to) => self.music.command(Command::Seek(to)),
             other => return other,
         }
         Tap::Nothing

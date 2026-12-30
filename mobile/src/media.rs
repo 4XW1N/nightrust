@@ -15,6 +15,8 @@ pub enum Command {
     Toggle,
     Next,
     Previous,
+    /// To this many seconds.
+    Seek(f32),
 }
 
 pub fn decode(bytes: &[u8]) -> Result<Cover, image::ImageError> {

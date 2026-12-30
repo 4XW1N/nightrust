@@ -98,6 +98,10 @@ enum Event {
     Escape,
     Space,
     Click(f32, f32),
+    /// The left button is up again, over the full-screen scenes.
+    Drop,
+    /// Any other key there.
+    Shortcut(u16),
     /// These four are for the settings and the library.
     Mouse(Kind, f32, f32),
     Press(Kind, bool),
@@ -204,6 +208,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             },
             WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize && kind == Kind::Overlay => push(Event::Escape),
             WM_KEYDOWN if wp.0 == VK_SPACE.0 as usize && kind == Kind::Overlay => push(Event::Space),
+            WM_KEYDOWN if kind == Kind::Overlay => push(Event::Shortcut(wp.0 as u16)),
             WM_LBUTTONDOWN if drawn => {
                 if kind == Kind::Library {
                     let _ = SetFocus(Some(hwnd));
@@ -227,7 +232,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_CHAR if kind == Kind::Library => push(Event::Char(wp.0 as u16)),
             WM_KEYDOWN if kind == Kind::Library => push(Event::Key(wp.0 as u16)),
             WM_MEDIA => push(Event::MediaKey(wp.0, lp.0)),
-            WM_LBUTTONDOWN if kind == Kind::Overlay => push(Event::Click(x, y)),
+            WM_LBUTTONDOWN if kind == Kind::Overlay => {
+                SetCapture(hwnd);
+                push(Event::Click(x, y));
+            }
+            WM_LBUTTONUP if kind == Kind::Overlay => {
+                let _ = ReleaseCapture();
+                push(Event::Drop);
+            }
+            WM_CAPTURECHANGED if kind == Kind::Overlay => push(Event::Drop),
             WM_SIZE if kind == Kind::Main => {
                 let shown = wp.0 as u32 != SIZE_MINIMIZED;
                 if shown {
@@ -578,6 +591,8 @@ struct App {
     /// How far the player cover is dimmed behind lyrics.
     veil: f32,
     mode_since: Instant,
+    /// Where the progress bar of the full-screen player is being dragged to, in seconds.
+    scrub: Option<f32>,
     /// Input tick count when the night screen last closed, so idling does not reopen it at once.
     snooze: u32,
     /// `REST`, or the seconds in NIGHTRUST_REST for trying it out.
@@ -661,9 +676,11 @@ impl App {
                 let _ = RegisterHotKey(Some(overlay), id as i32, mods, key as u32);
             }
             let media = media::start(cfg.follow_others);
+            let mut player = music::Player::of(cfg.service, cfg.volume);
+            (player.shuffle, player.repeat) = (cfg.shuffle, cfg.repeat);
             let mut app = App {
                 palette: cfg.palette(),
-                player: music::Player::of(cfg.service, cfg.volume),
+                player,
                 direct: None,
                 thumbs: Thumbs::new(),
                 keys: keys::Keys::new(overlay, WM_MEDIA).ok(),
@@ -694,6 +711,7 @@ impl App {
                 web_stopped: None,
                 asking: None,
                 tweaked: None,
+                scrub: None,
                 // Mid-line, so the previews are never blank at first.
                 demo_t: 6.0,
                 icon,
@@ -794,7 +812,7 @@ impl App {
         if self.mode == Mode::Desktop {
             self.curtain = 0.0;
         }
-        self.mode = mode;
+        (self.mode, self.scrub) = (mode, None);
         self.mode_since = Instant::now();
         self.mouse_moved = Instant::now();
         unsafe {
@@ -922,6 +940,41 @@ impl App {
             self.player.command(c);
         } else {
             let _ = self.media.commands.send(c);
+        }
+    }
+
+    /// Jumps in the song, whoever plays it.
+    fn seek_to(&mut self, to: f32) {
+        {
+            // On show at once, before the player says so itself.
+            let mut s = self.media.state.lock().unwrap();
+            if !s.seeks {
+                return;
+            }
+            (s.position, s.at) = (to, Instant::now());
+        }
+        self.media_command(media::Command::Seek(to));
+    }
+
+    /// A key over the full-screen scenes.
+    fn shortcut(&mut self, key: VIRTUAL_KEY) {
+        let (own, at, length) = {
+            let s = self.media.state.lock().unwrap();
+            let run = if s.playing { s.at.elapsed().as_secs_f32() } else { 0.0 };
+            (s.own, s.position + run, s.track.as_ref().map_or(0.0, |t| t.duration))
+        };
+        match key {
+            VK_LEFT => self.seek_to((at - 5.0).max(0.0)),
+            VK_RIGHT if at + 5.0 < length => self.seek_to(at + 5.0),
+            VK_UP | VK_DOWN if own => {
+                self.player.set_volume(self.player.volume + if key == VK_UP { 0.05 } else { -0.05 });
+                self.cfg.volume = self.player.volume;
+                self.cfg.save();
+            }
+            VK_S if own => self.player.set_shuffle(!self.player.shuffle),
+            VK_R if own => self.player.next_repeat(),
+            VK_M if own => self.player.mute(),
+            _ => {}
         }
     }
 
@@ -1303,17 +1356,33 @@ impl App {
                 Mode::Desktop => {}
                 Mode::Night => self.set_mode(Mode::Desktop),
                 Mode::Player => {
-                    let hit = scene::buttons(self.size.0, self.size.1)
+                    let (own, seeks, length) = {
+                        let s = self.media.state.lock().unwrap();
+                        (s.own, s.seeks, s.track.as_ref().map_or(0.0, |t| t.duration))
+                    };
+                    if seeks && let Some(u) = scene::on_progress(self.size.0, self.size.1, x, y) {
+                        self.scrub = Some(u * length);
+                        return Ok(());
+                    }
+                    let hit = scene::buttons(self.size.0, self.size.1, own)
                         .into_iter()
                         .find(|b| (b.1 - x).hypot(b.2 - y) < b.3);
                     match hit.map(|b| b.0) {
                         Some(Button::Media(c)) => self.media_command(c),
+                        Some(Button::Shuffle) => self.player.set_shuffle(!self.player.shuffle),
+                        Some(Button::Repeat) => self.player.next_repeat(),
                         Some(Button::Night) => self.set_mode(Mode::Night),
                         Some(Button::Close) => self.set_mode(Mode::Desktop),
                         None => {}
                     }
                 }
             },
+            Event::Drop => {
+                if let Some(to) = self.scrub.take() {
+                    self.seek_to(to);
+                }
+            }
+            Event::Shortcut(key) => self.shortcut(VIRTUAL_KEY(key)),
             Event::Mouse(kind, x, y) => {
                 if let Some(w) = &mut self.window {
                     let k = w.scale;
@@ -1366,6 +1435,15 @@ impl App {
 
     /// Keeps the hidden page, the media watcher and Windows in step with our own player.
     fn run_player(&mut self) {
+        self.player.tick();
+        let modes = (self.player.shuffle, self.player.repeat);
+        if modes != (self.cfg.shuffle, self.cfg.repeat) {
+            (self.cfg.shuffle, self.cfg.repeat) = modes;
+            self.cfg.save();
+            if let Some(w) = &mut self.window {
+                w.library_drawn = None;
+            }
+        }
         if let Some(d) = &self.direct {
             for r in self.player.take_direct(direct::answers) {
                 d.ask(r);
@@ -1559,6 +1637,19 @@ impl App {
             let veil = if self.mode == Mode::Player && song.is_some() { 1.0 } else { 0.0 };
             self.veil += (veil - self.veil).clamp(-dt / 0.6, dt / 0.6);
             let mouse = self.mouse();
+            let length = s.track.as_ref().map_or(0.0, |t| t.duration);
+            if self.scrub.is_some() {
+                let (left, _, wide) = scene::progress(w, h);
+                self.scrub = Some(((mouse.0 - left) / wide).clamp(0.0, 1.0) * length);
+            }
+            let now = scene::Controls {
+                playing: s.playing,
+                modes: s.own.then_some((self.player.shuffle, self.player.repeat)),
+                at: self.scrub.unwrap_or(self.clock.t),
+                length,
+                seeks: s.seeks,
+                held: self.scrub.is_some(),
+            };
             let Some(surface) = &self.surface else { return Err(E_POINTER.into()) };
             let (chain, target) = (surface.chain.clone(), surface.target.clone());
             self.p.begin(&target);
@@ -1566,7 +1657,7 @@ impl App {
                 Mode::Player => {
                     let (title, artist) = s.track.as_ref().map_or(("", ""), |t| (&t.title, &t.artist));
                     let art = self.cover.as_ref().map(|c| &c.1);
-                    scene::player(&mut self.p, w, h, art, title, artist, s.playing, mouse, styles::smooth(self.veil), &look::Look::of(self.cfg.design, self.palette), curtain);
+                    scene::player(&mut self.p, w, h, art, title, artist, &now, mouse, styles::smooth(self.veil), &look::Look::of(self.cfg.design, self.palette), curtain);
                 }
                 Mode::Night => {
                     let hint = 0.8 * (1.0 - styles::smooth(self.mode_since.elapsed().as_secs_f32() - 4.0));
@@ -1835,7 +1926,7 @@ mod tests {
         let wait = || std::thread::sleep(std::time::Duration::from_millis(30));
         let mut s = media::State {
             track: None, playing: true, position: 10.0, at: Instant::now(), song: None,
-            status: lyrics::Status::Idle, cover: None, palette: None, own: false,
+            status: lyrics::Status::Idle, cover: None, palette: None, own: false, seeks: false,
         };
         let mut c = Clock { t: 0.0, at: Instant::now() };
         let a = c.tick(&s);

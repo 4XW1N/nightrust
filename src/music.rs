@@ -1,6 +1,6 @@
 //! What the built-in YouTube Music player is doing: the queue, the pages of songs and the messages
 //! exchanged with the hidden page (player.html) that makes the sound. Nothing here draws or blocks.
-use crate::config::Service;
+use crate::config::{Repeat, Service};
 use crate::lyrics::Track;
 use crate::media::Command;
 use serde::Deserialize;
@@ -20,7 +20,20 @@ pub struct Item {
     pub album: String,
     pub duration: f32,
     pub art: String,
+    /// Its place in the queue before that was shuffled.
+    #[serde(skip)]
+    pub place: u32,
 }
+
+/// When the music stops by itself.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Stop {
+    /// So many minutes were chosen, and they are over at this time.
+    At(u32, Instant),
+    SongEnd,
+}
+/// The minutes to choose from.
+const STOPS: [u32; 4] = [15, 30, 45, 60];
 
 #[derive(Clone, Default, Debug, Deserialize)]
 #[serde(default)]
@@ -127,7 +140,12 @@ pub struct Player {
     told: Option<(Instant, String)>,
     /// How many songs after the current one were added by hand.
     added: usize,
+    pub shuffle: bool,
+    pub repeat: Repeat,
+    pub stop: Option<Stop>,
     pub volume: f32,
+    /// The volume before it was muted.
+    loud: f32,
     position: f32,
     since: Instant,
     length: f32,
@@ -162,6 +180,23 @@ pub struct Player {
     used: Instant,
 }
 
+/// Numbers without an order, different every time.
+fn chance() -> impl Iterator<Item = u64> {
+    use std::hash::{BuildHasher, Hasher};
+    let mut x = std::collections::hash_map::RandomState::new().build_hasher().finish() | 1;
+    std::iter::repeat_with(move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x >> 8
+    })
+}
+fn mix(items: &mut [Item]) {
+    for (i, r) in (1..items.len()).rev().zip(chance()) {
+        items.swap(i, r as usize % (i + 1));
+    }
+}
+
 impl Player {
     pub fn new(volume: f32) -> Player {
         Player {
@@ -177,7 +212,11 @@ impl Player {
             saves: Vec::new(),
             told: None,
             added: 0,
+            shuffle: false,
+            repeat: Repeat::Off,
+            stop: None,
             volume,
+            loud: 0.5,
             position: 0.0,
             since: Instant::now(),
             length: 0.0,
@@ -343,12 +382,41 @@ impl Player {
             return self.play_song(item);
         }
         self.tell(format!("Added “{}” to the queue", item.title));
-        self.added += 1;
-        let at = (self.at + self.added).min(self.queue.len());
+        self.insert(self.at + self.added + 1, item);
+    }
+    /// Puts a song right after the current one.
+    pub fn add_next(&mut self, item: Item) {
+        if item.id.is_empty() {
+            return;
+        }
+        if self.queue.is_empty() {
+            return self.play_song(item);
+        }
+        self.tell(format!("“{}” plays next", item.title));
+        self.insert(self.at + 1, item);
+    }
+    fn insert(&mut self, at: usize, mut item: Item) {
+        let at = at.min(self.queue.len());
+        // Without the shuffling it stays behind the song it was put after.
+        item.place = self.queue[at - 1].place;
         self.queue.insert(at, item);
+        self.added += 1;
         if self.ahead {
             self.skip();
         }
+    }
+    /// Takes a song out of the queue. The current one stays.
+    pub fn remove(&mut self, n: usize) {
+        if n >= self.queue.len() || n == self.at {
+            return;
+        }
+        let gone = self.queue.remove(n);
+        if n < self.at {
+            self.at -= 1;
+        } else if n <= self.at + self.added {
+            self.added -= 1;
+        }
+        self.tell(format!("Removed “{}” from the queue", gone.title));
     }
     pub fn open_artist(&mut self, item: &Item) {
         self.open(if item.by.is_empty() { Kind::Artist(item.id.clone()) } else { Kind::List(item.by.clone()) });
@@ -407,12 +475,62 @@ impl Player {
         }
         self.tell(format!("Radio mix of “{title}”"));
     }
+    /// Plays a list from its start, or shuffled from any of its songs.
+    pub fn play_all(&mut self, items: &[Item]) {
+        let songs: Vec<Item> = items.iter().filter(|i| !i.id.is_empty()).cloned().collect();
+        let first = if self.shuffle && !songs.is_empty() { chance().next().unwrap_or(0) as usize % songs.len() } else { 0 };
+        self.play_list(&songs, first);
+    }
     /// Plays a list from its item `n`; the same song can be in it more than once.
     pub fn play_list(&mut self, items: &[Item], n: usize) {
         self.queue = items.iter().filter(|i| !i.id.is_empty()).cloned().collect();
         self.at = items.iter().take(n).filter(|i| !i.id.is_empty()).count();
         (self.radio, self.added) = (None, 0);
+        self.number(0);
+        if self.shuffle && self.at < self.queue.len() {
+            let first = self.queue.remove(self.at);
+            self.queue.insert(0, first);
+            self.at = 0;
+            mix(&mut self.queue[1..]);
+        }
         self.load(0.0);
+    }
+    /// Notes the order of the songs from `from` on, for when they are shuffled.
+    fn number(&mut self, from: usize) {
+        let mut place = self.queue[..from].iter().map(|i| i.place + 1).max().unwrap_or(0);
+        for i in &mut self.queue[from..] {
+            i.place = place;
+            place += 1;
+        }
+    }
+    /// Shuffles what is still to come, or puts the queue back in order. Songs added by hand stay next.
+    pub fn set_shuffle(&mut self, on: bool) {
+        if on == self.shuffle {
+            return;
+        }
+        self.shuffle = on;
+        if self.at >= self.queue.len() {
+            return;
+        }
+        let next = (self.at + 1 + self.added).min(self.queue.len());
+        if on {
+            return mix(&mut self.queue[next..]);
+        }
+        let mut added: Vec<Item> = self.queue.drain(self.at + 1..next).collect();
+        let now = self.queue.remove(self.at);
+        self.queue.sort_by_key(|i| i.place);
+        self.at = self.queue.partition_point(|i| i.place < now.place);
+        // Later, these belong where they are now.
+        added.iter_mut().for_each(|i| i.place = now.place);
+        self.queue.splice(self.at..self.at, std::iter::once(now).chain(added));
+    }
+    /// Off, then the whole queue, then the one song.
+    pub fn next_repeat(&mut self) {
+        self.repeat = match self.repeat {
+            Repeat::Off => Repeat::All,
+            Repeat::All => Repeat::One,
+            Repeat::One => Repeat::Off,
+        };
     }
     pub fn play_queued(&mut self, n: usize) {
         if n < self.queue.len() {
@@ -512,7 +630,8 @@ impl Player {
     }
     /// Forgets the music, for when another service takes over.
     pub fn clear(&mut self, service: Service) {
-        *self = Player::of(service, self.volume);
+        let (shuffle, repeat, stop, loud) = (self.shuffle, self.repeat, self.stop, self.loud);
+        *self = Player { shuffle, repeat, stop, loud, ..Player::of(service, self.volume) };
     }
     pub fn of(service: Service, volume: f32) -> Player {
         Player { service, ..Player::new(volume) }
@@ -525,6 +644,7 @@ impl Player {
             Command::Previous if self.ahead => self.play_queued(self.at),
             Command::Previous if self.position() > 4.0 || self.at == 0 => self.seek(0.0),
             Command::Previous => self.play_queued(self.at - 1),
+            Command::Seek(to) => self.seek(to),
         }
     }
     pub fn set_playing(&mut self, on: bool) {
@@ -552,6 +672,50 @@ impl Player {
         }
         self.out.push(json!({"do": if on { "play" } else { "pause" }}));
     }
+    /// The song is over.
+    fn ended(&mut self) {
+        if self.stop == Some(Stop::SongEnd) {
+            (self.stop, self.wants, self.playing) = (None, false, false);
+            self.forget_presses();
+            self.out.push(json!({"do": "pause"}));
+            // Play goes on with the next song.
+            if self.repeat != Repeat::One && self.at + 1 < self.queue.len() {
+                (self.at, self.added) = (self.at + 1, self.added.saturating_sub(1));
+            }
+            (self.loaded, self.position, self.length) = (false, 0.0, 0.0);
+            self.tell("The sleep timer stopped the music".into());
+        } else if self.repeat == Repeat::One {
+            self.load(0.0);
+        } else {
+            self.skip();
+        }
+    }
+    /// The next choice of the sleep timer.
+    pub fn next_stop(&mut self) {
+        self.stop = match self.stop {
+            None => Some(STOPS[0]),
+            Some(Stop::At(m, _)) => STOPS.into_iter().find(|s| *s > m),
+            Some(Stop::SongEnd) => return self.stop = None,
+        }
+        .map_or(Some(Stop::SongEnd), |m| Some(Stop::At(m, Instant::now() + Duration::from_secs(m as u64 * 60))));
+    }
+    pub fn stop_name(&self) -> String {
+        match self.stop {
+            None => "Off".into(),
+            Some(Stop::SongEnd) => "End of song".into(),
+            Some(Stop::At(_, t)) => format!("{} min", t.saturating_duration_since(Instant::now()).as_secs().div_ceil(60).max(1)),
+        }
+    }
+    /// Stops the music once the sleep timer is over.
+    pub fn tick(&mut self) {
+        if matches!(self.stop, Some(Stop::At(_, t)) if Instant::now() >= t) {
+            self.stop = None;
+            if self.wants {
+                self.set_playing(false);
+                self.tell("The sleep timer stopped the music".into());
+            }
+        }
+    }
     fn skip(&mut self) {
         if self.at + 1 < self.queue.len() {
             self.play_queued(self.at + 1);
@@ -561,6 +725,8 @@ impl Player {
             self.forget_presses();
             self.out.push(json!({"do": "pause"}));
             self.note = "Finding similar songs…".into();
+        } else if self.repeat == Repeat::All && !self.queue.is_empty() {
+            self.play_queued(0);
         } else {
             (self.wants, self.playing, self.ahead) = (false, false, false);
             self.note.clear();
@@ -578,6 +744,22 @@ impl Player {
             }
             self.out.retain(|m| m["do"] != "seek");
             self.out.push(json!({"do": "seek", "at": to}));
+        }
+    }
+    /// Forwards, or back with a negative number of seconds.
+    pub fn seek_by(&mut self, by: f32) {
+        let end = if self.length() > 0.0 { (self.length() - 1.0).max(0.0) } else { f32::MAX };
+        // At the very end, forwards must not go back.
+        let now = self.position();
+        self.seek((now + by).clamp(0.0, end.max(now)));
+    }
+    /// Silences the music, or gives it the volume from before.
+    pub fn mute(&mut self) {
+        if self.volume > 0.0 {
+            self.loud = self.volume;
+            self.set_volume(0.0);
+        } else {
+            self.set_volume(self.loud);
         }
     }
     pub fn set_volume(&mut self, to: f32) {
@@ -647,7 +829,7 @@ impl Player {
                 }
                 self.started |= state == 1 || state == 2;
                 match state {
-                    0 if self.wants => return self.skip(),
+                    0 if self.wants => return self.ended(),
                     // It ended just as it was paused; Spotify's page has moved on, so Play loads it again.
                     0 if self.service == Service::Spotify => {
                         (self.playing, self.loaded, self.position) = (false, false, 0.0);
@@ -674,7 +856,12 @@ impl Player {
                     if self.queue.first().is_some_and(|i| i.id == id) {
                         let had: Vec<String> = self.queue.iter().map(|i| i.id.clone()).collect();
                         let rest = page.shelves.into_iter().flat_map(|s| s.items).filter(|i| !i.id.is_empty() && !had.contains(&i.id));
+                        let from = self.queue.len();
                         self.queue.extend(rest);
+                        self.number(from);
+                        if self.shuffle {
+                            mix(&mut self.queue[from..]);
+                        }
                     }
                     if std::mem::take(&mut self.ahead) {
                         self.skip();
@@ -780,6 +967,191 @@ mod tests {
         m.add(song("e"));
         assert_eq!((ids(&m).as_str(), m.at), ("abced", 1));
         assert!(m.note.contains("queue") && m.settle());
+    }
+    fn ids(m: &Player) -> String {
+        m.queue.iter().map(|i| i.id.as_str()).collect()
+    }
+    fn list(ids: &str) -> Vec<Item> {
+        ids.chars().map(|c| song(&c.to_string())).collect()
+    }
+    fn sorted(s: &str) -> String {
+        let mut c: Vec<char> = s.chars().collect();
+        c.sort();
+        c.into_iter().collect()
+    }
+    const ABC: &str = "abcdefghijklmnopqrstuvwxyz";
+
+    #[test]
+    fn shuffle_mixes_what_is_to_come_and_can_be_undone() {
+        let mut p = ready();
+        p.play_list(&list(ABC), 3);
+        p.add(song("1"));
+        p.add(song("2"));
+        p.set_shuffle(true);
+        assert!(ids(&p).starts_with("abcd12") && p.at == 3, "heard songs and those added stay: {}", ids(&p));
+        assert!(ids(&p)[6..] != ABC[4..] && sorted(&ids(&p)[6..]) == ABC[4..], "{}", ids(&p));
+        assert_eq!(loaded(&mut p), ["d"], "the music is not disturbed");
+        p.set_shuffle(false);
+        assert_eq!((ids(&p), p.at), (format!("abcd12{}", &ABC[4..]), 3));
+        // A list played with it on starts with the song pressed, and all others follow.
+        p.set_shuffle(true);
+        p.play_list(&list(ABC), 5);
+        assert!(p.at == 0 && ids(&p).starts_with('f') && sorted(&ids(&p)) == ABC && ids(&p)[1..] != sorted(&ids(&p)[1..]));
+        p.command(Command::Next);
+        let now = p.song().unwrap().id.clone();
+        p.add_next(song("1"));
+        p.set_shuffle(false);
+        assert_eq!(p.song().unwrap().id, now);
+        assert_eq!(ids(&p), ABC.replace(&now, &format!("{now}1")));
+        // Nothing to shuffle is no trouble.
+        let mut p = Player::new(1.0);
+        p.set_shuffle(true);
+        p.set_shuffle(false);
+        p.play_all(&[]);
+        assert!(p.song().is_none());
+    }
+    #[test]
+    fn a_shuffled_list_starts_anywhere() {
+        let mut p = ready();
+        p.play_all(&list(ABC));
+        assert_eq!(ids(&p), ABC);
+        p.set_shuffle(true);
+        let firsts: std::collections::HashSet<String> = (0..40)
+            .map(|_| {
+                p.play_all(&list(ABC));
+                p.song().unwrap().id.clone()
+            })
+            .collect();
+        assert!(firsts.len() > 5, "{firsts:?}");
+    }
+    #[test]
+    fn a_shuffled_radio_keeps_its_first_song() {
+        let mut p = ready();
+        p.set_shuffle(true);
+        p.play_song(song("0"));
+        p.add(song("1"));
+        let items: Vec<Value> = ABC.chars().map(|c| json!({"id": c.to_string()})).collect();
+        let n = p.radio.clone().unwrap().0;
+        p.receive(&json!({"type": "page", "n": n, "page": {"shelves": [{"items": items}]}}).to_string());
+        assert!(ids(&p).starts_with("01") && ids(&p)[2..] != *ABC && sorted(&ids(&p)[2..]) == ABC);
+        p.set_shuffle(false);
+        assert_eq!(ids(&p), format!("01{ABC}"));
+    }
+    #[test]
+    fn repeat_starts_the_queue_or_the_song_over() {
+        let mut p = ready();
+        p.play_list(&list("ab"), 1);
+        assert_eq!(loaded(&mut p), ["b"]);
+        p.next_repeat();
+        say(&mut p, 1, "b", 1.0);
+        say(&mut p, 0, "b", 180.0);
+        assert_eq!((loaded(&mut p), p.at), (vec!["a".to_string()], 0));
+        p.next_repeat();
+        assert_eq!(p.repeat, Repeat::One);
+        for _ in 0..3 {
+            say(&mut p, 1, "a", 1.0);
+            say(&mut p, 0, "a", 180.0);
+            assert_eq!((loaded(&mut p), p.at, p.position() < 1.0), (vec!["a".to_string()], 0, true));
+        }
+        // The button still moves on, and at the end of the queue the music stops.
+        p.command(Command::Next);
+        assert_eq!(loaded(&mut p), ["b"]);
+        p.command(Command::Next);
+        assert!(!p.wants && p.at == 1);
+        p.next_repeat();
+        assert_eq!(p.repeat, Repeat::Off);
+    }
+    #[test]
+    fn repeat_gives_up_when_nothing_plays() {
+        let mut p = ready();
+        p.repeat = Repeat::All;
+        p.play_list(&list("a"), 0);
+        for _ in 0..10 {
+            loaded(&mut p);
+            p.receive(r#"{"type":"error","code":150,"id":"a"}"#);
+        }
+        assert!(!p.wants && loaded(&mut p).is_empty());
+    }
+    #[test]
+    fn songs_play_next_and_leave_the_queue() {
+        let mut p = ready();
+        p.play_list(&list("abcd"), 1);
+        p.add(song("1"));
+        p.add_next(song("2"));
+        p.add(song("3"));
+        assert_eq!((ids(&p).as_str(), p.at), ("ab213cd", 1));
+        p.remove(1);
+        p.remove(99);
+        assert_eq!(p.queue.len(), 7, "the current song stays");
+        p.remove(3);
+        p.add(song("4"));
+        assert_eq!(ids(&p), "ab234cd");
+        p.remove(0);
+        assert_eq!((ids(&p).as_str(), p.at, p.song().unwrap().id.as_str()), ("b234cd", 0, "b"));
+        p.remove(5);
+        assert_eq!(ids(&p), "b234c");
+    }
+    #[test]
+    fn the_sleep_timer_stops_the_music() {
+        let mut p = ready();
+        p.play_list(&list("ab"), 0);
+        let names: Vec<String> = (0..6)
+            .map(|_| {
+                p.next_stop();
+                p.stop_name()
+            })
+            .collect();
+        assert_eq!(names, ["15 min", "30 min", "45 min", "60 min", "End of song", "Off"]);
+        p.stop = Some(Stop::At(15, Instant::now() + Duration::from_secs(60)));
+        p.tick();
+        assert!(p.wants);
+        p.stop = Some(Stop::At(15, Instant::now()));
+        p.tick();
+        assert!(!p.wants && p.stop.is_none() && p.at == 0);
+        p.set_playing(true);
+        p.take_messages();
+        // At the end of the song the next one is ready, but silent.
+        p.stop = Some(Stop::SongEnd);
+        say(&mut p, 1, "a", 1.0);
+        say(&mut p, 0, "a", 180.0);
+        assert!(!p.wants && p.at == 1 && p.stop.is_none() && loaded(&mut p).is_empty());
+        p.command(Command::Toggle);
+        assert_eq!(loaded(&mut p), ["b"]);
+    }
+    #[test]
+    fn seeking_in_steps_stays_in_the_song() {
+        let mut p = ready();
+        p.play_list(&list("a"), 0);
+        p.take_messages();
+        p.seek_by(-10.0);
+        assert_eq!(p.position(), 0.0);
+        p.seek_by(30.0);
+        assert!((p.position() - 30.0).abs() < 0.5);
+        p.seek_by(1000.0);
+        assert!((p.position() - 199.0).abs() < 0.5);
+        p.seek(199.8);
+        p.seek_by(5.0);
+        assert!(p.position() >= 199.8);
+    }
+    #[test]
+    fn muting_brings_the_volume_back() {
+        let mut p = Player::new(0.4);
+        p.mute();
+        assert_eq!(p.volume, 0.0);
+        p.mute();
+        assert_eq!(p.volume, 0.4);
+        let mut p = Player::new(0.0);
+        p.mute();
+        assert_eq!(p.volume, 0.5);
+    }
+    #[test]
+    fn the_modes_outlive_a_change_of_service() {
+        let mut p = Player::new(1.0);
+        p.set_shuffle(true);
+        p.next_repeat();
+        p.next_stop();
+        p.clear(Service::Spotify);
+        assert!(p.shuffle && p.repeat == Repeat::All && p.stop.is_some());
     }
     #[test]
     fn saving_and_artists() {
