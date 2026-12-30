@@ -67,6 +67,8 @@ pub enum Tap {
     /// The screen with the clock, lying on its side.
     Full,
     Unfull,
+    /// Android has to allow drawing over other apps.
+    Over,
 }
 impl Tap {
     pub fn code(self) -> [f32; 2] {
@@ -89,6 +91,7 @@ impl Tap {
             Tap::SignIn => [15.0, 0.0],
             Tap::Full => [16.0, 0.0],
             Tap::Unfull => [17.0, 0.0],
+            Tap::Over => [18.0, 0.0],
         }
     }
 }
@@ -428,6 +431,53 @@ impl Player {
             // Offers it again.
             update::check(&self.update);
         }
+    }
+
+    pub fn over_stay(&self) -> f32 {
+        self.cfg.over_stay
+    }
+    pub fn over_apps(&self) -> bool {
+        self.cfg.over_apps
+    }
+
+    /// The edge light and lyrics alone, to lie over other apps. `own` is for the built-in player's
+    /// song; `t` and `playing` tell about Spotify's app.
+    pub fn over(&mut self, w: f32, h: f32, t: f32, playing: bool, own: bool) -> bool {
+        self.thumbs.arrive();
+        if own {
+            self.take_song();
+        }
+        self.catch_up();
+        let (t, playing) = if own { (self.music.position(), self.music.playing) } else { (t, playing) };
+        let t = t + self.cfg.offset;
+        self.follow_words(t, playing);
+        self.p.begin();
+        if !self.cfg.over_apps {
+            return false;
+        }
+        let want = self.art.as_ref().filter(|_| self.cfg.match_album).map_or(self.cfg.palette(), |a| a.palette);
+        self.palette = self.palette.mix(want, 0.08);
+        if self.cfg.over_lyrics && let Some(song) = &self.song {
+            let size = w.min(h) * 0.075 * self.cfg.size;
+            let v = View {
+                cx: w / 2.0,
+                cy: h * self.cfg.position,
+                w: w.min(h * 1.2) * 0.88,
+                h: size * 7.0,
+                size,
+                alpha: 1.0,
+                icons: self.cfg.icons,
+                shadow: true,
+            };
+            styles::draw(self.cfg.style, &mut self.p, song, t, v, self.palette);
+        }
+        if self.cfg.show_glow {
+            // Touches on the app itself still go by its own size.
+            let size = std::mem::replace(&mut self.size, (w, h));
+            self.edge_light();
+            self.size = size;
+        }
+        true
     }
 
     pub fn frame(&mut self, w: f32, h: f32, t: f32, playing: bool) -> bool {

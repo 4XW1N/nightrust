@@ -1,6 +1,6 @@
 # NightRust
 
-**Your music, with words that move.** NightRust is a music player for Windows and Android with animated, word-by-word lyrics in the colours of the album cover. On Windows it draws them over your desktop. It is written in Rust.
+**Your music, with words that move.** NightRust is a music player for Windows and Android with animated, word-by-word lyrics in the colours of the album cover. It can draw them over your Windows desktop, or over other apps on Android. It is written in Rust.
 
 [Website](https://4xw1n.github.io/nightrust/) · [Download](https://github.com/4XW1N/nightrust/releases/latest) · [Privacy policy](https://4xw1n.github.io/nightrust/privacy.html) · [Terms of service](https://4xw1n.github.io/nightrust/terms.html)
 
@@ -38,6 +38,11 @@ On Windows:
 - Blocks ads in the player with uBlock Origin Lite. Some may still get through, and you can switch it off.
 - Lets clicks pass straight through the lyrics to whatever is behind them.
 
+On Android:
+
+- Keeps YouTube Music playing in the background and with the screen off.
+- Shows the edge light and lyrics over other apps, if you switch it on.
+
 Lyrics come from [LRCLIB](https://lrclib.net), with [NetEase Cloud Music](https://music.163.com) as a backup for word timings. Not every song has them, and some are timed by line instead of by word.
 
 ## Settings
@@ -60,7 +65,9 @@ You need 64-bit Windows 10 (1809 or later) or Windows 11. The player uses Micros
 2. Allow your browser or file app to install apps if Android asks.
 3. Press **Install**. It also updates an older NightRust.
 
-You need Android 8 or later.
+You need Android 8 or later. The edge light over other apps needs Android 9.
+
+To show the edge light and lyrics over other apps, switch on **Show over other apps** in NightRust's settings, then turn on NightRust in Android's accessibility settings. If Android says the setting is restricted, open NightRust's page in Android's app settings, tap the three dots, choose **Allow restricted settings** and try again. NightRust uses the service only to draw.
 
 ## Shortcuts
 

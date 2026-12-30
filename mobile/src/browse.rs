@@ -885,9 +885,11 @@ impl Player {
 
     /// Hands the built-in player's song to the lyrics and cover search.
     pub(super) fn follow_music(&mut self) {
-        if self.access != Access::Own {
-            return;
+        if self.access == Access::Own {
+            self.take_song();
         }
+    }
+    pub(super) fn take_song(&mut self) {
         let (Some(t), Some(art)) = (self.music.track(), self.music.song().map(|s| s.art.clone())) else { return };
         let same = t.title == self.track.title && t.artist == self.track.artist;
         if !same || t.duration > 1.0 && (t.duration - self.track.duration).abs() > 1.5 {

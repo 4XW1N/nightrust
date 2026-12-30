@@ -268,6 +268,11 @@ pub struct Config {
     pub style: Style,
     pub show_lyrics: bool,
     pub show_glow: bool,
+    /// On a phone: the edge light and lyrics over other apps.
+    pub over_apps: bool,
+    pub over_lyrics: bool,
+    /// Seconds they stay after the music is paused.
+    pub over_stay: f32,
     pub match_album: bool,
     pub pulse: bool,
     pub icons: bool,
@@ -316,6 +321,9 @@ impl Default for Config {
             style: Style::Butter,
             show_lyrics: true,
             show_glow: true,
+            over_apps: false,
+            over_lyrics: true,
+            over_stay: 5.0,
             match_album: true,
             pulse: true,
             icons: true,
@@ -376,6 +384,7 @@ impl Config {
                 c.thickness = c.thickness.clamp(0.0, 1.0);
                 c.glow = c.glow.clamp(0.0, 1.0);
                 c.offset = c.offset.clamp(-3.0, 3.0);
+                c.over_stay = c.over_stay.clamp(0.0, 30.0);
                 c
             }
             Err(_) => {

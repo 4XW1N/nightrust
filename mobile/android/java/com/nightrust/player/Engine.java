@@ -31,13 +31,39 @@ final class Engine extends FrameLayout {
     private final Host host;
     /** Only our own scripts know it, so no other page can speak for them. */
     private final String key = UUID.randomUUID().toString();
-    private WebView web;
+    private Page web;
+    private boolean kept;
     private int service = NONE;
     private boolean signing, cleaned;
     private int crashes;
     private long crashed;
     private int holeTop, holeBottom;
     private WindowInsets insets;
+
+    /** YouTube's player pauses once its page is hidden, so a page in use isn't told that the app left the screen. */
+    private static final class Page extends WebView {
+        private boolean kept;
+        private int window = GONE;
+
+        Page(Context c) { super(c); }
+
+        @Override protected void onWindowVisibilityChanged(int v) {
+            window = v;
+            super.onWindowVisibilityChanged(kept ? VISIBLE : v);
+        }
+
+        void keep(boolean on) {
+            if (on == kept) return;
+            kept = on;
+            if (window != VISIBLE && isAttachedToWindow()) super.onWindowVisibilityChanged(on ? VISIBLE : window);
+        }
+    }
+
+    /** Whether the page goes on while the app is away from the screen. */
+    void keep(boolean on) {
+        kept = on;
+        if (web != null) web.keep(on);
+    }
 
     Engine(Context c, Host host) {
         super(c);
@@ -48,8 +74,9 @@ final class Engine extends FrameLayout {
         });
     }
 
-    private WebView make() {
-        WebView w = new WebView(getContext());
+    private Page make() {
+        Page w = new Page(getContext());
+        w.keep(kept);
         w.setBackgroundColor(Color.BLACK);
         WebSettings s = w.getSettings();
         s.setJavaScriptEnabled(true);

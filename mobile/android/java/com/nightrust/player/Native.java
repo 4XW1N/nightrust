@@ -12,6 +12,12 @@ final class Native {
     static native void access(int access);
     static native void track(String title, String artist, String album, float duration, int[] pixels, int width);
     static native int[] frame(float w, float h, float t, boolean playing);
+    /** Like `frame`, for the picture over other apps; `own` if the song is the built-in player's. */
+    static native int[] over(float w, float h, float t, boolean playing, boolean own);
+    /** Whether that picture is switched on. */
+    static native boolean overApps();
+    /** Seconds it stays after the music is paused. */
+    static native float overStay();
     static native String text(int i);
     static native int[] picture(int id);
     static native float[] tap(float x, float y);

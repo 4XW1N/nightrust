@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="overlay">Shows the edge light and lyrics over other apps while music plays. NightRust only draws with this: it can\'t read your screen or what you type. Switch the picture on and off in NightRust\'s settings.</string>
+</resources>

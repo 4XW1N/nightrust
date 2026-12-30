@@ -13,11 +13,18 @@ use crate::update::{self, State};
 use std::time::Instant;
 
 /// The last one stands with the version.
-const TOGGLES: [&str; 6] = ["Edge lighting", "Icons in lyrics", "Match the album cover", "Edge light follows the words", "NightRust screens for Spotify", "Look for updates every day"];
+const TOGGLES: [&str; 8] = ["Edge lighting", "Icons in lyrics", "Match the album cover", "Edge light follows the words", "NightRust screens for Spotify", "Show over other apps", "Lyrics over other apps", "Look for updates every day"];
 const SPOTIFY: usize = 4;
+const OVER: usize = 5;
 /// Name, lowest and highest value.
-const SLIDERS: [(&str, f32, f32); 4] =
-    [("Text size", 0.5, 1.8), ("Edge thickness", 0.0, 1.0), ("Glow spread", 0.0, 1.0), ("Lyrics timing", -2.0, 2.0)];
+const SLIDERS: [(&str, f32, f32); 5] = [
+    ("Text size", 0.5, 1.8),
+    ("Edge thickness", 0.0, 1.0),
+    ("Glow spread", 0.0, 1.0),
+    ("Lyrics timing", -2.0, 2.0),
+    ("Stay over apps after pausing", 0.0, 30.0),
+];
+const STAY: usize = 4;
 /// Kinds of edge light in a row.
 const EDGES: usize = 3;
 
@@ -146,6 +153,7 @@ impl Player {
             0 => &mut self.cfg.size,
             1 => &mut self.cfg.thickness,
             2 => &mut self.cfg.glow,
+            STAY => &mut self.cfg.over_stay,
             _ => &mut self.cfg.offset,
         }
     }
@@ -156,6 +164,8 @@ impl Player {
             2 => &mut self.cfg.match_album,
             3 => &mut self.cfg.pulse,
             SPOTIFY => &mut self.cfg.spotify_here,
+            OVER => &mut self.cfg.over_apps,
+            6 => &mut self.cfg.over_lyrics,
             _ => &mut self.cfg.check_updates,
         }
     }
@@ -170,7 +180,8 @@ impl Player {
         let (_, low, high) = SLIDERS[i];
         let v = low + (high - low) * ((x - q.x) / q.w).clamp(0.0, 1.0);
         // Whole steps, so that the middle can be found again.
-        *self.value(i) = ((v * 20.0).round() / 20.0).clamp(low, high);
+        let steps = if i == STAY { 1.0 } else { 20.0 };
+        *self.value(i) = ((v * steps).round() / steps).clamp(low, high);
     }
 
     fn sheet_scroll(&mut self, by: f32) {
@@ -296,6 +307,10 @@ impl Player {
                 if i == SPOTIFY {
                     self.cfg.save();
                     return self.spotify_switched();
+                }
+                if i == OVER && self.cfg.over_apps {
+                    self.cfg.save();
+                    return Tap::Over;
                 }
             }
             Part::Slider(i) => self.slide(i, x),
@@ -451,7 +466,11 @@ impl Player {
             Part::Slider(i) => {
                 let (name, low, high) = SLIDERS[i];
                 let v = *self.value(i);
-                let text = if i == 3 { format!("{v:+.2} s") } else { format!("{:.0}%", v * 100.0) };
+                let text = match i {
+                    3 => format!("{v:+.2} s"),
+                    STAY => format!("{v:.0} s"),
+                    _ => format!("{:.0}%", v * 100.0),
+                };
                 let (top, y) = (q.y + q.h * 0.32, q.y + q.h * 0.72);
                 self.label(name, q.x, top, size, 500, Align::Left, self.look.text, 1.0);
                 self.label(&text, q.x + q.w, top, size * 0.9, 500, Align::Right, self.look.muted, 1.0);
@@ -754,6 +773,58 @@ mod tests {
         p.drag(x, y + 60.0);
         p.release(0.0, 0.0);
         assert!((p.cfg.size - 1.8).abs() < 0.01 && p.shell.sheet.scroll < up);
+    }
+
+    #[test]
+    fn showing_over_other_apps_asks_android_only_when_switched_on() {
+        let (w, h) = SCREENS[0];
+        let mut p = open(w, h);
+        assert!(!p.cfg.over_apps && p.cfg.over_lyrics);
+        let (x, y) = find(&mut p, Part::Toggle(OVER));
+        assert_eq!(p.tap(x, y), Tap::Over);
+        assert!(p.cfg.over_apps);
+        assert_eq!(p.tap(x, y), Tap::Nothing);
+        assert!(!p.cfg.over_apps);
+        let (x, y) = find(&mut p, Part::Toggle(OVER + 1));
+        p.tap(x, y);
+        assert!(!p.cfg.over_lyrics);
+    }
+
+    #[test]
+    fn the_picture_over_other_apps_follows_its_switches() {
+        let (w, h) = SCREENS[0];
+        let mut p = open(w, h);
+        p.song = Some(Song::demo());
+        let mut drawn = |apps: bool, words: bool, glow: bool, playing: bool| {
+            (p.cfg.over_apps, p.cfg.over_lyrics, p.cfg.show_glow) = (apps, words, glow);
+            let moving = p.over(h, w, 4.5, playing, false);
+            assert_eq!(p.size, (w, h), "touches on the app would miss");
+            (moving, p.p.out.len())
+        };
+        let (moving, all) = drawn(true, true, true, true);
+        assert!(moving);
+        let (words, glow) = (drawn(true, true, false, true).1, drawn(true, false, true, true).1);
+        assert!(words > 0 && glow > 0 && all > words && all > glow);
+        assert_eq!(drawn(false, true, true, true), (false, 0));
+        // Paused music stays until Android has faded the picture out.
+        assert_eq!(drawn(true, true, true, false).1, all);
+    }
+
+    #[test]
+    fn the_time_after_pausing_is_set_in_whole_seconds() {
+        let (w, h) = SCREENS[0];
+        let mut p = open(w, h);
+        assert_eq!(p.cfg.over_stay, 5.0);
+        let (x, y) = find(&mut p, Part::Slider(STAY));
+        p.press(x, y);
+        assert!(p.drag(w * 0.4, y));
+        p.release(0.0, 0.0);
+        let s = p.cfg.over_stay;
+        assert!(s > 5.0 && s < 20.0 && s.fract() == 0.0, "{s}");
+        p.press(x, y);
+        p.drag(0.0, y);
+        p.release(0.0, 0.0);
+        assert_eq!(p.cfg.over_stay, 0.0);
     }
 
     #[test]

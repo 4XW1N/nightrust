@@ -2,14 +2,10 @@ package com.nightrust.player;
 
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
-import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
-import android.graphics.Bitmap;
 import android.graphics.Color;
-import android.media.MediaMetadata;
 import android.media.session.MediaController;
-import android.media.session.MediaSessionManager;
 import android.media.session.PlaybackState;
 import android.net.Uri;
 import android.os.Bundle;
@@ -27,13 +23,11 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 import java.util.Date;
-import java.util.List;
 
 public class MainActivity extends Activity implements PlayerView.Song {
-    private static final String SPOTIFY = "com.spotify.music";
     private static final int DENIED = 0, NOTHING = 1, ON_SPOTIFY = 2, ON_OWN = 3;
-    /** Larger covers from the music app are scaled down before they go to Rust. */
-    private static final int COVER = 800;
+    /** For the picture over other apps: whether this screen exists, is seen, and follows Spotify's app. */
+    static boolean alive, seen, following;
 
     private final Handler later = new Handler(Looper.getMainLooper());
     private PlayerView view;
@@ -48,7 +42,6 @@ public class MainActivity extends Activity implements PlayerView.Song {
     private PlaybackState state;
     private int access = -1;
     private boolean played;
-    private String shown = "";
     private boolean visible;
     /** When the built-in player was last seen playing. */
     private long heard;
@@ -57,6 +50,7 @@ public class MainActivity extends Activity implements PlayerView.Song {
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        alive = true;
         Native.start(getFilesDir().getPath());
         if (saved == null && android.animation.ValueAnimator.areAnimatorsEnabled()) Native.introduce();
         view = new PlayerView(this, this);
@@ -80,13 +74,15 @@ public class MainActivity extends Activity implements PlayerView.Song {
 
     @Override protected void onStart() {
         super.onStart();
-        visible = true;
+        visible = seen = true;
+        Overlay.refresh();
         later.removeCallbacks(watch);
         watch.run();
     }
 
     @Override protected void onStop() {
-        visible = false;
+        visible = seen = false;
+        Overlay.refresh();
         // While its own player is in use, NightRust goes on in the background.
         if (!PlayService.on()) later.removeCallbacks(watch);
         if (view != null) view.forget();
@@ -94,6 +90,7 @@ public class MainActivity extends Activity implements PlayerView.Song {
     }
 
     @Override protected void onDestroy() {
+        alive = following = false;
         later.removeCallbacksAndMessages(null);
         PlayService.buttons = null;
         if (Installer.owner == this) Installer.owner = null;
@@ -165,8 +162,10 @@ public class MainActivity extends Activity implements PlayerView.Song {
         if (plays) heard = now;
         if (Native.hasSong() && (plays || visible || now - heard < FORGET)) {
             PlayService.show(this, Native.now(), plays);
+            engine.keep(plays || PlayService.on());
         } else {
             PlayService.stop(this);
+            engine.keep(false);
             if (!visible) later.removeCallbacks(watch);
         }
     }
@@ -199,14 +198,7 @@ public class MainActivity extends Activity implements PlayerView.Song {
         MediaController found = null;
         int now = NOTHING;
         try {
-            MediaSessionManager all = getSystemService(MediaSessionManager.class);
-            List<MediaController> sessions = all.getActiveSessions(new ComponentName(this, Listener.class));
-            for (MediaController c : sessions) {
-                String app = c.getPackageName();
-                if (!app.equals(SPOTIFY) || c.getMetadata() == null) continue;
-                // The most recently used comes first, but one that is playing wins.
-                if (found == null || playing(c.getPlaybackState()) && !playing(found.getPlaybackState())) found = c;
-            }
+            found = Spotify.find(this);
         } catch (SecurityException e) {
             now = DENIED;
         }
@@ -215,18 +207,19 @@ public class MainActivity extends Activity implements PlayerView.Song {
         state = found == null ? null : found.getPlaybackState();
         // Spotify starting to play brings its song up by itself.
         // Its app also reports what the built-in player plays on the same account; that is no new song.
-        if (playing(state) && !playing(before) && !Native.playing()) {
+        if (Spotify.playing(state) && !Spotify.playing(before) && !Native.playing()) {
             home = false;
             own = false;
         }
         if (!home && own && Native.hasSong()) {
             now = ON_OWN;
-            shown = "";
+            Spotify.forget();
         } else if (!home && found != null) {
             now = ON_SPOTIFY;
-            tell(found.getMetadata());
+            if (Spotify.tell(found.getMetadata())) view.invalidate();
         }
-        boolean plays = now == ON_OWN ? Native.playing() : playing(state);
+        following = now == ON_SPOTIFY;
+        boolean plays = now == ON_OWN ? Native.playing() : Spotify.playing(state);
         if (now != access || plays != played) {
             access = now;
             played = plays;
@@ -237,49 +230,12 @@ public class MainActivity extends Activity implements PlayerView.Song {
         }
     }
 
-    private void tell(MediaMetadata m) {
-        if (m == null) return;
-        String title = text(m, MediaMetadata.METADATA_KEY_TITLE), artist = text(m, MediaMetadata.METADATA_KEY_ARTIST);
-        String album = text(m, MediaMetadata.METADATA_KEY_ALBUM);
-        float length = Math.max(0, m.getLong(MediaMetadata.METADATA_KEY_DURATION)) / 1000f;
-        Bitmap b = m.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
-        if (b == null) b = m.getBitmap(MediaMetadata.METADATA_KEY_ART);
-        String key = title + "\n" + artist + "\n" + length + "\n" + (b == null ? "" : b.getWidth() + "x" + b.getHeight());
-        if (key.equals(shown)) return;
-        shown = key;
-        int[] px = null;
-        int w = 0;
-        if (b != null) {
-            float k = Math.min(1, COVER / (float) Math.max(b.getWidth(), b.getHeight()));
-            w = Math.max(1, Math.round(b.getWidth() * k));
-            int h = Math.max(1, Math.round(b.getHeight() * k));
-            Bitmap small = Bitmap.createScaledBitmap(b, w, h, true).copy(Bitmap.Config.ARGB_8888, false);
-            px = new int[w * h];
-            small.getPixels(px, 0, w, 0, 0, w, h);
-        }
-        Native.track(title, artist, album, length, px, w);
-        view.invalidate();
-    }
-
-    private static String text(MediaMetadata m, String key) {
-        String s = m.getString(key);
-        return s == null ? "" : s;
-    }
-
-    private static boolean playing(PlaybackState s) {
-        return s != null && s.getState() == PlaybackState.STATE_PLAYING;
-    }
-
-    @Override public boolean playing() { return access == ON_OWN ? Native.playing() : access == ON_SPOTIFY && playing(state); }
+    @Override public boolean playing() { return access == ON_OWN ? Native.playing() : access == ON_SPOTIFY && Spotify.playing(state); }
 
     @Override public float position() {
         // The built-in player's position is known on the Rust side.
         if (access == ON_OWN) return 0;
-        if (state == null) return 0;
-        double t = state.getPosition();
-        // The app reports its position now and then; in between it is worked out.
-        if (playing()) t += (SystemClock.elapsedRealtime() - state.getLastPositionUpdateTime()) * (double) state.getPlaybackSpeed();
-        return (float) (Math.max(0, t) / 1000);
+        return Spotify.position(state);
     }
 
     @Override public void tapped(int what, float value) {
@@ -339,7 +295,7 @@ public class MainActivity extends Activity implements PlayerView.Song {
 
     private void act(int what, float value) {
         switch (what) {
-            case 5: home = false; own = false; Native.pause(); engine.pump(); PlayService.stop(this); open(SPOTIFY, "Spotify"); return;
+            case 5: home = false; own = false; Native.pause(); engine.pump(); PlayService.stop(this); open(Spotify.APP, "Spotify"); return;
             case 6:
             case 14:
                 boolean moving = !onSong();
@@ -357,6 +313,11 @@ public class MainActivity extends Activity implements PlayerView.Song {
             case 17: turn(false); return;
             case 13: type(); return;
             case 15: engine.signIn(); return;
+            case 18:
+                if (Overlay.on()) return;
+                Toast.makeText(this, "Turn on NightRust in the list of installed apps or services", Toast.LENGTH_LONG).show();
+                go(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                return;
             case 7: go(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)); return;
             case 8: go(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()))); return;
         }

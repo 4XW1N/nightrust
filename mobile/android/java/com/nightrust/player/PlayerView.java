@@ -58,6 +58,7 @@ class PlayerView extends View implements SensorEventListener {
     private int at;
     private int holeTop = -1, holeBottom = -1;
 
+    /** Without a song there is only a picture: nothing to touch, no page and no lean. */
     PlayerView(Context c, Song song) {
         super(c);
         this.song = song;
@@ -65,6 +66,9 @@ class PlayerView extends View implements SensorEventListener {
         emoji.setColorFilter(TINTABLE);
         fade.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_IN));
     }
+
+    /** What to draw now, see `Native.frame`. */
+    int[] frame() { return Native.frame(getWidth(), getHeight(), song.position(), song.playing()); }
 
     private float f() { return Float.intBitsToFloat(ops[at++]); }
 
@@ -76,9 +80,9 @@ class PlayerView extends View implements SensorEventListener {
 
     @Override protected void onDraw(Canvas c) {
         if (getWidth() == 0 || getHeight() == 0) return;
-        ops = Native.frame(getWidth(), getHeight(), song.position(), song.playing());
+        ops = frame();
         boolean moving = ops[0] != 0;
-        float[] hole = Native.hole();
+        float[] hole = song == null ? new float[] {-1, -1} : Native.hole();
         int top = Math.round(hole[0]), bottom = Math.round(hole[1]);
         if (top != holeTop || bottom != holeBottom) {
             holeTop = top;
@@ -99,10 +103,14 @@ class PlayerView extends View implements SensorEventListener {
         // When paused only new lyrics or covers can change the picture.
         // Only one redraw may wait, or every touch and tilt would add another one for good.
         removeCallbacks(again);
+        next(moving);
+    }
+
+    void next(boolean moving) {
         if (moving) postInvalidateOnAnimation(); else postDelayed(again, 250);
     }
 
-    private final Runnable again = this::invalidate;
+    final Runnable again = this::invalidate;
 
     /** Lets go of everything that can be made again, for when nobody is looking. */
     void forget() {
@@ -121,7 +129,7 @@ class PlayerView extends View implements SensorEventListener {
         if (m == null) return;
         m.unregisterListener(this);
         // Those who turned animations off get still reflections.
-        if (visibility != VISIBLE || !android.animation.ValueAnimator.areAnimatorsEnabled()) return;
+        if (song == null || visibility != VISIBLE || !android.animation.ValueAnimator.areAnimatorsEnabled()) return;
         Sensor s = m.getDefaultSensor(Sensor.TYPE_GRAVITY);
         if (s == null) s = m.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
         leaning = false;

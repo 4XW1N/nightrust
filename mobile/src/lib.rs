@@ -151,6 +151,33 @@ pub extern "system" fn Java_com_nightrust_player_Native_frame(
     });
     ints(&mut env, &out.unwrap_or_else(|| vec![0; 3]))
 }
+/// Like `frame`, for the picture over other apps.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nightrust_player_Native_over(
+    mut env: JNIEnv,
+    _: JClass,
+    w: jfloat,
+    h: jfloat,
+    t: jfloat,
+    playing: jboolean,
+    own: jboolean,
+) -> jintArray {
+    let out = with(|p| {
+        let moving = p.over(w, h, t, playing != 0, own != 0);
+        let mut v = vec![moving as i32, p.p.era, p.p.texts.len() as i32];
+        v.extend(&p.p.out);
+        v
+    });
+    ints(&mut env, &out.unwrap_or_else(|| vec![0; 3]))
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nightrust_player_Native_overApps(_: JNIEnv, _: JClass) -> jboolean {
+    with(|p| p.over_apps()).unwrap_or(false) as jboolean
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_nightrust_player_Native_overStay(_: JNIEnv, _: JClass) -> jfloat {
+    with(|p| p.over_stay()).unwrap_or(0.0)
+}
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_nightrust_player_Native_text(env: JNIEnv, _: JClass, i: jint) -> jstring {
