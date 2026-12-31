@@ -1,0 +1,11 @@
+namespace nightrust.icons
+
+test "words find their icons" {
+    assert for_word("Moon") == .Some("🌙")
+    assert for_word("dreams") == .Some("🌙")
+    assert for_word("burnin'") == .Some("🔥")
+    assert for_word("burnin’") == .Some("🔥")
+    assert for_word("us") == .None
+    assert for_word("") == .None
+    assert for_word("table") == .None
+}

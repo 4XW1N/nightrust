@@ -1,0 +1,80 @@
+/// NightRust: a music player with animated lyrics over the desktop.
+namespace nightrust.main
+
+pub fn main() -> u8 {
+    provide { std.Unsafe, nightrust.app.All, std.sys.SystemProcess } {
+        nightrust.media.com_init_window()
+        // Per monitor, version 2.
+        let _ = nightrust.start.Single.dpi_aware(-4)
+        match nightrust.start.wish(std.os.args()) {
+            .Shot { args } => try {
+                nightrust.shot.run(args)?
+                0
+            } catch { nightrust.shot.Wrong { why } => {
+                std.sys.Stdio.eprintln(why)
+                1
+            } }
+            .Now { seconds } => {
+                nightrust.media.report(seconds.to_u32(), true, texts())
+                0
+            }
+            .Run { hidden } => start(hidden)
+        }
+    }
+}
+
+fn texts() -> str needs { std.sys.Env } { std.path.join(nightrust.config.data_dir(), "lyrics") }
+
+fn start(hidden: bool) -> u8 needs { std.Unsafe, nightrust.app.All, std.sys.Process } {
+    // For trying the reveal out where Windows keeps movement off, beside a NightRust that is open.
+    let trying = std.sys.Env.var("NIGHTRUST_REVEAL") is .Some(_)
+    // Held until the process ends.
+    if nightrust.start.claim(if trying { "Local\\nightrust-reveal" } else { "Local\\nightrust-single" }) is .None {
+        let _ = nightrust.start.wake("nightrust overlay")
+        return 0
+    }
+    let updates = nightrust.update.folder()
+    nightrust.update.tidy(updates)
+    let animated = nightrust.start.animations()
+    let cfg = nightrust.config.load(nightrust.config.settings(), animated)
+    let local = std.path.join(nightrust.config.base_dir("LOCALAPPDATA"), "nightrust")
+    let app = try { nightrust.app.App.new(cfg, nightrust.config.data_dir(), local)? } catch { nightrust.gpu.Broken { code } => {
+        // nightrust.exe is watching, and opens the version written in Rust instead.
+        std.sys.Stdio.eprintln("NightBlood could not start: $code")
+        return 1
+    } }
+    let side = nightrust.app.side(cfg.follow_others)
+    let lyrics = texts()
+    let job = nightrust.limit.begin()
+    app.job = job
+    let stop = std.sync.WaitFlag.new()
+    app.launch = nightrust.reveal.wanted(hidden, cfg.animations, animated, trying)
+    if !hidden { app.command(side, nightrust.tray.OPEN) }
+    scope {
+        let watching = fork { side.media.watch() }
+        let words = fork { side.media.find_texts(lyrics) }
+        let pictures = fork { side.media.find_pictures() }
+        let covers = fork { side.covers.work() }
+        let more = fork { side.covers.work() }
+        let answers = fork { side.answer() }
+        let chores = fork { side.work(updates) }
+        let limit = fork { nightrust.limit.watch(job, cfg.memory_limit.to_u64(), stop) }
+        app.run(side)
+        nightrust.app.App.free(move app)
+        side.stop()
+        stop.notify_all()
+        // A download or a lookup may still be on its way, and nobody waits for it.
+        std.sys.Process.exit(0)
+        std.tasks.Task.join_ok(move watching)
+        std.tasks.Task.join_ok(move words)
+        std.tasks.Task.join_ok(move pictures)
+        std.tasks.Task.join_ok(move covers)
+        std.tasks.Task.join_ok(move more)
+        std.tasks.Task.join_ok(move answers)
+        std.tasks.Task.join_ok(move chores)
+        std.tasks.Task.join_ok(move limit)
+    }
+    std.sync.WaitFlag.close(move stop)
+    nightrust.app.Side.free(move side)
+    0
+}

@@ -1,0 +1,80 @@
+namespace nightrust.lyrics
+
+struct Dice { seed: u64 }
+
+fn Dice.roll(mut d: Dice, below: u64) -> u64 {
+    d.seed = d.seed ^ (d.seed << 13)
+    d.seed = d.seed ^ (d.seed >> 7)
+    d.seed = d.seed ^ (d.seed << 17)
+    (d.seed >> 20) % (if below == 0 { 1 } else { below })
+}
+
+fn letters(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let n = std.text.decode_char(s, at).len
+        out.push(s[at..at + n].clone())
+        at += n
+    }
+    out
+}
+
+fn healthy(s: Song) {
+    let n: u64 = 0
+    for l in s.phrases { n += l.words.len() }
+    assert n == s.words.len()
+    for i in 0..s.lines.len() + s.phrases.len() {
+        let l = if i < s.lines.len() { s.lines[i].clone() } else { s.phrases[i - s.lines.len()].clone() }
+        assert l.words.len() > 0
+        let order = visual_order(l.words, l.rtl)
+        order.sort_by_key(|x| x)
+        assert order.len() == l.words.len()
+        for j in 0..order.len() { assert order[j] == j }
+        for w in l.words { assert w.start > -1e9 && w.end < 1e9 && w.end >= w.start }
+    }
+}
+
+fn damage(seed: u64) needs { nightrust.segment.Icu } {
+    let d = Dice { seed: seed }
+    let file = "version: '1.0'\nlines:\n- text: Hello there\n  start_ms: 1000\n  end_ms: 3000\n  words:\n  - text: 'Hel'\n    start_ms: 1000\n  - text: 'lo '\n    start_ms: 1500\n  - text: there\n    start_ms: 2000\n    end_ms: 2900\n- text: สวัสดีชาวโลก\n  start_ms: 4000\n"
+    let good = [
+        letters("[00:01.00]Hello there, my (old) friend\n[00:04.50]♪\n[00:06.00][01:06.00]夜に駆ける 苦（にが）い?\n[00:09.00]مرحبا hello world!\n[ti:x]\n[00:12.00]"),
+        letters("{\"t\":0}\n[1000,3000](1000,500,0)Hel(1500,500,0)lo (2000,900,0)world\n[5000,2000](5000,900,0)苦(5900,100,0)（にが）(6000,900,0)い\n[8000,10](8000,5,0)作词 : x"),
+        letters(file),
+        letters("Artist - Song (Official Video) [4K] feat. İ — Album (from \"X\") - Remastered 2011"),
+    ]
+    let bits = ["[", "]", "(", ")", ",", ":", "-", " ", "\n", "0", "9", "99999999999", "nan", "inf", "-1", "1e38", "♪", "İ", "（", "）", "苦", "\u{200F}", "م", "?", "!", "\u{0}", "🌙", "[00:00.00]", "(0,0,0)", "text: ", "  "]
+    let .Some(donor) = from_lyricsfile(file) else { assert false }
+    for _case in 0..10_000 {
+        let t = good[d.roll(4)].clone()
+        for _change in 0..1 + d.roll(6) {
+            let at = d.roll(t.len())
+            let to = at + d.roll(8)
+            if to > t.len() { to = t.len() }
+            let how = d.roll(3)
+            let bit = if how == 0 { "" } else { bits[d.roll(bits.len())].clone() }
+            let next: Vec<str> = []
+            for i in 0..t.len() {
+                if i == at { next.push(bit.clone()) }
+                if how == 1 || i < at || i >= to { next.push(t[i].clone()) }
+            }
+            t = next
+        }
+        let text = std.text.join(t, "")
+        let _ = normalize(Track { title: text.clone(), artist: text.clone() })
+        let _ = clean_title(text)
+        for found in [from_lrc(text), from_yrc(text), from_lyricsfile(text)] {
+            if found is .Some(s) {
+                healthy(s)
+                healthy(s.borrow_words(donor))
+                healthy(donor.borrow_words(s))
+            }
+        }
+    }
+}
+
+test "damaged lyrics never break anything, part 1" { provide { std.Unsafe, nightrust.segment.Icu } { damage(0x1E37_79B9_7F4A_7C15) } }
+test "damaged lyrics never break anything, part 2" { provide { std.Unsafe, nightrust.segment.Icu } { damage(0x2E37_79B9_7F4A_7C15) } }
+test "damaged lyrics never break anything, part 3" { provide { std.Unsafe, nightrust.segment.Icu } { damage(0x3E37_79B9_7F4A_7C15) } }
+test "damaged lyrics never break anything, part 4" { provide { std.Unsafe, nightrust.segment.Icu } { damage(0x4E37_79B9_7F4A_7C15) } }

@@ -1,0 +1,366 @@
+// One picture of everything: the overlay, the settings column and the logo reveal; and starting over when the
+// graphics device is lost. The music column is drawn by draw_library, in rooms.blood or guests.blood.
+namespace nightrust.app
+
+// Seconds between pictures of the settings: while something in them moves, under the mouse, beside playing music,
+// and otherwise. The music column rests as long as the settings do.
+const MOUSE_FRAME: f64 = 0.015
+const PANEL_FRAME: f64 = 0.048
+const PANEL_ASIDE: f64 = 0.120
+const PANEL_IDLE: f64 = 0.250
+// How long the glow shows with nothing playing, after something was changed.
+const GLOW_PREVIEW: f64 = 3.0
+
+// What a frame needs of the watcher's state. The song and the cover are copied only when they change.
+struct Heard {
+    s: nightrust.media.State
+    covered: bool
+}
+
+fn App.look_up(mut a: App, side: Side) -> Heard {
+    let known = a.songs
+    let (heard, song) = std.sync.Mutex.with(side.media.state, { mut s =>
+        let new: Option<Option<nightrust.lyrics.Song>> = if s.songs != known { .Some(s.song.clone()) } else { .None }
+        let light = nightrust.media.State {
+            track: s.track.clone(), playing: s.playing, position: s.position, at: s.at, status: s.status.clone()
+            palette: s.palette, songs: s.songs, covers: s.covers, own: s.own, seeks: s.seeks
+        }
+        (Heard { s: move light, covered: s.cover is .Some(_) }, move new)
+    })
+    match move song {
+        .Some(song) => {
+            a.song = move song
+            a.songs = heard.s.songs
+        }
+        .None => {}
+    }
+    heard
+}
+
+// Milliseconds since the last input, or since the night screen closed if that was later.
+fn idle(now: u32, input: u32, snooze: u32) -> u32 {
+    // Both counts start again at zero after 49 days.
+    std.num.min(std.u32.wrapping_sub(now, input), std.u32.wrapping_sub(now, snooze))
+}
+
+// Seconds left until something drawn at `drawn` is due again.
+fn left(drawn: Option<f64>, every: f64, now: f64) -> f64 {
+    match drawn { .Some(t) => std.f64.max(every - (now - t), 0.0), .None => 0.0 }
+}
+
+// How often the settings are drawn.
+fn pace(moving: bool, near: bool, playing: bool) -> f64 {
+    if moving { MOUSE_FRAME } else if near { PANEL_FRAME } else if playing { PANEL_ASIDE } else { PANEL_IDLE }
+}
+
+fn App.drop_cover(mut a: App) needs { std.Unsafe, All } {
+    if a.cover is .Some(c) {
+        nightrust.gpu.release(c.art.sharp)
+        nightrust.gpu.release(c.art.soft)
+    }
+    a.cover = .None
+}
+
+// Makes the pictures of the cover when it is another one than before.
+fn App.load_cover(mut a: App, side: Side, heard: Heard) needs { std.Unsafe, All } fails { nightrust.gpu.Broken } {
+    let same = if a.cover is .Some(c) { heard.covered && c.id == heard.s.covers } else { !heard.covered }
+    if same { return }
+    a.drop_cover()
+    let (id, cover) = std.sync.Mutex.with(side.media.state, { mut s => (s.covers, s.cover.clone()) })
+    if cover is .Some(c) {
+        let sharp = a.p.image(c.w, c.h, c.bgra)?
+        let soft = try { a.p.blurred(sharp, std.num.min(c.w, c.h).to_f32() * 0.035)? } catch {
+            nightrust.gpu.Broken { code } => {
+                nightrust.gpu.release(sharp)
+                fail nightrust.gpu.Broken { code: code }
+            }
+        }
+        a.cover = .Some(Cover { id: id, art: nightrust.scene.CoverArt { sharp: sharp, soft: soft } })
+    }
+}
+
+// The overlay's picture. `lyrics` says whether the song's text is in it.
+fn App.draw_overlay(mut a: App, side: Side, heard: Heard, dt: f32, t: f32, glow_on: bool, sung: bool, lyrics: bool) needs { std.Unsafe, All } fails { nightrust.gpu.Broken } {
+    let full = a.mode != .Desktop
+    let step = dt / 0.45
+    a.curtain = if full { std.f32.min(a.curtain + step, 1.0) } else { std.f32.max(a.curtain - step, 0.0) }
+    let closed = full && a.curtain >= 1.0
+    a.back(closed)
+    a.update_player()
+    let curtain = nightrust.styles.smooth(a.curtain)
+    let (w, h) = (a.size.x, a.size.y)
+    let loud: Option<f32> = .None
+    let beat: f32 = 0.0
+    if a.cfg.pulse && a.cfg.show_glow && heard.s.playing {
+        match a.ear.read() {
+            .Some(e) => {
+                loud = e.level
+                beat = e.beat
+            }
+            .None => { loud = .Some(std.f32.min(a.meter.read(dt) * 1.3, 1.0)) }
+        }
+    } else {
+        a.ear.rest()
+    }
+    let glow = a.pulse.step(dt, loud, beat)
+
+    if a.mode == .Player { a.load_cover(side, heard)? }
+    if a.mode == .Desktop && a.curtain <= 0.0 { a.drop_cover() }
+    let veil: f32 = if a.mode == .Player && sung { 1.0 } else { 0.0 }
+    a.veil += std.f32.clamp(veil - a.veil, -dt / 0.6, dt / 0.6)
+    let mouse = a.mouse()
+    let length = if heard.s.track is .Some(k) { k.duration } else { 0.0 }
+    if a.scrub is .Some(_) {
+        let bar = nightrust.scene.progress(w, h)
+        a.scrub = .Some(std.f32.clamp((mouse.x - bar.left) / bar.wide, 0.0, 1.0) * length)
+    }
+    let controls = nightrust.scene.Controls {
+        playing: heard.s.playing
+        modes: if heard.s.own { .Some(nightrust.scene.Modes { shuffle: a.player.shuffle, again: a.player.repeat }) } else { .None }
+        at: a.scrub ?? a.clock.t
+        length: length
+        seeks: heard.s.seeks
+        held: a.scrub is .Some(_)
+    }
+    let target = if a.surface is .Some(s) { s.target } else { fail nightrust.gpu.Broken { code: -1 } }
+    a.p.begin(target)
+    match a.mode {
+        .Player => {
+            let (title, artist) = names(heard.s)
+            let art: Option<nightrust.scene.CoverArt> = if a.cover is .Some(c) { .Some(c.art) } else { .None }
+            nightrust.scene.player(mut a.p, w, h, art, title, artist, controls, mouse, nightrust.styles.smooth(a.veil), nightrust.look.of(a.cfg.design, a.palette), curtain)
+        }
+        .Night => {
+            let hint = 0.8 * (1.0 - nightrust.styles.smooth((nightrust.media.seconds() - a.mode_since).to_f32() - 4.0))
+            nightrust.scene.night(mut a.p, w, h, curtain, hint)
+        }
+        .Desktop => {
+            if curtain > 0.0 { a.p.fill(nightrust.painter.rect(0.0, 0.0, w, h), 0.0, nightrust.colour.black(), curtain) }
+        }
+    }
+    if glow_on {
+        nightrust.scene.glow(mut a.p, w, h, glow.time, glow.level, a.cfg.thickness, a.cfg.glow, a.cfg.edge, a.palette, 1.0)
+    }
+    if lyrics {
+        if a.song is .Some(song) {
+            let night = a.mode == .Night
+            let size = h * (if night { 0.085 } else { 0.058 }) * a.cfg.size
+            if a.mode == .Player {
+                let view = nightrust.scene.player_view(w, h, a.cfg.size, a.cfg.icons, curtain)
+                a.p.clip(nightrust.painter.rect(0.0, 0.0, w, h * nightrust.scene.player_lyrics_end()))
+                nightrust.styles.draw(a.cfg.style, mut a.p, song, t, view, a.palette)
+                a.p.unclip()
+            } else {
+                let view = nightrust.styles.View {
+                    cx: w / 2.0
+                    cy: h * (if night { nightrust.scene.night_lyrics() } else { a.cfg.position })
+                    w: w
+                    h: if night { h * 0.8 } else { size * 7.0 }
+                    size: size
+                    alpha: if night { curtain } else { 1.0 - curtain }
+                    icons: a.cfg.icons
+                    shadow: !night
+                }
+                nightrust.styles.draw(a.cfg.style, mut a.p, song, t, view, a.palette)
+            }
+        }
+    }
+    a.p.end()?
+    if a.surface is .Some(s) { if !s.present(a.interval) { fail nightrust.gpu.Broken { code: -1 } } }
+}
+
+fn names(s: nightrust.media.State) -> (str, str) {
+    if s.track is .Some(t) { (t.title.clone(), t.artist.clone()) } else { ("", "") }
+}
+
+// The settings' picture, and what was chosen in it. The window is out of the app meanwhile.
+fn App.draw_panel(mut a: App, side: Side, mut w: Window, heard: Heard, dt: f32, song_t: f32, live: bool, hovered: bool, wait: u32) -> Vec<nightrust.ui.Action> needs { std.Unsafe, All } fails { nightrust.gpu.Broken } {
+    if !hovered && !w.ui.input.down && !w.ui.input.press {
+        // No highlight left behind once the mouse is gone.
+        w.ui.input.x = -1.0
+    }
+    // A paused song stays frozen in the previews. Demo lines are for when it has no lyrics to show there.
+    let own = heard.s.track is .Some(_) && (if a.song is .Some(song) { live || song.singing(song_t) } else { false })
+    let (title, artist) = names(heard.s)
+    let (target, chain) = if w.surface is .Some(s) { (s.target, s.chain) } else { fail nightrust.gpu.Broken { code: -1 } }
+    let nothing = nightrust.lyrics.Song { lines: [], phrases: [], words: [], word_sync: false, loose: false }
+    let song = if own { a.song.clone() ?? nothing } else { a.demo.clone() ?? nothing }
+    let info = nightrust.ui.Info {
+        title: title, artist: artist, status: heard.s.status.clone(), song: song, t: if own { song_t } else { a.demo_t }
+        displays: nightrust.desktop.monitors().len(), autostart: a.autostart, update: side.update.now()
+    }
+    let height = nightrust.painter.size_of(target).h.to_f32() / w.scale
+    a.p.begin(target)
+    w.ui.motion.on = a.cfg.animations
+    let actions = w.ui.draw(mut a.p, w.scale, height, dt, mut a.cfg, a.palette, info)
+    w.ui.input.press = false
+    a.p.end()?
+    if w.surface is .Some(s) { if !s.present(wait) { fail nightrust.gpu.Broken { code: -1 } } }
+    actions
+}
+
+fn App.act(mut a: App, side: Side, what: nightrust.ui.Action) needs { std.Unsafe, All } fails { nightrust.gpu.Broken } {
+    match what {
+        .Night => a.set_mode(.Night)
+        .Player => a.set_mode(.Player)
+        .Service => {
+            // Saved at once, so the next start opens this one however NightRust is closed.
+            a.save()
+            a.reopen_web(side)
+        }
+        .CheckUpdate => { let _ = std.sync.Channel.try_send(side.chores, .Check) }
+        .InstallUpdate => { let _ = std.sync.Channel.try_send(side.chores, .Install) }
+        .SwitchVersion => {
+            a.cfg.blood = false
+            a.save()
+            if nightrust.swap.restart(a.job) { a.quit = true } else {
+                a.cfg.blood = true
+                a.save()
+                match std.mem.replace(mut a.window, .None) {
+                    .Some(w) => {
+                        w.ui.no_rust = "The Rust version could not start"
+                        a.window = .Some(move w)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .SpotifyCheck => a.reopen_web(side)
+        .BlockAds => {
+            if a.cfg.built_in() { a.reopen_web(side) } else {
+                let on = a.cfg.block_ads
+                match std.mem.replace(mut a.window, .None) {
+                    .Some(w) => {
+                        w.view.block_ads(on)
+                        a.window = .Some(move w)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .Autostart { on } => {
+            nightrust.desktop.set_autostart("nightrust", on)
+            a.autostart = nightrust.desktop.autostart("nightrust")
+        }
+        .NextDisplay => {
+            a.cfg.display = (a.cfg.display + 1) % std.num.max(nightrust.desktop.monitors().len().to_u32(), 1)
+            a.place()?
+        }
+        .Changed => { a.tweaked = .Some(nightrust.media.seconds()) }
+    }
+}
+
+/// Draws whatever is due, or waits a moment. Says whether anything is on show.
+pub fn App.frame(mut a: App, side: Side) -> bool needs { std.Unsafe, All } fails { nightrust.gpu.Broken } {
+    std.sync.Atomic.store(side.media.others, a.cfg.follow_others, .Relaxed)
+    a.run_player(side)
+    a.run_updates(side)
+    let heard = a.look_up(side)
+    let now = nightrust.media.seconds()
+    let dt = std.f64.min(now - a.last, 0.1).to_f32()
+    a.last = now
+    let song_t = a.clock.tick(heard.s) + a.cfg.offset
+    let playing = heard.s.playing
+
+    // Blood red until a cover is known or another colour is chosen.
+    let album: Option<nightrust.colour.Palette> = if a.cfg.blood_match { heard.s.palette } else { .None }
+    let want = album ?? a.cfg.tinted()
+    a.palette = a.palette.mix(want, std.f32.min(dt * 4.0, 1.0))
+    a.color_border()
+    a.p.set_font(a.cfg.font)
+
+    if a.cfg.auto_player && a.mode == .Desktop && playing {
+        let last = Idle {}
+        let _ = Input.last_input(mut last)
+        let rested = idle(Input.ticks(), last.at, a.snooze)
+        if rested.to_u64() > std.num.max(a.cfg.idle_minutes, 1).to_u64() * 60000 && !nightrust.desktop.full_screen_in_front() { a.set_mode(.Player) }
+    }
+
+    // With nothing playing the desktop stays clear, apart from a moment of glow while it is adjusted.
+    let preview = if a.tweaked is .Some(t) { now - t < GLOW_PREVIEW } else { false }
+    // Previews move while music plays or the mouse is over the settings.
+    let panel: u64 = if a.window is .Some(w) { w.panel } else { 0 }
+    let hovered = panel != 0 && a.over(panel)
+    if hovered && !playing { a.demo_t = std.f32.rem_euclid(a.demo_t + dt, nightrust.lyrics.demo_length()) }
+    let full = a.mode != .Desktop
+    let live = playing || full
+    let sung = live && heard.s.track is .Some(_) && a.song is .Some(_)
+    let lyrics_on = full || a.cfg.show_lyrics
+    let glow_on = a.cfg.show_glow && (playing || preview || full)
+    let on = full || a.curtain > 0.0 || glow_on || (lyrics_on && sung)
+    a.show(on)
+    a.hide_cursor()
+
+    let awake = a.cfg.keep_awake && playing && on
+    if awake != a.awake {
+        a.awake = awake
+        let _ = Input.awake(if awake { 0x8000_0003 } else { 0x8000_0000 })
+    }
+
+    if on { a.draw_overlay(side, heard, dt, song_t, glow_on, sung, lyrics_on && sung)? }
+
+    // Dragging a slider stays at full rate.
+    let (moving, leaving, shown) = if a.window is .Some(w) { (w.ui.motion.busy, !hovered && w.ui.input.x >= 0.0, w.shown) } else { (false, false, false) }
+    let every = pace(moving, hovered || leaving, playing)
+    let then = nightrust.media.seconds()
+    let due = left(a.panel_drawn, every, then) <= 0.0
+    let panel_shown = shown && !a.desk.full() && !a.covered()
+    let revealing = a.reveal is .Some(_)
+    if !on && !revealing && !(panel_shown && due) {
+        // Nothing else paces the loop here. Messages end the wait, so the music player is never held up.
+        let library = if a.window is .Some(w) { if w.library_dirty || w.library_ui.motion.busy { left(w.library_drawn, MOUSE_FRAME, then) } else { PANEL_IDLE } } else { PANEL_IDLE }
+        let next = (std.f64.min(left(a.panel_drawn, every, then), library) * 1000.0).to_u32() + 1
+        let _ = nightrust.window.Win.wait(0, 0, 0, if panel_shown { std.num.min(next, 60) } else { 50 }, 0x04FF)
+    }
+    if panel_shown { a.draw_library(side)? }
+    let actions: Vec<nightrust.ui.Action> = []
+    if panel_shown {
+        match std.mem.replace(mut a.window, .None) {
+            .Some(w) => {
+                let used = w.ui.input.down || w.ui.input.press || w.ui.input.wheel != 0.0
+                let broken: Option<i32> = .None
+                if due || used {
+                    let at = nightrust.media.seconds()
+                    let since = if a.panel_drawn is .Some(t) { (at - t).to_f32() } else { 0.0 }
+                    a.panel_drawn = .Some(at)
+                    // The overlay's present already waited for the display.
+                    try { actions = a.draw_panel(side, mut w, heard, since, song_t, live, hovered, if on || revealing { 0 } else { 1 })? } catch {
+                        nightrust.gpu.Broken { code } => { broken = .Some(code) }
+                    }
+                }
+                a.window = .Some(move w)
+                if broken is .Some(code) { fail nightrust.gpu.Broken { code: code } }
+            }
+            .None => {}
+        }
+    }
+    a.draw_reveal(!on)
+    for what in actions { a.act(side, what)? }
+    on || panel_shown || a.reveal is .Some(_)
+}
+
+fn shut(move s: Option<nightrust.painter.Surface>) needs { nightrust.gpu.Gpu } {
+    match move s { .Some(s) => s.close(), .None => {} }
+}
+
+/// After a driver update or GPU reset every device object is dead; start over.
+pub fn App.recover(mut a: App) needs { std.Unsafe, All } fails { nightrust.gpu.Broken } {
+    a.end_reveal()
+    a.drop_cover()
+    shut(std.mem.replace(mut a.surface, .None))
+    match std.mem.replace(mut a.window, .None) {
+        .Some(w) => {
+            shut(std.mem.replace(mut w.surface, .None))
+            shut(std.mem.replace(mut w.library_surface, .None))
+            a.window = .Some(move w)
+        }
+        .None => {}
+    }
+    a.thumbs.clear()
+    let new = nightrust.painter.painter()?
+    a.p.close()
+    a.p = move new
+    a.place()?
+    a.resize_panel()?
+    a.resize_library()?
+}

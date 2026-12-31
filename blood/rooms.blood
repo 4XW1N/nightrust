@@ -1,0 +1,294 @@
+// The windows and their life: opening, revealing, hiding, resizing and closing them.
+namespace nightrust.app
+
+// Styles of the windows inside the main one: a child, visible, that leaves its neighbours alone.
+const CHILD: u32 = 0x5400_0000
+// DWMWA_COLOR_DEFAULT, DWMWA_USE_IMMERSIVE_DARK_MODE and DWMWA_BORDER_COLOR
+const NO_COLOR: u32 = 0xFFFF_FFFF
+const DARK: u32 = 20
+const BORDER: u32 = 34
+
+fn refused() -> nightrust.gpu.Broken { nightrust.gpu.Broken { code: -2147467259 } }
+
+fn close_surface(mut s: Option<nightrust.painter.Surface>) needs { nightrust.gpu.Gpu } {
+    if s.take() is .Some(old) {
+        let gone = old
+        gone.close()
+    }
+}
+
+/// Writes the settings into the app's folder.
+pub fn App.save(a: App) needs { std.sys.Fs, std.sys.Clock } { let _ = a.cfg.save(std.path.join(a.folder, "config.json")) }
+
+fn App.save_place(a: App) needs { std.Unsafe, All } {
+    if a.desk.placement() is .Some(p) { nightrust.desktop.save_place(a.folder, p) }
+}
+
+pub fn App.open_window(mut a: App, side: Side) needs { std.Unsafe, All } fails { nightrust.gpu.Broken } {
+    if a.window is .Some(w) {
+        // Restored, or shown as it was.
+        let _ = nightrust.window.Win.show(w.main, if nightrust.window.Win.minimised(w.main) != 0 { 9 } else { 5 })
+        let _ = nightrust.window.Win.to_front(w.main)
+    } else { a.create_window(side)? }
+    a.start_page(side)
+    a.window_shown(true)
+}
+
+pub fn App.create_window(mut a: App, side: Side) needs { std.Unsafe, All } fails { nightrust.gpu.Broken } {
+    let (r, scale) = nightrust.desktop.fresh_place()
+    let main = nightrust.window.create("nightrust-window", "NightBlood", 0, nightrust.window.NORMAL, 0, r)
+    if main == 0 { fail refused() }
+    a.desk.adopt(main, .Main)
+    let dark: u32 = 1
+    let _ = Input.frame(main, DARK, mut dark, 4)
+    let show: i32 = 1
+    if nightrust.desktop.load_place(a.folder) is .Some(p) {
+        let at = nightrust.window.Rect { left: p.left, top: p.top, right: p.right, bottom: p.bottom }
+        let _ = nightrust.window.Win.set_placement(main, nightrust.window.Placement { normal: at })
+        if p.maximized { show = 3 }
+    }
+    let one = nightrust.window.Rect { left: 0, top: 0, right: 1, bottom: 1 }
+    let panel = nightrust.window.create("nightrust", "settings", 0, CHILD, main, one)
+    let library = if panel == 0 { 0 } else { nightrust.window.create("nightrust", "library", 0, CHILD, main, one) }
+    if library == 0 {
+        a.desk.adopt(0, .Main)
+        let _ = nightrust.window.Win.destroy(main)
+        fail refused()
+    }
+    a.desk.adopt(panel, .Panel)
+    a.desk.adopt(library, .Library)
+    let view = nightrust.view.view(main, nightrust.window.WEB, page_files(a.local))
+    // `start_page` says which page it will be; until then it is the chosen one.
+    view.choose(a.cfg.service, a.cfg.built_in())
+    a.window = .Some(Window { main: main, panel: panel, library: library, shown: true, drawing: true, border: NO_COLOR, scale: scale, view: move view })
+    if a.launch {
+        a.launch = false
+        a.reveal = .Some(Opening { reveal: nightrust.reveal.Reveal {}, at: nightrust.media.seconds() })
+        a.desk.set_revealing(true)
+    }
+    let _ = nightrust.window.Win.show(main, show)
+    a.layout()
+    // Black at once, whatever the page takes to start.
+    a.draw_reveal(false)
+    a.resize_panel()?
+    a.resize_library()?
+    let _ = nightrust.window.Win.to_front(main)
+}
+
+/// Draws the logo reveal over the window, if it is playing. Without a window to see it in, or a surface to draw
+/// on, it is simply over.
+pub fn App.draw_reveal(mut a: App, paced: bool) needs { std.Unsafe, All } {
+    let .Some(o) = a.reveal.take() else { return }
+    let on = a.reveal_step(mut o, paced)
+    a.reveal = .Some(move o)
+    if !on { a.end_reveal() }
+}
+
+fn App.reveal_step(mut a: App, mut o: Opening, paced: bool) -> bool needs { std.Unsafe, All } {
+    let (main, k): (u64, f32) = (0, 1.0)
+    if a.window is .Some(w) {
+        if w.shown {
+            main = w.main
+            k = w.scale
+        }
+    }
+    if main == 0 { return false }
+    let now = nightrust.media.seconds()
+    let dt = (now - o.at).to_f32()
+    o.at = now
+    let .Some(t) = o.reveal.step(dt) else { return false }
+    let c = nightrust.window.Rect {}
+    let _ = nightrust.window.Win.client(main, mut c)
+    let (w, h) = (std.num.max(c.right, 1).to_u32(), std.num.max(c.bottom, 1).to_u32())
+    let fits = false
+    if o.surface is .Some(s) {
+        let size = nightrust.painter.size_of(s.target)
+        fits = size.w == w && size.h == h
+    }
+    if !fits {
+        close_surface(mut o.surface)
+        a.p.flush()
+        o.surface = try { .Some(a.p.surface(main, w, h, true)?) } catch { nightrust.gpu.Broken { .. } => .None }
+    }
+    let .Some(s) = o.surface else { return false }
+    a.desk.shield(true)
+    a.p.set_font(a.cfg.font)
+    a.p.begin(s.target)
+    nightrust.scene.reveal(mut a.p, w.to_f32(), h.to_f32(), k, t)
+    let drawn = try { a.p.end()?; true } catch { nightrust.gpu.Broken { .. } => false }
+    drawn && s.present(if paced { 1 } else { 0 })
+}
+
+pub fn App.end_reveal(mut a: App) needs { std.Unsafe, All } {
+    let .Some(o) = a.reveal.take() else { return }
+    close_surface(mut o.surface)
+    a.desk.set_revealing(false)
+    a.p.flush()
+    if a.window is .Some(w) {
+        a.desk.shield(false)
+        // WM_SETFOCUS: the page may have the keys now.
+        if nightrust.window.Win.focused() == w.main { let _ = nightrust.handler.Back.post(w.main, 7, 0, 0) }
+    }
+}
+
+/// Closing the window only hides it.
+pub fn App.hide_window(mut a: App) needs { std.Unsafe, All } {
+    a.end_reveal()
+    if a.window is .Some(w) {
+        a.desk.set_full(false)
+        a.save_place()
+        let _ = nightrust.window.Win.show(w.main, 0)
+    }
+    a.save()
+    a.window_shown(false)
+}
+
+/// The player stops drawing while nobody can see it.
+pub fn App.window_shown(mut a: App, on: bool) needs { std.Unsafe, All } {
+    let .Some(w) = a.window.take() else { return }
+    // Size messages also arrive while the window is hidden.
+    let on = on && nightrust.window.Win.visible(w.main) != 0 && nightrust.window.Win.minimised(w.main) == 0
+    let changed = on != w.shown
+    w.shown = on
+    a.window = .Some(move w)
+    if changed { a.update_player() }
+}
+
+/// Whether the night screen or full-screen player completely hides the window.
+pub fn App.covered(a: App) -> bool needs { std.Unsafe, All } {
+    if a.mode == .Desktop || a.curtain < 1.0 { return false }
+    if a.window is .Some(w) { return nightrust.desktop.same_display(w.main, a.overlay) }
+    false
+}
+
+/// The music player draws only while it can be seen. Behind a full-screen scene a bright video would otherwise
+/// flicker through the black.
+pub fn App.update_player(mut a: App) needs { std.Unsafe, All } {
+    let covered = a.covered()
+    let .Some(w) = a.window.take() else { return }
+    // Behind our own interface the page only makes the sound, so it is never drawn.
+    let on = w.shown && !covered && (!w.view.built_in || w.view.signing_in())
+    if on != w.drawing {
+        w.drawing = on
+        w.view.set_visible(on)
+    }
+    a.window = .Some(move w)
+}
+
+/// A colour as Windows writes it, blue first.
+fn part(v: f32) -> u32 { std.f32.round(std.f32.clamp(v, 0.0, 1.0) * 255.0).to_u32() }
+fn color_of(c: nightrust.colour.Rgb) -> u32 {
+    part(c.r) | (part(c.g) << 8) | (part(c.b) << 16)
+}
+
+pub fn App.color_border(mut a: App) needs { std.Unsafe, All } {
+    let color = color_of(a.palette.accent)
+    let .Some(w) = a.window.take() else { return }
+    if color != w.border {
+        w.border = color
+        // Windows 10 has no coloured borders; it just refuses.
+        let _ = Input.frame(w.main, BORDER, mut color, 4)
+    }
+    a.window = .Some(move w)
+}
+
+pub fn App.close_window(mut a: App) needs { std.Unsafe, All } {
+    a.end_reveal()
+    if a.window is .None { return }
+    a.save_place()
+    a.close_page()
+    let .Some(w) = a.window.take() else { return }
+    a.asking = .None
+    a.told.clear()
+    close_surface(mut w.surface)
+    close_surface(mut w.library_surface)
+    let _ = nightrust.window.Win.destroy(w.main)
+    a.desk.adopt(0, .Main)
+    a.desk.adopt(0, .Panel)
+    a.desk.adopt(0, .Library)
+    a.save()
+}
+
+/// Whether the mouse is over this part of the window, with nothing in front.
+pub fn App.over(a: App, child: u64) -> bool needs { std.Unsafe, All } {
+    if a.window is .Some(w) { return w.shown && under_mouse() == child }
+    false
+}
+
+// The window under the mouse, or 0.
+fn under_mouse() -> u64 needs { Input, nightrust.window.Win } {
+    let at = nightrust.window.Point {}
+    if nightrust.window.Win.mouse(mut at) == 0 { return 0 }
+    Input.window_at((at.x.to_u64() & 0xffff_ffff) | ((at.y.to_u64() & 0xffff_ffff) << 32))
+}
+
+pub fn App.resize_panel(mut a: App) needs { std.Unsafe, All } fails { nightrust.gpu.Broken } {
+    let .Some(w) = a.window.take() else { return }
+    // One swap chain per window: the old one must go before a new one can be made.
+    close_surface(mut w.surface)
+    a.p.flush()
+    let c = nightrust.window.Rect {}
+    let _ = nightrust.window.Win.client(w.panel, mut c)
+    let made = try a.p.surface(w.panel, c.right.to_u32(), c.bottom.to_u32(), false)
+    w.scale = nightrust.window.Win.dpi(w.main).to_f32() / 96.0
+    // Fill it now, not when the next redraw is due.
+    a.panel_drawn = .None
+    match made {
+        .Ok(s) => {
+            w.surface = .Some(s)
+            a.window = .Some(move w)
+        }
+        .Err(e) => {
+            a.window = .Some(move w)
+            fail e
+        }
+    }
+}
+
+pub fn App.resize_library(mut a: App) needs { std.Unsafe, All } fails { nightrust.gpu.Broken } {
+    let .Some(w) = a.window.take() else { return }
+    close_surface(mut w.library_surface)
+    a.p.flush()
+    w.scale = nightrust.window.Win.dpi(w.main).to_f32() / 96.0
+    w.library_drawn = .None
+    // Next to Spotify's own page, an unused picture of the window would cost memory.
+    if !w.view.built_in {
+        a.window = .Some(move w)
+        return
+    }
+    let c = nightrust.window.Rect {}
+    let _ = nightrust.window.Win.client(w.library, mut c)
+    match try a.p.surface(w.library, std.num.max(c.right, 1).to_u32(), std.num.max(c.bottom, 1).to_u32(), false) {
+        .Ok(s) => {
+            w.library_surface = .Some(s)
+            a.window = .Some(move w)
+        }
+        .Err(e) => {
+            a.window = .Some(move w)
+            fail e
+        }
+    }
+}
+
+/// Hides the cursor over the night screen, and over the player while the mouse rests.
+pub fn App.hide_cursor(mut a: App) needs { std.Unsafe, All } {
+    let (mouse, now) = (a.mouse(), nightrust.media.seconds())
+    if mouse.x != a.mouse_at.x || mouse.y != a.mouse_at.y {
+        a.mouse_at = mouse
+        a.mouse_moved = now
+    }
+    let hide = no_cursor(a.mode, now - a.mouse_moved)
+    if hide == a.desk.no_cursor() { return }
+    a.desk.set_no_cursor(hide)
+    // Windows only asks when the mouse moves. On another display the cursor is left alone.
+    if under_mouse() == a.overlay {
+        let _ = nightrust.window.Win.cursor(if hide { 0 } else { nightrust.window.Win.load_cursor(0, 32512) })
+    }
+}
+
+/// Where the mouse is on the overlay.
+pub fn App.mouse(a: App) -> nightrust.painter.Point needs { std.Unsafe, All } {
+    let at = nightrust.window.Point {}
+    let _ = nightrust.window.Win.mouse(mut at)
+    nightrust.painter.Point { x: (at.x - a.origin.x).to_f32(), y: (at.y - a.origin.y).to_f32() }
+}

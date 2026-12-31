@@ -1,0 +1,649 @@
+// Drawing with Direct2D: cached (blurred) glyph masks, text, shapes and what is drawn on.
+namespace nightrust.painter
+
+// Blur radius (std. dev.) at full blur and mask padding, both relative to font size.
+const BLUR_STEPS: f32 = 10.0
+const BLUR_MAX: f32 = 0.16
+const PAD: f32 = 0.5
+// Height of a line box relative to font size.
+pub const LINE_H: f32 = 1.35
+
+const BLUR: str = "1feb6d69-2fe6-4ac9-8c58-1d7f93e7a6a5"
+const COLOR_MATRIX: str = "921f03d6-641c-47df-852d-b4bb6153ae11"
+
+@derive(Copy, Eq)
+pub enum Align { Left, Center, Right }
+
+@derive(Copy)
+pub struct Point { pub x: f32, pub y: f32 }
+pub fn point(x: f32, y: f32) -> Point { Point { x: x, y: y } }
+
+// One colour of a gradient.
+@derive(Copy)
+pub struct Stop { pub at: f32, pub c: nightrust.colour.Rgb, pub a: f32 }
+pub fn stop(at: f32, c: nightrust.colour.Rgb, a: f32) -> Stop { Stop { at: at, c: c, a: a } }
+
+pub struct Glyph {
+    pub text: str
+    // Offset in units of font size.
+    pub x: f32
+}
+pub struct Run { pub glyphs: Vec<Glyph>, pub w: f32 }
+
+@derive(Eq, Hash)
+struct MaskKey { text: str, size: u32, level: u32, icon: bool }
+@derive(Eq, Hash)
+struct FormatKey { font: str, size: u32, weight: u32 }
+@derive(Eq, Hash)
+struct WidthKey { text: str, font: str, size: u32, weight: u32 }
+@derive(Eq, Hash)
+struct EdgeKey { core: u32, reach: u32 }
+
+// A window's picture. `comp` holds what puts it on a see-through window.
+pub struct Surface { pub chain: u64, pub target: u64, comp: Vec<u64> }
+
+pub struct Painter {
+    d3d: u64
+    device: u64
+    pub dc: u64
+    aux: u64
+    dwrite: u64
+    brush: u64
+    masks: Map<MaskKey, u64>
+    runs: Map<str, Run>
+    formats: Map<FormatKey, u64>
+    // Measured labels.
+    widths: Map<WidthKey, f32>
+    // Height of what is being drawn on.
+    bottom: f32
+    // Fall-off of edge light, by width of the bright line and reach.
+    edges: Map<EdgeKey, u64>
+    font: str
+    glass: Glass
+}
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> nightrust.gpu.Rect {
+    nightrust.gpu.Rect { left: x, top: y, right: x + w, bottom: y + h }
+}
+fn color(c: nightrust.colour.Rgb, a: f32) -> nightrust.gpu.Color {
+    nightrust.gpu.Color { r: c.r, g: c.g, b: c.b, a: std.f32.clamp(a, 0.0, 1.0) }
+}
+fn round(r: nightrust.gpu.Rect, radius: f32) -> nightrust.gpu.Round {
+    nightrust.gpu.Round { area: r, rx: radius, ry: radius }
+}
+fn props(alpha: u32, options: u32) -> nightrust.gpu.Props {
+    nightrust.gpu.Props { format: 87, alpha: alpha, dpi_x: 96.0, dpi_y: 96.0, options: options, context: 0 }
+}
+// Two 32-bit halves the way a small struct is handed over.
+fn pair(a: u32, b: u32) -> u64 { a.to_u64() | (b.to_u64() << 32) }
+fn spot(p: Point) -> u64 { pair(std.f32.to_bits(p.x), std.f32.to_bits(p.y)) }
+
+fn device() -> u64 needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let out: u64 = 0
+    // The graphics card, or Windows' own software drawing without one.
+    if nightrust.gpu.Gpu.d3d(0, 1, 0, 32, 0, 0, 7, mut out, 0, 0) >= 0 { return out }
+    nightrust.gpu.ok(nightrust.gpu.Gpu.d3d(0, 5, 0, 32, 0, 0, 7, mut out, 0, 0))?
+    out
+}
+
+fn context(device: u64) -> u64 needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let out: u64 = 0
+    nightrust.gpu.ok(nightrust.gpu.Gpu.make_kind(nightrust.gpu.at(device, 4), device, 0, mut out))?
+    // Grey edges on letters.
+    nightrust.gpu.Gpu.number(nightrust.gpu.at(out, 34), out, 2)
+    out
+}
+
+fn solid(dc: u64) -> u64 needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let out: u64 = 0
+    nightrust.gpu.ok(nightrust.gpu.Gpu.solid(nightrust.gpu.at(dc, 8), dc, color(nightrust.colour.white(), 1.0), 0, mut out))?
+    out
+}
+
+pub fn painter() -> Painter needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let d3d = device()?
+    let dxgi = nightrust.gpu.ask(d3d, "54ec77fa-1377-44e6-8c32-88fd5f44c84c")?
+    defer nightrust.gpu.release(dxgi)
+    let factory: u64 = 0
+    nightrust.gpu.ok(nightrust.gpu.Gpu.d2d(0, nightrust.gpu.guid("bb12d362-daee-4b9a-aa1d-14ba401cfa1f"), 0, mut factory))?
+    defer nightrust.gpu.release(factory)
+    let device: u64 = 0
+    nightrust.gpu.ok(nightrust.gpu.Gpu.make(nightrust.gpu.at(factory, 17), factory, dxgi, mut device))?
+    let dc = context(device)?
+    let aux = context(device)?
+    let brush = solid(dc)?
+    let dwrite: u64 = 0
+    nightrust.gpu.ok(nightrust.gpu.Gpu.dwrite(0, nightrust.gpu.guid("b859ee5a-d838-4b5b-a2e8-1adc7d93db48"), mut dwrite))?
+    Painter {
+        d3d: d3d, device: device, dc: dc, aux: aux, dwrite: dwrite, brush: brush
+        masks: Map.new(), runs: Map.new(), formats: Map.new(), widths: Map.new()
+        bottom: 0.0, edges: Map.new(), font: "Segoe UI Variable Display", glass: no_glass()
+    }
+}
+
+fn drop_all(v: [u64]) needs { nightrust.gpu.Gpu } {
+    for o in v { nightrust.gpu.release(o) }
+}
+fn Painter.drop_masks(mut p: Painter) needs { nightrust.gpu.Gpu } {
+    drop_all(p.masks.values())
+    p.masks.clear()
+}
+
+// Gives everything back to Windows. The painter can't be used after it.
+pub fn Painter.close(mut p: Painter) needs { nightrust.gpu.Gpu } {
+    p.drop_masks()
+    p.clear_glass()
+    drop_all(p.formats.values())
+    p.formats.clear()
+    drop_all(p.edges.values())
+    p.edges.clear()
+    drop_all([p.brush, p.aux, p.dc, p.device, p.dwrite, p.d3d])
+}
+
+pub fn Painter.set_font(mut p: Painter, font: str) needs { nightrust.gpu.Gpu } {
+    if p.font == font { return }
+    p.font = font.clone()
+    p.drop_masks()
+    p.runs.clear()
+}
+
+// ---- targets ---------------------------------------------------------------------------------
+
+// See-through windows go through DirectComposition, which knows how solid each pixel is.
+pub fn Painter.surface(p: Painter, window: u64, w: u32, h: u32, clear: bool) -> Surface needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let dxgi = nightrust.gpu.ask(p.d3d, "54ec77fa-1377-44e6-8c32-88fd5f44c84c")?
+    defer nightrust.gpu.release(dxgi)
+    let adapter: u64 = 0
+    nightrust.gpu.ok(nightrust.gpu.Gpu.give(nightrust.gpu.at(dxgi, 7), dxgi, mut adapter))?
+    defer nightrust.gpu.release(adapter)
+    let factory: u64 = 0
+    nightrust.gpu.ok(nightrust.gpu.Gpu.ask(nightrust.gpu.at(adapter, 6), adapter, nightrust.gpu.guid("50c83a1c-e072-4c48-87b0-3630fa36a6d0"), mut factory))?
+    defer nightrust.gpu.release(factory)
+    let alpha: u32 = if clear { 1 } else { 3 }
+    let d = nightrust.gpu.Chain {
+        w: std.num.max(w, 1), h: std.num.max(h, 1), format: 87, stereo: 0, count: 1, quality: 0
+        usage: 32, buffers: 2, scaling: 0, effect: 3, alpha: alpha, flags: 0
+    }
+    let chain: u64 = 0
+    let comp: Vec<u64> = []
+    if clear {
+        nightrust.gpu.ok(nightrust.gpu.Gpu.chain(nightrust.gpu.at(factory, 24), factory, p.d3d, d, 0, mut chain))?
+        comp = compose(dxgi, window, chain)?
+    } else {
+        nightrust.gpu.ok(nightrust.gpu.Gpu.window_chain(nightrust.gpu.at(factory, 15), factory, p.d3d, window, d, 0, 0, mut chain))?
+    }
+    let target = p.chain_target(chain, alpha)?
+    Surface { chain: chain, target: target, comp: comp }
+}
+
+fn compose(dxgi: u64, window: u64, chain: u64) -> Vec<u64> needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let dev: u64 = 0
+    nightrust.gpu.ok(nightrust.gpu.Gpu.dcomp(dxgi, nightrust.gpu.guid("c37ea93a-e7aa-450d-b16f-9746cb0407f3"), mut dev))?
+    let target: u64 = 0
+    nightrust.gpu.ok(nightrust.gpu.Gpu.window_target(nightrust.gpu.at(dev, 6), dev, window, 1, mut target))?
+    let visual: u64 = 0
+    nightrust.gpu.ok(nightrust.gpu.Gpu.give(nightrust.gpu.at(dev, 7), dev, mut visual))?
+    nightrust.gpu.ok(nightrust.gpu.Gpu.object_ok(nightrust.gpu.at(visual, 15), visual, chain))?
+    nightrust.gpu.ok(nightrust.gpu.Gpu.object_ok(nightrust.gpu.at(target, 3), target, visual))?
+    nightrust.gpu.ok(nightrust.gpu.Gpu.call(nightrust.gpu.at(dev, 3), dev))?
+    let out: Vec<u64> = [visual, target, dev]
+    out
+}
+
+fn Painter.chain_target(p: Painter, chain: u64, alpha: u32) -> u64 needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let back: u64 = 0
+    nightrust.gpu.ok(nightrust.gpu.Gpu.buffer(nightrust.gpu.at(chain, 9), chain, 0, nightrust.gpu.guid("cafcb56c-6ac3-4889-bf47-9e23bbd260ec"), mut back))?
+    defer nightrust.gpu.release(back)
+    let out: u64 = 0
+    // 3: drawn on, never drawn from.
+    nightrust.gpu.ok(nightrust.gpu.Gpu.shared(nightrust.gpu.at(p.dc, 62), p.dc, back, props(alpha, 3), mut out))?
+    out
+}
+
+pub fn Surface.present(s: Surface, wait: u32) -> bool needs { nightrust.gpu.Gpu } {
+    nightrust.gpu.Gpu.present(nightrust.gpu.at(s.chain, 8), s.chain, wait, 0) >= 0
+}
+pub fn Surface.close(mut s: Surface) needs { nightrust.gpu.Gpu } {
+    nightrust.gpu.release(s.target)
+    drop_all(s.comp)
+    nightrust.gpu.release(s.chain)
+    s.comp.clear()
+    s.target = 0
+    s.chain = 0
+}
+
+// Makes the graphics card let go of released windows now rather than eventually.
+pub fn Painter.flush(p: Painter) needs { nightrust.gpu.Gpu } {
+    let c: u64 = 0
+    nightrust.gpu.Gpu.give_plain(nightrust.gpu.at(p.d3d, 40), p.d3d, mut c)
+    if c == 0 { return }
+    nightrust.gpu.Gpu.run(nightrust.gpu.at(c, 110), c)
+    nightrust.gpu.Gpu.run(nightrust.gpu.at(c, 111), c)
+    nightrust.gpu.release(c)
+}
+
+pub fn size_of(bitmap: u64) -> nightrust.gpu.Size needs { nightrust.gpu.Gpu } {
+    let s = nightrust.gpu.Size { w: 0, h: 0 }
+    nightrust.gpu.Gpu.size(nightrust.gpu.at(bitmap, 5), bitmap, mut s)
+    s
+}
+
+fn start(dc: u64, target: u64) needs { nightrust.gpu.Gpu } {
+    nightrust.gpu.Gpu.object(nightrust.gpu.at(dc, 74), dc, target)
+    nightrust.gpu.Gpu.run(nightrust.gpu.at(dc, 48), dc)
+    nightrust.gpu.Gpu.matrix(nightrust.gpu.at(dc, 30), dc, same())
+    nightrust.gpu.Gpu.color(nightrust.gpu.at(dc, 47), dc, color(nightrust.colour.black(), 0.0))
+}
+fn finish(dc: u64) needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let r = nightrust.gpu.Gpu.two(nightrust.gpu.at(dc, 49), dc, 0, 0)
+    nightrust.gpu.Gpu.object(nightrust.gpu.at(dc, 74), dc, 0)
+    nightrust.gpu.ok(r)?
+}
+
+pub fn Painter.begin(mut p: Painter, target: u64) needs { nightrust.gpu.Gpu } {
+    if p.masks.len() > 4000 { p.drop_masks() }
+    if p.runs.len() > 4000 { p.runs.clear() }
+    p.glass.at = .None
+    p.bottom = size_of(target).h.to_f32()
+    start(p.dc, target)
+}
+pub fn Painter.end(p: Painter) needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } { finish(p.dc)? }
+
+fn Painter.bitmap(p: Painter, w: u32, h: u32, options: u32, px: Option<[u8]>) -> u64 needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let out: u64 = 0
+    let size = pair(std.num.max(w, 1), std.num.max(h, 1))
+    nightrust.gpu.ok(nightrust.gpu.Gpu.bitmap(nightrust.gpu.at(p.dc, 57), p.dc, size, px, w * 4, props(1, options), mut out))?
+    out
+}
+// A picture from BGRA bytes. Whoever asks for it releases it.
+pub fn Painter.image(p: Painter, w: u32, h: u32, bgra: [u8]) -> u64 needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    assert w > 0 && h > 0 && bgra.len() >= w.to_u64() * h.to_u64() * 4
+    p.bitmap(w, h, 0, .Some(bgra))?
+}
+pub fn Painter.offscreen(p: Painter, w: u32, h: u32) -> u64 needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    p.bitmap(w, h, 1, .None)?
+}
+
+// Reads a picture back as BGRA rows without gaps.
+pub fn Painter.read(p: Painter, src: u64) -> Vec<u8> needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let s = size_of(src)
+    // 6: read by the processor, never drawn.
+    let cpu = p.bitmap(s.w, s.h, 6, .None)?
+    defer nightrust.gpu.release(cpu)
+    nightrust.gpu.ok(nightrust.gpu.Gpu.three(nightrust.gpu.at(cpu, 8), cpu, 0, src, 0))?
+    let m = nightrust.gpu.Mapped { pitch: 0, bits: 0 }
+    nightrust.gpu.ok(nightrust.gpu.Gpu.map(nightrust.gpu.at(cpu, 14), cpu, 1, mut m))?
+    let row = s.w.to_u64() * 4
+    let out: Vec<u8> = Vec.filled(row * s.h.to_u64(), 0)
+    for y in 0..s.h.to_u64() {
+        nightrust.gpu.Gpu.take(mut out[y * row..(y + 1) * row], m.bits + y * m.pitch.to_u64(), row)
+    }
+    nightrust.gpu.ok(nightrust.gpu.Gpu.call(nightrust.gpu.at(cpu, 15), cpu))?
+    out
+}
+
+// ---- effects ---------------------------------------------------------------------------------
+
+fn effect(dc: u64, id: str, input: u64) -> u64 needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let out: u64 = 0
+    nightrust.gpu.ok(nightrust.gpu.Gpu.ask(nightrust.gpu.at(dc, 63), dc, nightrust.gpu.guid(id), mut out))?
+    set_input(out, 0, input)
+    out
+}
+fn set_input(fx: u64, n: u32, image: u64) needs { nightrust.gpu.Gpu } {
+    nightrust.gpu.Gpu.input(nightrust.gpu.at(fx, 14), fx, n, image, 1)
+}
+fn set_floats(fx: u64, n: u32, v: [f32]) needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    nightrust.gpu.ok(nightrust.gpu.Gpu.set_floats(nightrust.gpu.at(fx, 9), fx, n, 0, v, (v.len() * 4).to_u32()))?
+}
+fn set_number(fx: u64, n: u32, v: u32) needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let one: Vec<u32> = [v]
+    nightrust.gpu.ok(nightrust.gpu.Gpu.set_number(nightrust.gpu.at(fx, 9), fx, n, 0, one, 4))?
+}
+fn output(fx: u64) -> u64 needs { nightrust.gpu.Gpu } {
+    let out: u64 = 0
+    nightrust.gpu.Gpu.give_plain(nightrust.gpu.at(fx, 18), fx, mut out)
+    out
+}
+fn draw_effect(dc: u64, fx: u64) needs { nightrust.gpu.Gpu } {
+    let o = output(fx)
+    nightrust.gpu.Gpu.image(nightrust.gpu.at(dc, 83), dc, o, .None, .None, 1, 0)
+    nightrust.gpu.release(o)
+}
+
+// What an effect gives, as a new picture.
+fn Painter.bake(p: Painter, w: u32, h: u32, fx: u64) -> u64 needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let out = p.offscreen(w, h)?
+    start(p.aux, out)
+    draw_effect(p.aux, fx)
+    finish(p.aux)?
+    out
+}
+
+pub fn Painter.blurred(p: Painter, src: u64, sigma: f32) -> u64 needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let s = size_of(src)
+    let fx = effect(p.aux, BLUR, src)?
+    defer nightrust.gpu.release(fx)
+    set_floats(fx, 0, [sigma])?
+    // Hard border: the cover must stay opaque up to its edges.
+    set_number(fx, 2, 1)?
+    p.bake(s.w, s.h, fx)?
+}
+
+// ---- glyphs ----------------------------------------------------------------------------------
+
+fn Painter.format(mut p: Painter, font: str, size: f32, weight: u32) -> u64 needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let key = FormatKey { font: font.clone(), size: (size * 4.0).to_u32(), weight: weight }
+    if p.formats.get_cloned(key) is .Some(f) { return f }
+    let f: u64 = 0
+    nightrust.gpu.ok(nightrust.gpu.Gpu.text_format(nightrust.gpu.at(p.dwrite, 15), p.dwrite, nightrust.web.wide(font), 0, weight, 0, 5, std.f32.max(size, 1.0), nightrust.web.wide("en-us"), mut f))?
+    nightrust.gpu.ok(nightrust.gpu.Gpu.number_ok(nightrust.gpu.at(f, 5), f, 1))?
+    // Same baseline for every glyph, including emoji that use a fallback font.
+    nightrust.gpu.ok(nightrust.gpu.Gpu.spacing(nightrust.gpu.at(f, 10), f, 1, size * LINE_H, size * 1.02))?
+    if p.formats.len() > 400 {
+        drop_all(p.formats.values())
+        p.formats.clear()
+    }
+    p.formats.insert(move key, f)
+    f
+}
+
+fn Painter.layout(mut p: Painter, text: str, font: str, size: f32, weight: u32) -> u64 needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let f = p.format(font, size, weight)?
+    let t = nightrust.web.wide(text)
+    let out: u64 = 0
+    nightrust.gpu.ok(nightrust.gpu.Gpu.layout(nightrust.gpu.at(p.dwrite, 18), p.dwrite, t, (t.len() - 1).to_u32(), f, 100000.0, 1000.0, mut out))?
+    out
+}
+
+// Splits text into glyph clusters with kerned positions, in units of font size.
+pub fn Painter.run(mut p: Painter, text: str) -> Run needs { nightrust.gpu.Gpu } {
+    if p.runs.get_cloned(text) is .Some(r) { return r }
+    let r = try { p.shape(text)? } catch { nightrust.gpu.Broken { .. } => Run { glyphs: [], w: 0.0 } }
+    p.runs.insert(text.clone(), r.clone())
+    r
+}
+
+fn Painter.shape(mut p: Painter, text: str) -> Run needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let font = p.font.clone()
+    let l = p.layout(text, font, 100.0, 700)?
+    defer nightrust.gpu.release(l)
+    let n: u32 = 0
+    let none: Vec<u64> = [0]
+    // Fails for want of room, and tells how many there are.
+    let _ = nightrust.gpu.Gpu.clusters(nightrust.gpu.at(l, 62), l, mut none, 0, mut n)
+    let m: Vec<u64> = Vec.filled(std.num.max(n, 1).to_u64(), 0)
+    let most = n
+    nightrust.gpu.ok(nightrust.gpu.Gpu.clusters(nightrust.gpu.at(l, 62), l, mut m, most, mut n))?
+    let glyphs: Vec<Glyph> = []
+    let x: f32 = 0.0
+    // The cluster being filled, how many UTF-16 units it still wants, and where it starts.
+    let i: u64 = 0
+    let left: u64 = 0
+    let from: u64 = 0
+    let to: u64 = 0
+    for ch in text.chars() {
+        let code: u32 = ch
+        if left == 0 {
+            if i >= n.to_u64() { break }
+            left = (m[i] >> 32) & 0xFFFF
+            from = to
+        }
+        to += nightrust.icons.size(code)
+        let units: u64 = if code < 0x10000 { 1 } else { 2 }
+        left = if left > units { left - units } else { 0 }
+        if left == 0 {
+            glyphs.push(Glyph { text: text[from..to].clone(), x: x })
+            x += std.f32.from_bits((m[i] & 0xFFFF_FFFF).to_u32()) / 100.0
+            i += 1
+        }
+    }
+    if nightrust.styles.joined(text) { glyphs = [Glyph { text: text.clone(), x: 0.0 }] }
+    Run { glyphs: glyphs, w: x }
+}
+
+// A white mask of one glyph (or the brightness of an emoji), blurred by `level` steps. The cache owns it.
+fn Painter.mask(mut p: Painter, text: str, size: u32, level: u32, icon: bool) -> u64 needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let key = MaskKey { text: text.clone(), size: size, level: level, icon: icon }
+    if p.masks.get_cloned(key) is .Some(b) { return b }
+    let s = size.to_f32()
+    let font = if icon { "Segoe UI Emoji".clone() } else { p.font.clone() }
+    let w: f32 = if icon { 1.4 } else { p.run(text).w }
+    let bw = std.f32.ceil((w + 2.0 * PAD) * s).to_u32()
+    let bh = std.f32.ceil((LINE_H + 2.0 * PAD) * s).to_u32()
+    let format = p.format(font, s, 700)?
+    let t = nightrust.web.wide(text)
+    let out = p.offscreen(bw, bh)?
+    let white = solid(p.aux)?
+    start(p.aux, out)
+    let options: u32 = if icon { 4 } else { 0 }
+    nightrust.gpu.Gpu.text(nightrust.gpu.at(p.aux, 27), p.aux, t, (t.len() - 1).to_u32(), format, rect(PAD * s, PAD * s, 10000.0, s * LINE_H), white, options, 0)
+    nightrust.gpu.release(white)
+    finish(p.aux)?
+    if icon {
+        // Brightness becomes opacity, so any emoji can be tinted with a single colour.
+        let v: Vec<f32> = [
+            0.0, 0.0, 0.0, 0.35, 0.0, 0.0, 0.0, 0.40, 0.0, 0.0, 0.0, 0.15,
+            0.0, 0.0, 0.0, 0.25, 1.0, 1.0, 1.0, 0.0
+        ]
+        out = p.through(out, COLOR_MATRIX, v, bw, bh)?
+    }
+    if level > 0 { out = p.through(out, BLUR, [level.to_f32() / BLUR_STEPS * BLUR_MAX * s], bw, bh)? }
+    p.masks.insert(move key, out)
+    out
+}
+
+// The picture after an effect whose first property is `v`; the old picture is released.
+fn Painter.through(p: Painter, src: u64, id: str, v: [f32], w: u32, h: u32) -> u64 needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    defer nightrust.gpu.release(src)
+    let fx = effect(p.aux, id, src)?
+    defer nightrust.gpu.release(fx)
+    set_floats(fx, 0, v)?
+    p.bake(w, h, fx)?
+}
+
+fn Painter.tint(p: Painter, c: nightrust.colour.Rgb, a: f32) needs { nightrust.gpu.Gpu } {
+    nightrust.gpu.Gpu.color(nightrust.gpu.at(p.brush, 8), p.brush, color(c, a))
+}
+fn Painter.stamp(p: Painter, mask: u64, brush: u64, to: nightrust.gpu.Rect) needs { nightrust.gpu.Gpu } {
+    let mode = nightrust.gpu.at(p.dc, 32)
+    nightrust.gpu.Gpu.number(mode, p.dc, 1)
+    nightrust.gpu.Gpu.mask(nightrust.gpu.at(p.dc, 91), p.dc, mask, brush, to, 0)
+    nightrust.gpu.Gpu.number(mode, p.dc, 0)
+}
+
+// Draws one glyph. (x, y) is the top-left of its line box before scaling; `scale` is about the
+// glyph centre; `blur` runs 0..1.
+pub fn Painter.glyph(mut p: Painter, text: str, icon: bool, x: f32, y: f32, size: f32, scale: f32, blur: f32, c: nightrust.colour.Rgb, a: f32) needs { nightrust.gpu.Gpu } {
+    if a < 0.004 || size < 2.0 || std.text.trim(text).len() == 0 { return }
+    // Rasterise near the final size, on a coarse grid so animated sizes reuse masks.
+    let px = std.f32.clamp(std.f32.round(size * scale / 4.0) * 4.0, 4.0, 400.0)
+    let level = std.f32.round(std.f32.clamp(blur, 0.0, 1.0) * BLUR_STEPS).to_u32()
+    let bmp = try { p.mask(text, px.to_u32(), level, icon)? } catch { nightrust.gpu.Broken { .. } => 0 }
+    if bmp == 0 { return }
+    let s = size_of(bmp)
+    let k = size * scale / px
+    let w = s.w.to_f32() * k
+    let h = s.h.to_f32() * k
+    let gw = w - 2.0 * PAD * size * scale
+    let cx = x + gw / scale / 2.0
+    let cy = y + size * LINE_H / 2.0
+    p.tint(c, a)
+    p.stamp(bmp, p.brush, rect(cx - w / 2.0, cy - h / 2.0, w, h))
+}
+
+// ---- shapes & plain text ---------------------------------------------------------------------
+
+fn Painter.paint(p: Painter, r: nightrust.gpu.Rect, radius: f32, brush: u64) needs { nightrust.gpu.Gpu } {
+    if radius > 0.0 {
+        nightrust.gpu.Gpu.fill_round(nightrust.gpu.at(p.dc, 19), p.dc, round(r, radius), brush)
+    } else {
+        nightrust.gpu.Gpu.fill(nightrust.gpu.at(p.dc, 17), p.dc, r, brush)
+    }
+}
+pub fn Painter.fill(p: Painter, r: nightrust.gpu.Rect, radius: f32, c: nightrust.colour.Rgb, a: f32) needs { nightrust.gpu.Gpu } {
+    p.tint(c, a)
+    p.paint(r, radius, p.brush)
+}
+pub fn Painter.stroke(p: Painter, r: nightrust.gpu.Rect, radius: f32, width: f32, c: nightrust.colour.Rgb, a: f32) needs { nightrust.gpu.Gpu } {
+    p.tint(c, a)
+    nightrust.gpu.Gpu.draw_round(nightrust.gpu.at(p.dc, 18), p.dc, round(r, radius), p.brush, width, 0)
+}
+pub fn Painter.circle(p: Painter, x: f32, y: f32, r: f32, c: nightrust.colour.Rgb, a: f32) needs { nightrust.gpu.Gpu } {
+    p.tint(c, a)
+    nightrust.gpu.Gpu.ellipse(nightrust.gpu.at(p.dc, 21), p.dc, nightrust.gpu.Ellipse { x: x, y: y, rx: r, ry: r }, p.brush)
+}
+pub fn Painter.line(p: Painter, a: Point, b: Point, width: f32, c: nightrust.colour.Rgb, alpha: f32) needs { nightrust.gpu.Gpu } {
+    p.tint(c, alpha)
+    nightrust.gpu.Gpu.line(nightrust.gpu.at(p.dc, 15), p.dc, spot(a), spot(b), p.brush, width, 0)
+}
+
+pub fn Painter.text_width(mut p: Painter, text: str, font: str, size: f32, weight: u32) -> f32 needs { nightrust.gpu.Gpu } {
+    let key = WidthKey { text: text.clone(), font: font.clone(), size: std.f32.to_bits(size), weight: weight }
+    if p.widths.get_cloned(key) is .Some(w) { return w }
+    let w = try { p.measure(text, font, size, weight)? } catch { nightrust.gpu.Broken { .. } => 0.0 }
+    if p.widths.len() > 2000 { p.widths.clear() }
+    p.widths.insert(move key, w)
+    w
+}
+fn Painter.measure(mut p: Painter, text: str, font: str, size: f32, weight: u32) -> f32 needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let l = p.layout(text, font, size, weight)?
+    defer nightrust.gpu.release(l)
+    let m = nightrust.gpu.Metrics { left: 0.0, top: 0.0, width: 0.0, whole: 0.0, height: 0.0, layout_w: 0.0, layout_h: 0.0, depth: 0, lines: 0 }
+    nightrust.gpu.ok(nightrust.gpu.Gpu.metrics(nightrust.gpu.at(l, 60), l, mut m))?
+    m.whole
+}
+
+// Whether anything between these heights can be seen, with some room for things that grow.
+pub fn Painter.in_view(p: Painter, top: f32, bottom: f32) -> bool {
+    bottom > -24.0 && top < p.bottom + 24.0
+}
+
+// Unanimated text. `x` is the left, centre or right according to `align`; `y` the top.
+pub fn Painter.text(mut p: Painter, s: str, font: str, x: f32, y: f32, size: f32, weight: u32, align: Align, c: nightrust.colour.Rgb, a: f32) needs { nightrust.gpu.Gpu } {
+    let w: f32 = if align == .Left { 0.0 } else { p.text_width(s, font, size, weight) }
+    let x = match align {
+        .Left => x
+        .Center => x - w / 2.0
+        .Right => x - w
+    }
+    let f = try { p.format(font, size, weight)? } catch { nightrust.gpu.Broken { .. } => 0 }
+    if f == 0 { return }
+    let t = nightrust.web.wide(s)
+    p.tint(c, a)
+    nightrust.gpu.Gpu.text(nightrust.gpu.at(p.dc, 27), p.dc, t, (t.len() - 1).to_u32(), f, rect(x, y, 100000.0, size * LINE_H), p.brush, 0, 0)
+}
+
+pub fn Painter.draw_bitmap(p: Painter, b: u64, to: nightrust.gpu.Rect, a: f32) needs { nightrust.gpu.Gpu } {
+    nightrust.gpu.Gpu.picture(nightrust.gpu.at(p.dc, 85), p.dc, b, to, a, 5, 0, 0)
+}
+
+// A picture with rounded corners.
+pub fn Painter.draw_rounded(p: Painter, b: u64, to: nightrust.gpu.Rect, radius: f32, a: f32) needs { nightrust.gpu.Gpu } {
+    let s = size_of(b)
+    let m = nightrust.gpu.Matrix {
+        a: (to.right - to.left) / s.w.to_f32(), b: 0.0, c: 0.0, d: (to.bottom - to.top) / s.h.to_f32(), x: to.left, y: to.top
+    }
+    let brush: u64 = 0
+    let modes = nightrust.gpu.Modes { x: 0, y: 0, between: 5 }
+    let place = nightrust.gpu.Place { opacity: std.f32.clamp(a, 0.0, 1.0), m: m }
+    if nightrust.gpu.Gpu.bitmap_brush(nightrust.gpu.at(p.dc, 66), p.dc, b, modes, place, mut brush) < 0 {
+        p.draw_bitmap(b, to, a)
+        return
+    }
+    p.paint(to, radius, brush)
+    nightrust.gpu.release(brush)
+}
+
+fn same() -> nightrust.gpu.Matrix { nightrust.gpu.Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, x: 0.0, y: 0.0 } }
+
+pub fn Painter.transform(p: Painter, m: nightrust.gpu.Matrix) needs { nightrust.gpu.Gpu } {
+    nightrust.gpu.Gpu.matrix(nightrust.gpu.at(p.dc, 30), p.dc, m)
+}
+// Scales what follows about a point, until `reset`.
+pub fn Painter.grow(p: Painter, x: f32, y: f32, s: f32) needs { nightrust.gpu.Gpu } {
+    p.transform(nightrust.gpu.Matrix { a: s, b: 0.0, c: 0.0, d: s, x: x * (1.0 - s), y: y * (1.0 - s) })
+}
+pub fn Painter.reset(p: Painter) needs { nightrust.gpu.Gpu } { p.transform(same()) }
+pub fn Painter.clip(p: Painter, r: nightrust.gpu.Rect) needs { nightrust.gpu.Gpu } {
+    nightrust.gpu.Gpu.clip(nightrust.gpu.at(p.dc, 45), p.dc, r, 1)
+}
+pub fn Painter.unclip(p: Painter) needs { nightrust.gpu.Gpu } { nightrust.gpu.Gpu.run(nightrust.gpu.at(p.dc, 46), p.dc) }
+
+// Everything up to `unfade` is seen as one picture of this opacity.
+pub fn Painter.fade(p: Painter, a: f32) needs { nightrust.gpu.Gpu } {
+    // Exactly the largest number: Direct2D reads that as no edge at all.
+    let far = std.f32.from_bits(0x7f7fffff)
+    let l = nightrust.gpu.Layer {
+        area: nightrust.gpu.Rect { left: -far, top: -far, right: far, bottom: far }
+        mask: 0, mode: 0, m: same(), opacity: std.f32.clamp(a, 0.0, 1.0), brush: 0, options: 0
+    }
+    nightrust.gpu.Gpu.layer(nightrust.gpu.at(p.dc, 86), p.dc, l, 0)
+}
+pub fn Painter.unfade(p: Painter) needs { nightrust.gpu.Gpu } { nightrust.gpu.Gpu.run(nightrust.gpu.at(p.dc, 41), p.dc) }
+
+// A brush running from `a` to `b`, or 0. Whoever asks for it releases it.
+fn Painter.gradient(p: Painter, a: Point, b: Point, stops: [Stop]) -> u64 needs { nightrust.gpu.Gpu } {
+    let flat: Vec<f32> = []
+    for s in stops {
+        let c = color(s.c, s.a)
+        for v in [s.at, c.r, c.g, c.b, c.a] { flat.push(v) }
+    }
+    let list: u64 = 0
+    if nightrust.gpu.Gpu.stops(nightrust.gpu.at(p.dc, 9), p.dc, flat, stops.len().to_u32(), 0, 0, mut list) < 0 { return 0 }
+    let out: u64 = 0
+    let line = nightrust.gpu.Rect { left: a.x, top: a.y, right: b.x, bottom: b.y }
+    let r = nightrust.gpu.Gpu.gradient(nightrust.gpu.at(p.dc, 10), p.dc, line, 0, list, mut out)
+    nightrust.gpu.release(list)
+    if r < 0 { 0 } else { out }
+}
+
+pub fn Painter.fill_gradient(p: Painter, r: nightrust.gpu.Rect, a: Point, b: Point, stops: [Stop]) needs { nightrust.gpu.Gpu } {
+    p.round_gradient(r, 0.0, a, b, stops)
+}
+fn Painter.round_gradient(p: Painter, r: nightrust.gpu.Rect, radius: f32, a: Point, b: Point, stops: [Stop]) needs { nightrust.gpu.Gpu } {
+    let g = p.gradient(a, b, stops)
+    if g == 0 { return }
+    p.paint(r, radius, g)
+    nightrust.gpu.release(g)
+}
+
+// The light across an edge of the screen, four pixels wide.
+fn fall(core: f32, reach: f32) -> Vec<u8> {
+    let px: Vec<u8> = []
+    for y in 0..std.f32.ceil(core + reach).to_u64() {
+        let d = std.f32.max(y.to_f32() + 0.5 - core, 0.0) / reach
+        let v: f32 = if d == 0.0 { 1.0 } else { 0.62 * std.f32.exp(-d * 5.0) * (1.0 - d) }
+        for _i in 0..16 { px.push((v * 255.0).to_u8()) }
+    }
+    px
+}
+
+// One glowing screen edge of length `len`, drawn along +x with the glow falling towards +y.
+// `stops` colour it lengthwise. Position it with `transform`.
+pub fn Painter.glow_edge(mut p: Painter, len: f32, core: f32, reach: f32, stops: [Stop]) needs { nightrust.gpu.Gpu } {
+    let key = EdgeKey { core: std.f32.max(core, 0.5).to_u32(), reach: std.f32.max(reach, 4.0).to_u32() }
+    let mask = p.edges.get_cloned(key) ?? 0
+    if mask == 0 {
+        let px = fall(key.core.to_f32(), key.reach.to_f32())
+        mask = try { p.image(4, (px.len() / 16).to_u32(), px)? } catch { nightrust.gpu.Broken { .. } => 0 }
+        if mask == 0 { return }
+        // Moving a slider asks for many sizes.
+        if p.edges.len() >= 8 {
+            drop_all(p.edges.values())
+            p.edges.clear()
+        }
+        p.edges.insert(move key, mask)
+    }
+    let brush = p.gradient(point(0.0, 0.0), point(len, 0.0), stops)
+    if brush == 0 { return }
+    p.stamp(mask, brush, rect(0.0, 0.0, len, size_of(mask).h.to_f32()))
+    nightrust.gpu.release(brush)
+}
+
+// Frees the memory this device keeps for later, called when everything is hidden.
+pub fn Painter.trim(mut p: Painter) needs { nightrust.gpu.Gpu } {
+    p.drop_masks()
+    p.clear_glass()
+    nightrust.gpu.Gpu.number(nightrust.gpu.at(p.device, 8), p.device, 0)
+}

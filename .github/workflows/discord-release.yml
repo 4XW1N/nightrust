@@ -22,7 +22,7 @@ jobs:
       - name: Post to Discord
         shell: python
         env:
-          APP_NAME: "NightRust"
+          APP_NAME: "Nightline"
           EMBED_COLOR: "9B59B6"
           PING_EVERYONE: "true" # change to "false" to stop the @everyone ping
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
@@ -96,6 +96,10 @@ jobs:
 
           assets = [a for a in release["assets"]
                     if a["state"] == "uploaded" and not a["name"].lower().endswith(SKIP)]
+          # The copy under the old name is only there for updates from NightRust 3.3.1 and older.
+          names = {a["name"] for a in assets}
+          assets = [a for a in assets if not (a["name"].startswith("nightrust-setup-")
+                    and a["name"].replace("nightrust-", "nightline-", 1) in names)]
           order = [p for p, _ in PLATFORMS] + ["Other"]
           assets.sort(key=lambda a: order.index(platform(a["name"])))
 

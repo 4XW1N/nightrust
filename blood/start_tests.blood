@@ -1,0 +1,30 @@
+namespace nightrust.start
+
+test "arguments" {
+    assert wish([]) == .Run { hidden: false } && wish(["--background"]) == .Run { hidden: true }
+    assert wish(["--now"]) == .Now { seconds: 10 } && wish(["--now", "3"]) == .Now { seconds: 3 } && wish(["--now", "x"]) == .Now { seconds: 10 }
+    assert wish(["--shot", "a", "b"]) == .Shot { args: ["a", "b"] } && wish(["x", "--shot"]) == .Run { hidden: false }
+}
+
+test "only one at a time, and it is woken" {
+    provide { std.Unsafe, Single, nightrust.window.Win, nightrust.handler.Back } {
+        // Names of its own, so a NightRust that is open hears nothing.
+        let .Some(first) = claim("Local\\nightrust-test-single") else { assert false; return }
+        assert claim("Local\\nightrust-test-single") is .None
+        let _ = Single.close(first)
+        let .Some(again) = claim("Local\\nightrust-test-single") else { assert false; return }
+        let _ = Single.close(again)
+        assert !wake("nightrust test nobody")
+        nightrust.window.register(0)
+        let d = nightrust.window.desk()
+        let w = nightrust.window.create("nightrust", "nightrust test overlay", 0x80, nightrust.window.POPUP, 0, nightrust.window.Rect {})
+        d.adopt(w, .Overlay)
+        assert wake("nightrust test overlay")
+        let m = nightrust.window.Message {}
+        while nightrust.window.Win.peek(mut m, w, 0, 0, 1) != 0 { let _ = nightrust.window.Win.dispatch(m) }
+        assert d.next() == .Some(nightrust.window.Event.Command { id: nightrust.window.COMMAND_OPEN })
+        let _ = nightrust.window.Win.destroy(w)
+        d.close()
+        let _ = animations()
+    }
+}

@@ -112,7 +112,8 @@ fn has_shortcut() -> bool {
         let Ok(p) = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None) else { return false };
         let s = p.to_string().unwrap_or_default();
         windows::Win32::System::Com::CoTaskMemFree(Some(p.0.cast()));
-        std::path::Path::new(&s).join("nightrust.lnk").exists()
+        // The shortcut was called NightRust before the app became Nightline.
+        ["Nightline.lnk", "nightrust.lnk"].iter().any(|n| std::path::Path::new(&s).join(n).exists())
     }
 }
 
@@ -129,7 +130,7 @@ fn pick_folder(owner: HWND, from: &Path) -> mpsc::Receiver<Option<PathBuf>> {
                 CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
                 let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
                 d.SetOptions(d.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
-                d.SetTitle(w!("Choose where to install NightRust"))?;
+                d.SetTitle(w!("Choose where to install Nightline"))?;
                 d.SetOkButtonLabel(w!("Install here"))?;
                 if let Some(f) = &from {
                     let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(f.as_ptr()), None)?;
@@ -176,7 +177,7 @@ fn window(preview: bool) -> Result<(), Box<dyn Error>> {
 
         let mut painter = Painter::new()?;
         let moon = Moon::new(&painter)?;
-        let title = if preview { w!("NightRust setup (preview)") } else { w!("NightRust setup") };
+        let title = if preview { w!("Nightline setup (preview)") } else { w!("Nightline setup") };
         let (x, y) = (r.left + (rw as i32 - pw) / 2, r.top + (rh as i32 - ph) / 2);
         let style = WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX;
         let hwnd = CreateWindowExW(WS_EX_APPWINDOW, class, title, style, x, y, pw, ph, None, None, Some(module), None)?;
@@ -345,7 +346,7 @@ fn main() {
     if let Err(e) = window(preview) {
         if BUSY.get() || preview {
             let text = wide(&format!("The setup animation stopped: {e}"));
-            unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("NightRust setup"), MB_ICONINFORMATION) };
+            unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Nightline setup"), MB_ICONINFORMATION) };
         } else {
             // No usable graphics: the ordinary installer still works.
             std::process::exit(install::plain(&[]));

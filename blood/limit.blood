@@ -1,0 +1,156 @@
+// Keeps NightRust and the web view's processes together below the memory limit chosen in the setup.
+//
+// A job object only tells which processes are ours. Its own memory limit is not used: that one counts
+// promised memory and makes the web view crash. Instead every process gets a hard ceiling on the memory
+// it may hold, and Windows moves the rest to disk.
+namespace nightrust.limit
+
+pub const MB: u64 = 1048576
+// Left free for a process that starts between two looks.
+const SPARE: u64 = 20971520
+// No process is pushed below this, or it could hardly run.
+const LEAST: u64 = 8388608
+
+pub shareable extern service Processes {
+    fn job(security: u64, name: u64) -> u64 = "CreateJobObjectW"
+    fn assign(job: u64, process: u64) -> i32 = "AssignProcessToJobObject"
+    fn ask_job(job: u64, what: i32, @ptr mut into: [u64], size: u32, needed: u64) -> i32 = "QueryInformationJobObject"
+    fn me() -> u64 = "GetCurrentProcess"
+    fn my_id() -> u32 = "GetCurrentProcessId"
+    fn open(rights: u32, inherit: i32, id: u32) -> u64 = "OpenProcess"
+    fn close(at: u64) -> i32 = "CloseHandle"
+    fn image(at: u64, kind: u32, @ptr mut into: [u16], mut len: u32) -> i32 = "QueryFullProcessImageNameW"
+    fn memory(at: u64, @ptr mut into: [u64], size: u32) -> i32 = "K32GetProcessMemoryInfo"
+    fn set_size(at: u64, least: u64, most: u64, flags: u32) -> i32 = "SetProcessWorkingSetSizeEx"
+}
+
+fn less(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+fn more(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+fn minus(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+// The ceiling of each process, from what each holds now. Together they never exceed `limit`,
+// unless there are so many processes that LEAST alone does.
+pub fn shares(held: Vec<u64>, limit: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if held.len() == 0 { return out }
+    let room = minus(limit, SPARE)
+    let total: u64 = 0
+    for h in held { total += h }
+    if total <= room {
+        let extra = (room - total) / held.len()
+        for h in held { out.push(more(h + extra, LEAST)) }
+        return out
+    }
+    // Too much: one common height is cut off, so that only the biggest give something up.
+    let low: u64 = 0
+    let high = room
+    while low < high {
+        let mid = (low + high + 1) / 2
+        let sum: u64 = 0
+        for h in held { sum += less(h, mid) }
+        if sum <= room { low = mid } else { high = mid - 1 }
+    }
+    for h in held { out.push(more(less(h, low), LEAST)) }
+    out
+}
+
+@derive(Copy)
+pub struct Held { pub own: u64, pub whole: u64 }
+
+fn open(id: u32) -> u64 needs { Processes } { Processes.open(0x1100, 0, id) }
+
+// Links open in the user's own browser, which must be left alone.
+fn ours(at: u64, id: u32) -> bool needs { Processes } {
+    if id == Processes.my_id() { return true }
+    let name: Vec<u16> = []
+    for _i in 0..1024 { name.push(0) }
+    let len: u32 = 1024
+    if Processes.image(at, 0, mut name, mut len) == 0 { return false }
+    let raw: Vec<u8> = []
+    for i in 0..len.to_u64() { raw.push(if name[i] < 128 { name[i].to_u8() } else { 63 }) }
+    let text = raw.into_str_lossy()
+    std.text.lower(text).ends_with("\\msedgewebview2.exe")
+}
+
+// Bytes held in memory by this process alone, and all it holds with what it shares.
+fn held(at: u64) -> Option<Held> needs { Processes } {
+    let c: Vec<u64> = [96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if Processes.memory(at, mut c, 96) != 0 { return .Some(Held { own: c[10], whole: c[2] }) }
+    // Older Windows 10 does not know the number we want.
+    c[0] = 80
+    if Processes.memory(at, mut c, 80) == 0 { return .None }
+    .Some(Held { own: less(c[9], c[2]), whole: c[2] })
+}
+
+fn cap(at: u64, most: u64) needs { Processes } {
+    // A hard ceiling and a soft floor.
+    let _ = Processes.set_size(at, less(MB, most / 2), most, 6)
+}
+
+fn members(job: u64) -> Vec<u32> needs { Processes } {
+    let out: Vec<u32> = []
+    // Two counts, then the ids.
+    let list: Vec<u64> = []
+    for _i in 0..257 { list.push(0) }
+    if Processes.ask_job(job, 3, mut list, 2056, 0) == 0 { return out }
+    let count = less(list[0] >> 32, 256)
+    for i in 1..count + 1 { out.push(list[i].to_u32()) }
+    out
+}
+
+// One look at all processes. Gives the bytes they hold together.
+pub fn look(job: u64, limit: u64) -> u64 needs { Processes } {
+    let open_ones: Vec<u64> = []
+    let own: Vec<u64> = []
+    let shared: Vec<u64> = []
+    for id in members(job) {
+        let p = open(id)
+        if p == 0 { continue }
+        if ours(p, id) {
+            if held(p) is .Some(h) {
+                open_ones.push(p)
+                own.push(h.own)
+                shared.push(minus(h.whole, h.own))
+                continue
+            }
+        }
+        let _ = Processes.close(p)
+    }
+    let most = shares(own, limit)
+    let total: u64 = 0
+    for i in 0..own.len() {
+        // The ceiling counts shared pages too, the limit does not.
+        cap(open_ones[i], most[i] + shared[i])
+        let _ = Processes.close(open_ones[i])
+        total += own[i]
+    }
+    total
+}
+
+// Every process started from now on belongs to the group by itself. 0 when Windows refuses.
+pub fn begin() -> u64 needs { Processes } {
+    let job = Processes.job(0, 0)
+    if job == 0 { return 0 }
+    if Processes.assign(job, Processes.me()) == 0 {
+        let _ = Processes.close(job)
+        return 0
+    }
+    job
+}
+
+// How long to wait before the next look. Far below the limit there is no hurry.
+pub fn pause(total: u64, limit: u64) -> std.time.Duration {
+    std.time.millis(if total > limit / 4 { 100 } else { 250 })
+}
+
+// Keeps looking until `stop` is raised, then lets go of the group `begin` made. The app calls `begin` before
+// the web view starts, so that its processes belong to the group, and this on a task of its own.
+pub fn watch(job: u64, limit_mb: u64, stop: std.sync.WaitFlag) needs { Processes, std.sys.Clock } {
+    if job == 0 { return }
+    let limit = limit_mb * MB
+    loop {
+        let wait = pause(look(job, limit), limit)
+        if stop.wait_timeout(wait.ns.to_u64()) { break }
+    }
+    let _ = Processes.close(job)
+}

@@ -1,0 +1,223 @@
+/// `nightrust --shot <what> <seconds> <out.bmp> [lyricsfile.json [style]]`: draws one frame without
+/// opening a window. `what` is a style's name, `night`, `desktop`, `reveal`, `player:<image>`, `panel` or
+/// `library:<items.json>`, whose songs and lists are shown as a search with the first song playing;
+/// `library:<items.json>#<pixels>` scrolls down first. NIGHTRUST_MENU opens a song's menu there.
+/// NIGHTRUST_SPOTIFY chooses Spotify. NIGHTRUST_DESIGN and NIGHTRUST_EDGE choose the look and the edge light by name.
+namespace nightrust.shot
+
+@derive(Show) pub struct Wrong { pub why: str }
+
+// What a lyrics file holds; the rest of it is skipped.
+@derive(std.Json)
+struct Words {
+    lyricsfile: Option<str> = .None
+    @std.Json(rename: "syncedLyrics") synced: Option<str> = .None
+}
+
+struct Path { file: str, scroll: f32 }
+
+// The same letters, big or small.
+fn same(a: str, b: str) -> bool {
+    let x = std.bytes.of_str(a)
+    let y = std.bytes.of_str(b)
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() { if small(x[i]) != small(y[i]) { return false } }
+    true
+}
+fn small(c: u8) -> u8 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+fn style_of(name: str) -> Option<nightrust.config.Style> {
+    let all: Vec<nightrust.config.Style> = [.Butter, .Silk, .Fisheye, .Wall, .Constellation, .Code]
+    for s in all { if same(s.name(), name) { return .Some(s) } }
+    .None
+}
+fn design_of(name: str) -> Option<nightrust.config.Design> {
+    let all: Vec<nightrust.config.Design> = [.Glass, .Expressive, .Legacy]
+    for d in all { if same(d.name(), name) { return .Some(d) } }
+    .None
+}
+fn edge_of(name: str) -> Option<nightrust.config.Edge> {
+    let all: Vec<nightrust.config.Edge> = [.Chase, .Breathe, .Comet, .Waves, .Sparkle, .Cross]
+    for e in all { if same(e.name(), name) { return .Some(e) } }
+    .None
+}
+
+fn after(s: str, start: str) -> Option<str> {
+    if s.starts_with(start) { .Some(s[start.len()..s.len()].clone()) } else { .None }
+}
+
+// `list.json#300` is that file, 300 pixels down. A `#` without a number after it belongs to the name.
+fn scrolled(s: str) -> Path {
+    let b = std.bytes.of_str(s)
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == 35 {
+            let n: Option<f32> = try { .Some(std.num.parse_f32(s[i + 1..s.len()])?) } catch { std.Malformed { .. } => .None }
+            return if n is .Some(n) { Path { file: s[0..i].clone(), scroll: n } } else { Path { file: s.clone(), scroll: 0.0 } }
+        }
+    }
+    Path { file: s.clone(), scroll: 0.0 }
+}
+
+fn read_text(path: str) -> str needs { std.sys.Fs } fails { Wrong } {
+    try { std.sys.Fs.read_text(path)? } catch { _ => { fail Wrong { why: "$path could not be read" } } }
+}
+
+fn song_in(path: str) -> nightrust.lyrics.Song needs { std.sys.Fs, nightrust.segment.Icu } fails { Wrong } {
+    let text = read_text(path)?
+    let w = try { std.json.decode<Words>(text)? } catch { std.json.Bad { .. } => { fail Wrong { why: "$path is not JSON" } } }
+    if w.lyricsfile is .Some(s) { if nightrust.lyrics.from_lyricsfile(s) is .Some(song) { return song } }
+    if w.synced is .Some(s) { if nightrust.lyrics.from_lrc(s) is .Some(song) { return song } }
+    fail Wrong { why: "no lyrics in file" }
+}
+
+fn word(mut out: Vec<u8>, v: u32) { for i in 0..4 { out.push((v >> (i * 8).to_u32()).to_u8()) } }
+
+// The bitmap file around pixels of 32 bits.
+fn bitmap(w: u32, h: u32, px: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [66, 77]
+    // Size, nothing, start of the pixels, header size, width, height (negative: rows run top to bottom), one plane of 32 bits.
+    for v in [px.len().to_u32() + 54, 0u32, 54, 40, w, 0xFFFF_FFFF - h + 1, 2097153, 0, 0, 0, 0, 0, 0] { word(mut out, v) }
+    out.append_cloned(px)
+    out
+}
+
+/// The arguments after `--shot`. Draws the picture and writes the file.
+pub fn run(args: Vec<str>) needs { nightrust.gpu.Gpu, nightrust.segment.Icu, nightrust.scene.Local, nightrust.media.Pictures, nightrust.web.WinHttp, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { Wrong } {
+    if args.len() < 3 { fail Wrong { why: "usage: --shot <what> <seconds> <out.bmp> [lyrics]" } }
+    let t = try { std.num.parse_f32(args[1])? } catch { std.Malformed { .. } => { fail Wrong { why: "${args[1]} is not a number of seconds" } } }
+    let song = if args.len() > 3 { song_in(args[3])? } else {
+        nightrust.lyrics.demo() ?? { fail Wrong { why: "no demo song" } }
+    }
+    let style: Option<nightrust.config.Style> = if args.len() > 4 { style_of(args[4]) } else { .None }
+    let file = try { picture(args[0], t, song, style)? } catch {
+        nightrust.gpu.Broken { code } => { fail Wrong { why: "Windows could not draw it (code $code)" } }
+        Wrong { why } => { fail Wrong { why: why } }
+    }
+    try { std.sys.Fs.write(args[2], file)? } catch { std.sys.IoError { .. } => { fail Wrong { why: "${args[2]} could not be written" } } }
+}
+
+fn picture(what: str, t: f32, song: nightrust.lyrics.Song, style: Option<nightrust.config.Style>) -> Vec<u8> needs { nightrust.gpu.Gpu, nightrust.segment.Icu, nightrust.scene.Local, nightrust.media.Pictures, nightrust.web.WinHttp, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { Wrong, nightrust.gpu.Broken } {
+    let cfg = nightrust.config.Config {}
+    if (std.sys.Env.var("NIGHTRUST_SPOTIFY") ?? "").len() > 0 {
+        cfg.service = .Spotify
+        cfg.spotify_built_in = true
+    }
+    if design_of(std.sys.Env.var("NIGHTRUST_DESIGN") ?? "") is .Some(d) { cfg.design = d }
+    if edge_of(std.sys.Env.var("NIGHTRUST_EDGE") ?? "") is .Some(e) { cfg.edge = e }
+    let pal = nightrust.look.blood()
+    let k: f32 = 1.5
+    let library = after(what, "library:")
+    let w: f32 = if what == "panel" { nightrust.panel.width() * k } else if library.is_some() { 1200.0 * k } else { 1920.0 }
+    let h: f32 = if what == "panel" { 1720.0 * k } else if library.is_some() { 760.0 * k } else { 1080.0 }
+    let p = nightrust.painter.painter()?
+    let target = p.offscreen(w.to_u32(), h.to_u32())?
+    let all = nightrust.painter.rect(0.0, 0.0, w, h)
+    let night = nightrust.styles.View { cx: w / 2.0, cy: h * nightrust.scene.night_lyrics(), w: w, h: h * 0.8, size: h * 0.085, alpha: 1.0, icons: true, shadow: false }
+    if after(what, "player:") is .Some(path) {
+        let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { fail Wrong { why: "$path could not be read" } } }
+        let c = nightrust.media.decode(bytes)?
+        let sharp = p.image(c.w, c.h, c.bgra)?
+        let soft = p.blurred(sharp, std.num.min(c.w, c.h).to_f32() * 0.035)?
+        let pal = nightrust.colour.from_cover(c.bgra)
+        let now = nightrust.scene.Controls { playing: true, modes: .Some(nightrust.scene.Modes { shuffle: true, again: .One }), at: 83.0, length: 214.0, seeks: true, held: true }
+        p.begin(target)
+        nightrust.scene.player(mut p, w, h, .Some(nightrust.scene.CoverArt { sharp: sharp, soft: soft }), "Title", "Artist", now, nightrust.painter.point(0.0, 0.0), 1.0, nightrust.look.of(cfg.design, pal), 1.0)
+        nightrust.scene.glow(mut p, w, h, t, 0.7, cfg.thickness, cfg.glow, cfg.edge, pal, 1.0)
+        p.clip(nightrust.painter.rect(0.0, 0.0, w, h * nightrust.scene.player_lyrics_end()))
+        nightrust.styles.draw(style ?? cfg.style, mut p, song, t, nightrust.scene.player_view(w, h, 1.0, true, 1.0), pal)
+        p.unclip()
+        p.end()?
+        nightrust.gpu.release(sharp)
+        nightrust.gpu.release(soft)
+    } else if library is .Some(path) {
+        browse(mut p, target, w / k, h / k, k, t, pal, cfg.design, scrolled(path), song)?
+    } else if what == "panel" {
+        p.begin(target)
+        let info = nightrust.ui.Info { title: "", artist: "", status: .Idle, song: song, t: t, displays: 1, autostart: false, update: .Unknown }
+        let panel = nightrust.panel.Panel {}
+        let _ = panel.draw(mut p, k, h / k, 0.0, mut cfg, pal, info)
+        p.end()?
+    } else {
+        let named = style_of(what)
+        if !(what == "night" || what == "desktop" || what == "reveal" || named.is_some()) { fail Wrong { why: "unknown style" } }
+        p.begin(target)
+        if what == "night" {
+            nightrust.scene.night(mut p, w, h, 1.0, 0.8)
+            nightrust.scene.glow(mut p, w, h, t, 0.7, cfg.thickness, cfg.glow, cfg.edge, pal, 1.0)
+            nightrust.styles.draw(cfg.style, mut p, song, t, night, pal)
+        } else if what == "desktop" {
+            p.fill(all, 0.0, nightrust.colour.rgb(0.93, 0.94, 0.95), 1.0)
+            nightrust.scene.glow(mut p, w, h, t, 0.7, cfg.thickness, cfg.glow, cfg.edge, pal, 1.0)
+            let size = h * 0.058
+            let low = nightrust.styles.View { cx: w / 2.0, cy: h * cfg.position, w: w, h: size * 7.0, size: size, alpha: 1.0, icons: true, shadow: true }
+            nightrust.styles.draw(cfg.style, mut p, song, t, low, pal)
+        } else if what == "reveal" {
+            p.fill(all, 0.0, nightrust.look.of(cfg.design, pal).raised, 1.0)
+            nightrust.scene.reveal(mut p, w, h, 1.0, t)
+        } else {
+            p.fill(all, 0.0, nightrust.colour.black(), 1.0)
+            nightrust.styles.draw(named ?? .Butter, mut p, song, t, night, pal)
+        }
+        p.end()?
+    }
+    let px = p.read(target)?
+    nightrust.gpu.release(target)
+    p.close()
+    bitmap(w.to_u32(), h.to_u32(), px)
+}
+
+// The pointer rests on the second song, so the picture shows that too.
+fn browse(mut p: nightrust.painter.Painter, target: u64, w: f32, h: f32, k: f32, t: f32, pal: nightrust.colour.Palette, design: nightrust.config.Design, path: Path, song: nightrust.lyrics.Song) needs { nightrust.gpu.Gpu, nightrust.segment.Icu, nightrust.scene.Local, nightrust.media.Pictures, nightrust.web.WinHttp, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { Wrong, nightrust.gpu.Broken } {
+    let text = read_text(path.file)?
+    let shelves = try { std.json.decode<Vec<nightrust.music.Shelf>>(text)? } catch { std.json.Bad { .. } => { fail Wrong { why: "${path.file} is not a list of shelves" } } }
+    if shelves.len() == 0 || shelves[0].items.len() == 0 { fail Wrong { why: "no songs in file" } }
+    let first = shelves[0].items[0].clone()
+    let m = nightrust.music.player(.YouTubeMusic, 0.7, 1, 0.0)
+    m.ready = true
+    m.playing = true
+    m.play_list(shelves[0].items.clone(), 0)
+    m.receive("{\"type\":\"state\",\"state\":1,\"id\":${std.json.encode(first.id)},\"at\":${std.json.encode(t)},\"length\":${std.json.encode(first.duration)}}")
+    m.note = ""
+    let top = m.top()
+    m.pages[top].kind = .Search { words: "night" }
+    m.pages[top].load = .Done
+    m.pages[top].shelves = shelves
+    let l = nightrust.library.Library {}
+    l.design = design
+    l.sung = nightrust.library.sung(song.lines)
+    l.input.x = 400.0
+    l.input.y = 184.0
+    let covers = nightrust.library.covers()
+    let failed: i32 = 0
+    scope {
+        let a = fork { covers.work() }
+        let b = fork { covers.work() }
+        failed = try { frames(mut p, target, w, h, k, pal, mut l, mut m, covers, path.scroll)?; 0 } catch { nightrust.gpu.Broken { code } => code }
+        covers.stop()
+        a.join()
+        b.join()
+    }
+    covers.free()
+    if failed != 0 { fail nightrust.gpu.Broken { code: failed } }
+}
+
+// Covers arrive while drawing.
+fn frames(mut p: nightrust.painter.Painter, target: u64, w: f32, h: f32, k: f32, pal: nightrust.colour.Palette, mut l: nightrust.library.Library, mut m: nightrust.music.Player, covers: nightrust.library.Covers, scroll: f32) needs { nightrust.gpu.Gpu, std.sys.Env, std.sys.Clock } fails { nightrust.gpu.Broken } {
+    let thumbs = nightrust.library.thumbs()
+    let menu = std.sys.Env.var("NIGHTRUST_MENU").is_some()
+    for n in 0..40 {
+        l.input.menu = n == 25 && menu
+        // The first drawing does not know the page's length yet and would undo this.
+        let top = m.top()
+        m.pages[top].scroll = scroll
+        let _ = thumbs.arrive(p, covers)
+        p.begin(target)
+        let _ = l.draw(mut p, k, w, h, if n == 0 { 0.0 } else { 0.1 }, pal, mut m, mut thumbs, false)
+        thumbs.order(covers)
+        p.end()?
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    thumbs.clear()
+}

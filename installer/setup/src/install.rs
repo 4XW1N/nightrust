@@ -178,7 +178,7 @@ fn run(desktop: bool, folder: &Path, memory: u32, work: &Mutex<Work>) -> Result<
     };
     if code == 0 {
         // The old copy is closed by now, so it cannot write over this.
-        return save_memory(memory).map_err(|e| ["NightRust is installed, but the memory limit was not saved:".into(), e.to_string()]);
+        return save_memory(memory).map_err(|e| ["Nightline is installed, but the memory limit was not saved:".into(), e.to_string()]);
     }
     u.keep = true;
     Err([format!("The installer stopped with code {code}. Details are in:"), log.display().to_string()])

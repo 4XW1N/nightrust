@@ -1,0 +1,236 @@
+// Finds newer releases on GitHub and installs one when asked to.
+// `check` and `install` wait for the network, so the app calls them away from its window.
+namespace nightrust.update
+
+pub fn version() -> str { "3.3.1" }
+// Updates come from here and nowhere else.
+fn files() -> str { "https://github.com/4XW1N/nightrust/releases/download/" }
+// Far larger than any so far.
+fn most() -> u64 { 200 * 1024 * 1024 }
+// How the setup's name in a release starts and ends.
+fn name_start() -> str { "nightline-setup-" }
+fn name_end() -> str { ".exe" }
+// The start from before the app was called Nightline is accepted too.
+fn old_start() -> str { "nightrust-setup-" }
+fn our_setup(name: str) -> bool { name.starts_with(name_start()) || name.starts_with(old_start()) }
+
+pub shareable extern service System {
+    fn hash(kind: u64, secret: u64, secret_len: u32, @ptr from: [u8], len: u32, @ptr mut to: [u8], to_len: u32) -> i32 = "BCryptHash"
+    fn start(window: u64, @ptr verb: [u16], @ptr file: [u16], @ptr args: [u16], folder: u64, show: i32) -> u64 = "ShellExecuteW"
+}
+
+@derive(Eq, Show)
+pub struct Problem { pub why: str }
+
+@derive(Eq, Show)
+pub struct Release {
+    pub version: str
+    url: str
+    size: u64
+    sha256: str
+}
+
+@derive(Eq, Show)
+pub enum State {
+    Unknown
+    Checking
+    Current
+    Available { release: Release }
+    // Share downloaded, 0..1.
+    Downloading { share: f32 }
+    // The setup is running and NightRust has to make way for it.
+    Installing
+    Failed { why: str }
+}
+
+@derive(std.Json)
+struct Reply { tag_name: str, assets: Vec<Asset> }
+@derive(std.Json)
+struct Asset { name: str, browser_download_url: str, size: u64, digest: Option<str> = .None }
+
+// "v1.2" as one number that sorts like the version, or None when it isn't one.
+fn number(s: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(s)
+    let b = bytes.view_of()
+    let i: u64 = 0
+    while i < b.len() && b[i] == 118 { i += 1 }
+    let parts: u64 = 1
+    let digits: u64 = 0
+    let now: u64 = 0
+    let all: u64 = 0
+    while i < b.len() {
+        if b[i] == 46 {
+            if digits == 0 || parts == 3 { return .None }
+            all = all * 1_000_000 + now
+            now = 0
+            digits = 0
+            parts += 1
+        } else {
+            if b[i] < 48 || b[i] > 57 || digits == 6 { return .None }
+            now = now * 10 + (b[i] - 48).to_u64()
+            digits += 1
+        }
+        i += 1
+    }
+    if digits == 0 { return .None }
+    all = all * 1_000_000 + now
+    while parts < 3 {
+        all = all * 1_000_000
+        parts += 1
+    }
+    .Some(all)
+}
+
+// The release in GitHub's answer, if it is newer than `current` and safe to install.
+fn newer(json: str, current: str) -> Option<Release> fails { Problem } {
+    let r: Reply = try { std.json.decode<Reply>(json)? } catch {
+        std.json.Bad { .. } => fail Problem { why: "GitHub's answer made no sense" }
+    }
+    let .Some(theirs) = number(r.tag_name) else { fail Problem { why: "The newest version has an unknown number" } }
+    let ours: u64 = number(current) ?? 0
+    if theirs <= ours { return .None }
+    for a in r.assets {
+        if !our_setup(a.name) || !a.name.ends_with(name_end()) { continue }
+        let .Some(digest) = a.digest else { fail Problem { why: "The update has no checksum" } }
+        if !digest.starts_with("sha256:") { fail Problem { why: "The update has no checksum" } }
+        if !a.browser_download_url.starts_with(files()) || a.size > most() {
+            fail Problem { why: "The update is not where it should be" }
+        }
+        let sum = digest[7..digest.len()].lower()
+        let from: u64 = if r.tag_name.starts_with("v") { 1 } else { 0 }
+        let called = r.tag_name[from..r.tag_name.len()].clone()
+        return .Some(Release { version: called, url: a.browser_download_url.clone(), size: a.size, sha256: sum })
+    }
+    fail Problem { why: "The newest version is not out for this device yet" }
+}
+
+pub fn check() -> State needs { nightrust.web.Web } {
+    let answer: Option<str> = nightrust.web.Web.get("api.github.com", "/repos/4XW1N/nightrust/releases/latest", 12000) ?? .None
+    let .Some(json) = answer else { return .Failed { why: "Can't reach GitHub" } }
+    try {
+        if newer(json, version())? is .Some(r) { State.Available { release: r.clone() } } else { State.Current }
+    } catch {
+        Problem { why } => State.Failed { why: why }
+    }
+}
+
+pub fn sha256(bytes: [u8]) -> Option<str> needs { System } {
+    let sum = std.Vec.zeroed_u8(32)
+    // 0x41: Windows' own SHA-256.
+    if System.hash(0x41, 0, 0, bytes, bytes.len().to_u32(), mut sum, 32) != 0 { return .None }
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in sum {
+        let high = (b / 16).to_u64()
+        let low = (b % 16).to_u64()
+        out.push(digits[high..high + 1])
+        out.push(digits[low..low + 1])
+    }
+    .Some(out)
+}
+
+// Whether these bytes are the file the release promised.
+fn right(r: Release, bytes: [u8]) -> bool needs { System } {
+    if bytes.len() != r.size { return false }
+    sha256(bytes) == .Some(r.sha256.clone())
+}
+
+fn setup(folder: str) -> str { "$folder/${name_start()}update${name_end()}" }
+
+// What to tell the user when web.blood gives up on a download.
+fn lost(why: str) -> str {
+    if why.ends_with("sent too much") { return "The download is not the right file" }
+    if why.ends_with("stopped answering") || why.ends_with("took too long") { return "The download was interrupted" }
+    "Can't reach GitHub"
+}
+
+// Where the downloaded update lies.
+pub fn folder() -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(nightrust.config.base_dir("LOCALAPPDATA"), "nightrust"), "update")
+}
+pub fn file() -> str needs { std.sys.Env } { setup(folder()) }
+
+// Removes the file left in `folder` by the last update.
+pub fn tidy(folder: str) needs { std.sys.Fs } {
+    let all: Vec<std.sys.DirEntry> = std.sys.Fs.list(folder) ?? []
+    for f in all {
+        if our_setup(f.name) { std.sys.Fs.remove(std.path.join(folder, f.name)) ?? () }
+    }
+}
+
+// Puts the setup in `folder` if it is the promised one. Gives its path.
+fn keep(r: Release, bytes: [u8], folder: str) -> str needs { System, std.sys.Fs } fails { Problem } {
+    if !right(r, bytes) { fail Problem { why: "The download is damaged. Try again." } }
+    let file = setup(folder)
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_atomic(file, bytes)?
+    } catch { std.sys.IoError { .. } => fail Problem { why: "The update could not be saved" } }
+    file
+}
+
+// Downloads the setup into `folder`, checks it and starts it. It closes the installed NightRust, replaces it
+// and opens it again. `tell` hears the share downloaded.
+pub fn install(r: Release, folder: str, tell: (f32) -> ()) -> State needs { System, nightrust.web.WinHttp, std.sys.Clock, std.sys.Fs } {
+    let host = "github.com"
+    let path = r.url["https://github.com".len()..r.url.len()].clone()
+    let size = std.num.max(r.size, 1)
+    let got: Option<Vec<u8>> = try {
+        nightrust.web.bytes(host, path, 1_800_000, r.size, |n| tell(n.to_f32() / size.to_f32()))?
+    } catch { nightrust.web.Unreachable { why } => { return .Failed { why: lost(why) } } }
+    let .Some(bytes) = got else { return .Failed { why: lost("") } }
+    let file = try { keep(r, bytes, folder)? } catch { Problem { why } => { return .Failed { why: why } } }
+    let verb = nightrust.web.wide("open")
+    let what = nightrust.web.wide(file)
+    let args = nightrust.web.wide("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /REOPEN=1")
+    // More than 32 means it started.
+    if System.start(0, verb, what, args, 0, 1) > 32 { .Installing } else { .Failed { why: "The setup could not start" } }
+}
+
+// How the update is getting on, for the window and the task that works on it.
+pub struct Updates { state: std.sync.Mutex<State> }
+
+pub fn updates() -> Updates { Updates { state: std.sync.Mutex.new(State.Unknown) } }
+
+pub fn Updates.free(move u: Updates) {
+    let Updates { state } = move u
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+pub fn Updates.now(u: Updates) -> State { std.sync.Mutex.with(u.state, { mut s => s.clone() }) }
+
+fn Updates.set(u: Updates, to: State) { std.sync.Mutex.with(u.state, { mut s => s = to.clone() }) }
+
+// Whether a look for updates may start. If so it is marked as started.
+fn Updates.may_check(u: Updates) -> bool {
+    std.sync.Mutex.with(u.state, { mut s =>
+        let busy = match s {
+            .Checking => true
+            .Downloading { .. } => true
+            .Installing => true
+            _ => false
+        }
+        if !busy { s = State.Checking }
+        !busy
+    })
+}
+
+// The release to install, if there is one. It is then marked as being downloaded.
+fn Updates.may_install(u: Updates) -> Option<Release> {
+    std.sync.Mutex.with(u.state, { mut s =>
+        let found: Option<Release> = if s is .Available { release } { .Some(release.clone()) } else { .None }
+        if found is .Some(_) { s = State.Downloading { share: 0.0 } }
+        found
+    })
+}
+
+// Looks for an update, unless one is being worked on. Waits for the network: call it on a task of its own.
+pub fn Updates.check(u: Updates) needs { nightrust.web.Web } {
+    if u.may_check() { u.set(check()) }
+}
+
+// Installs the update that was found, if any. For a task of its own as well.
+pub fn Updates.install(u: Updates, folder: str) needs { System, nightrust.web.WinHttp, std.sys.Clock, std.sys.Fs } {
+    let .Some(r) = u.may_install() else { return }
+    u.set(install(r, folder, |k| u.set(State.Downloading { share: k })))
+}

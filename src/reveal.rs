@@ -1,14 +1,17 @@
-//! The logo reveal of a launch: a rose disc closes in, a second circle cuts it into the moon, and the moon
-//! makes room for the name. Both apps draw it from here; how it gives way to the interface is up to them.
+//! The logo reveal of a launch: a white disc closes in, a second circle cuts it into the moon, the moon makes
+//! room for "Nightline". Then its colour spreads over it while "line" gives way to "Rust". Both apps draw it from here; how it gives way to the interface is up to them.
 use crate::config::Rgb;
 use crate::look::MOON;
 use crate::painter::{LINE_H, Painter};
 use std::time::Instant;
 
 /// Seconds the reveal takes, and from when on the logo stands still and gives way to the interface.
-pub const TIME: f32 = 2.2;
-pub const HANDOVER: f32 = 1.7;
+pub const TIME: f32 = 3.05;
+pub const HANDOVER: f32 = 2.55;
 pub const NAME: &str = "NightRust";
+/// What the name says first, and how many letters of it stay.
+const FIRST: &str = "Nightline";
+const STAYS: usize = 5;
 /// Where the name starts, in font sizes: the moon is one wide.
 pub const GAP: f32 = 1.3;
 /// What the moon is cut with, in moon radii: how far right, how far up, how large.
@@ -65,20 +68,56 @@ fn letter(t: f32, i: usize) -> (f32, f32) {
     (k, i as f32 * 0.22 * (1.0 - out(part(t, 0.85, 0.65))))
 }
 
+/// How far the colour has taken over the white moon, once everything else has come to rest.
+fn taken(t: f32) -> f32 {
+    both(part(t, 1.5, 0.85))
+}
+
+/// The disc of colour on the moon, in moon radii: how far right, how far down, how large. It grows from the
+/// side away from the bite and always touches the moon's edge from inside, so it never leaves it.
+fn colour(k: f32) -> (f32, f32, f32) {
+    let far = BITE.0.hypot(BITE.1);
+    (-BITE.0 / far * (1.0 - k), BITE.1 / far * (1.0 - k), k)
+}
+
+/// How much the logo's width has gone from the first name's to the last one's.
+fn swapped(t: f32) -> f32 {
+    both(part(t, 1.55, 0.6))
+}
+/// How far letter `i` after the ones that stay has left, how far the new one has come, and how far that one
+/// has cooled from the moon's colour to the text's.
+fn change(t: f32, i: usize) -> (f32, f32, f32) {
+    let i = i as f32;
+    (both(part(t, 1.55 + i * 0.05, 0.3)), out(part(t, 1.7 + i * 0.06, 0.4)), both(part(t, 2.05 + i * 0.05, 0.3)))
+}
+
 /// The logo on black, centred at (x, y), with a name of `size` pixels. `far` is the disc's first radius in pixels.
 pub fn logo(p: &mut Painter, x: f32, y: f32, size: f32, far: f32, t: f32, text: Rgb) {
-    let run = p.run(NAME);
-    let whole = GAP + run.w;
+    let (first, run) = (p.run(FIRST), p.run(NAME));
+    let whole = GAP + mix(first.w, run.w, swapped(t));
     let left = x - whole * size / 2.0;
     let m = moon(t, whole, far / size);
     let (mx, r) = (left + m.x * size, m.r * size);
-    p.circle(mx, y, r, MOON, 1.0);
+    let k = taken(t);
+    // The last thin rim turns by itself, so no white edge is left around the colour.
+    p.circle(mx, y, r, Rgb::WHITE.mix(MOON, both(part(k, 0.75, 0.25))), 1.0);
+    if k > 0.0 {
+        let c = colour(k);
+        p.circle(mx + c.0 * r, y + c.1 * r, c.2 * r, MOON, 1.0);
+    }
     if t > 0.45 {
         p.circle(mx + m.bite.0 * r, y + m.bite.1 * r, BITE.2 * r, Rgb::BLACK, 1.0);
     }
-    for (i, g) in run.glyphs.iter().enumerate() {
+    let (at, top) = (name(m), y - size * LINE_H / 2.0);
+    for (i, g) in first.glyphs.iter().enumerate() {
         let (k, away) = letter(t, i);
-        p.glyph(&g.text, false, left + (name(m) + g.x + away) * size, y - size * LINE_H / 2.0, size, 1.0, 1.0 - k, text, k);
+        let gone = if i < STAYS { 0.0 } else { change(t, i - STAYS).0 };
+        let seen = k * (1.0 - gone);
+        p.glyph(&g.text, false, left + (at + g.x + away) * size, top + gone * size * 0.35, size, 1.0, 1.0 - seen, text, seen);
+    }
+    for (i, g) in run.glyphs.iter().skip(STAYS).enumerate() {
+        let (_, come, cool) = change(t, i);
+        p.glyph(&g.text, false, left + (at + g.x) * size, top - (1.0 - come) * size * 0.35, size, 1.0, 1.0 - come, MOON.mix(text, cool), come);
     }
 }
 
@@ -153,6 +192,33 @@ mod tests {
     }
 
     #[test]
+    fn the_colour_takes_over_a_finished_white_moon() {
+        // White until the name stands, all colour before the interface comes.
+        assert!((0..=150).all(|i| taken(i as f32 / 100.0) == 0.0));
+        assert_eq!(taken(HANDOVER), 1.0);
+        let mut last = 0.0;
+        for i in 0..=100 {
+            let k = i as f32 / 100.0;
+            let c = colour(k);
+            assert!(c.0.hypot(c.1) + c.2 <= 1.0001, "{k}: leaves the moon");
+            assert!(c.2 >= last);
+            last = c.2;
+        }
+        assert_eq!(colour(1.0), (0.0, 0.0, 1.0));
+    }
+
+    #[test]
+    fn line_gives_way_to_rust() {
+        assert_eq!(FIRST[..STAYS], NAME[..STAYS]);
+        for i in 0..FIRST.len() - STAYS {
+            // Nothing changes before the first name can be read, and all is done when the interface comes.
+            assert_eq!(change(1.5, i), (0.0, 0.0, 0.0));
+            assert_eq!(change(HANDOVER, i), (1.0, 1.0, 1.0));
+        }
+        assert_eq!((swapped(1.5), swapped(HANDOVER)), (0.0, 1.0));
+    }
+
+    #[test]
     fn the_letters_come_one_after_another() {
         for t in [1.0, 1.1, 1.2] {
             for i in 1..NAME.len() {
@@ -169,7 +235,7 @@ mod tests {
         while r.on(1.0 / 60.0).is_some() {
             n += 1;
         }
-        assert!((125..=132).contains(&n), "{n}");
+        assert!((176..=184).contains(&n), "{n}");
         assert!(r.on(0.0).is_none());
     }
 

@@ -1,0 +1,67 @@
+// How NightRust starts: what it was asked to do, and only once at a time.
+namespace nightrust.start
+
+pub extern service Single {
+    fn mutex(security: u64, own: i32, @ptr name: [u16]) -> u64 = "CreateMutexW"
+    fn problem() -> u32 = "GetLastError"
+    fn forget_problem(code: u32) = "SetLastError"
+    fn find(@ptr class: [u16], @ptr title: [u16]) -> u64 = "FindWindowW"
+    fn allow_front(process: u32) -> i32 = "AllowSetForegroundWindow"
+    fn close(at: u64) -> i32 = "CloseHandle"
+    fn setting(what: u32, n: u32, mut value: u32, flags: u32) -> i32 = "SystemParametersInfoW"
+    fn dpi_aware(how: i64) -> i32 = "SetProcessDpiAwarenessContext"
+    fn say(w: u64, @ptr text: [u16], @ptr title: [u16], kind: u32) -> i32 = "MessageBoxW"
+}
+
+@derive(Eq, Show)
+pub enum Wish {
+    /// Draws pictures into files and ends.
+    Shot { args: Vec<str> }
+    /// Prints what is playing for some seconds and ends.
+    Now { seconds: u64 }
+    /// The app, with its window unless it starts with Windows.
+    Run { hidden: bool }
+}
+
+/// `args` without the program itself.
+pub fn wish(args: [str]) -> Wish {
+    if args.len() > 0 && args[0] == "--shot" {
+        let rest: Vec<str> = []
+        for i in 1..args.len() { rest.push(args[i].clone()) }
+        return .Shot { args: rest }
+    }
+    if args.len() > 0 && args[0] == "--now" {
+        let seconds: u64 = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 10 } else { 10 }
+        return .Now { seconds: seconds }
+    }
+    let hidden = false
+    for a in args { if a == "--background" { hidden = true } }
+    .Run { hidden: hidden }
+}
+
+/// Holds the name for this program, or gives nothing when another one has it already.
+pub fn claim(name: str) -> Option<u64> needs { Single } {
+    let wide = nightrust.web.wide(name)
+    Single.forget_problem(0)
+    let at = Single.mutex(0, 0, wide)
+    let taken = Single.problem() == 183
+    if !taken { return .Some(at) }
+    let _ = Single.close(at)
+    .None
+}
+
+/// Asks the NightRust that is open for its window.
+pub fn wake(title: str) -> bool needs { Single, nightrust.handler.Back } {
+    let w = Single.find(nightrust.web.wide("nightrust"), nightrust.web.wide(title))
+    if w == 0 { return false }
+    // Only the program the user just started may bring a window to the front, so it lends that out.
+    let _ = Single.allow_front(0xFFFF_FFFF)
+    nightrust.handler.Back.post(w, nightrust.window.OPEN, 0, 0) != 0
+}
+
+/// Whether Windows is set to show animations.
+pub fn animations() -> bool needs { Single } {
+    let on: u32 = 1
+    if Single.setting(0x1042, 0, mut on, 0) == 0 { return true }
+    on != 0
+}

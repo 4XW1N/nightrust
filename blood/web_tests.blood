@@ -1,0 +1,30 @@
+namespace nightrust.web
+
+// GitHub is asked for public things only; what is sent is made up.
+test "online: requests with headers and something to send" {
+    provide { std.Unsafe, std.sys.Clock.Live, WinHttp } {
+        provide { Exchange.Windows } {
+            let json = Pair { key: "content-type", value: "application/json" }
+            let accept = Pair { key: "accept", value: "text/html" }
+            let r = Exchange.send(Request { host: "api.github.com", path: "/markdown", agent: "test", headers: [json, accept], body: .Some("{\"text\":\"**made up**\"}") })?
+            assert r.status == 200 && r.body.contains("<strong>made up</strong>")
+            // Any status is an answer.
+            assert Exchange.send(Request { host: "api.github.com", path: "/no-such-thing", agent: "test" })?.status == 404
+            // Cookies are handed over, and a redirect is not followed.
+            let front = Exchange.send(Request { host: "github.com", path: "/login", agent: "test" })?
+            assert front.status == 200 && front.cookies.len() > 1
+            let moved = Exchange.send(Request { host: "github.com", path: "/github/docs/issues/new", agent: "test" })?
+            assert moved.status == 302
+        }
+    }
+}
+
+test "a header can't add another line" {
+    provide { std.Unsafe, std.sys.Clock.Live, WinHttp } {
+        provide { Exchange.Windows } {
+            let bad = Request { host: "localhost", path: "/", agent: "test", headers: [Pair { key: "cookie", value: "a=made-up\r\nb: c" }] }
+            let why = try { let _ = Exchange.send(bad)?; "" } catch { Unreachable { why } => why.clone() }
+            assert why == "cookie can't be sent"
+        }
+    }
+}

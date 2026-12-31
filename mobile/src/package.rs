@@ -4,6 +4,8 @@ use std::sync::Mutex;
 
 /// How its name in a release starts and ends.
 pub const NAME: (&str, &str) = ("nightrust-", ".apk");
+/// Another start that is accepted, for when the file is named after Nightline.
+pub const ALSO: &str = "nightline-";
 /// Waits here for MainActivity.java.
 static READY: Mutex<Option<String>> = Mutex::new(None);
 

@@ -1,0 +1,648 @@
+// Lyrics: reading word timings from each format, and splitting lines into short phrases.
+namespace nightrust.lyrics
+
+@derive(Eq)
+pub struct Word {
+    pub text: str,
+    pub start: f32,
+    pub end: f32,
+    pub icon: Option<str>,
+    // The original word ended in punctuation, a natural place to break a phrase.
+    pub pause: bool,
+    // Follows the word before it without a space, as in Chinese, Japanese and Thai.
+    pub glued: bool,
+}
+
+// A run of words shown together: a full line, or a short phrase of one.
+@derive(Eq)
+pub struct Line {
+    pub words: Vec<Word>,
+    pub start: f32,
+    pub end: f32,
+    // Reads from right to left, as in Arabic and Hebrew.
+    pub rtl: bool,
+}
+
+@derive(Eq)
+pub struct Song {
+    pub lines: Vec<Line>,
+    pub phrases: Vec<Line>,
+    // All words in order, for the styles that ignore line breaks.
+    pub words: Vec<Word>,
+    pub word_sync: bool,
+    // From a recording of a different length, so it may drift.
+    pub loose: bool,
+}
+
+@derive(Eq)
+pub struct Track {
+    pub title: str = "",
+    pub artist: str = "",
+    pub album: str = "",
+    pub duration: f32 = 0.0,
+}
+
+struct FileLine { text: str, start_ms: Option<f32>, end_ms: Option<f32>, words: Vec<FileWord> }
+struct FileWord { text: str, start_ms: f32, end_ms: Option<f32> }
+struct Row { at: f32, text: str }
+
+// ---- characters ----
+
+fn has(set: str, c: u32) -> bool {
+    for x in set.chars() {
+        let u: u32 = x
+        if u == c { return true }
+    }
+    false
+}
+
+fn first(s: str) -> u32 {
+    for c in s.chars() { return c }
+    0
+}
+
+fn last(s: str) -> u32 {
+    let out: u32 = 0
+    for c in s.chars() {
+        let u: u32 = c
+        out = u
+    }
+    out
+}
+
+fn count(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() { n += 1 }
+    n
+}
+
+// A text without the characters at its ends that `drop` picks.
+fn trimmed(s: str, drop: u32 -> bool) -> str {
+    let from: u64 = s.len()
+    let to: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let u: u32 = c
+        let next = at + nightrust.icons.size(u)
+        if !drop(u) {
+            if to == 0 { from = at }
+            to = next
+        }
+        at = next
+    }
+    if to == 0 { return "" }
+    s[from..to].clone()
+}
+
+fn blank(c: u32) -> bool {
+    let .Some(x) = std.text.Char.check(c) else { return false }
+    std.text.is_whitespace(x)
+}
+
+fn tidy(s: str) -> str { trimmed(s, blank) }
+
+// Invisible marks that only steer the direction of text.
+fn is_mark(c: u32) -> bool {
+    c == 0x200E || c == 0x200F || c == 0x061C || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069) || c == 0xFEFF
+}
+
+fn wrapping(c: u32) -> bool { has(",.;:\"“”„«»()[]♪—–-،؛۔。、，．；：（）「」『』【】《》〈〉・…।॥", c) }
+
+fn pausing(c: u32) -> bool { has(",.;:?!)،؛؟۔。、，．；：？！）」』…।", c) }
+
+fn punctuation(c: u32) -> bool {
+    (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126)
+}
+
+// Whether a text runs right to left, by its first letter; None when it has no letters.
+pub fn direction(s: str) -> Option<bool> {
+    for x in s.chars() {
+        let c: u32 = x
+        if std.text.is_alphabetic(x) {
+            let right = (c >= 0x0590 && c <= 0x08FF) || (c >= 0xFB1D && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFF)
+            let far = (c >= 0x10800 && c <= 0x10FFF) || (c >= 0x1E800 && c <= 0x1EFFF)
+            return .Some(right || far)
+        }
+    }
+    .None
+}
+
+// Chinese and Japanese characters, which are about twice as wide as Latin letters.
+fn wide(c: u32) -> bool {
+    let near = (c >= 0x3005 && c <= 0x3007) || (c >= 0x3040 && c <= 0x30FF) || (c >= 0x31F0 && c <= 0x31FF)
+    let main = (c >= 0x3400 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF)
+    near || main || (c >= 0xFF66 && c <= 0xFF9F) || (c >= 0x20000 && c <= 0x3FFFF)
+}
+
+fn kana(c: u32) -> bool { c >= 0x3040 && c <= 0x30FF }
+
+// Scripts written without spaces between words: also Thai and Lao, Burmese, and Khmer.
+fn unspaced(c: u32) -> bool {
+    let burmese = (c >= 0x1000 && c <= 0x109F) || (c >= 0xA9E0 && c <= 0xA9FF) || (c >= 0xAA60 && c <= 0xAA7F)
+    wide(c) || (c >= 0x0E00 && c <= 0x0EFF) || burmese || (c >= 0x1780 && c <= 0x17FF)
+}
+
+pub fn width(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += if wide(c) { 2 } else { 1 } }
+    n
+}
+
+fn any(s: str, pick: u32 -> bool) -> bool {
+    for c in s.chars() {
+        if pick(c) { return true }
+    }
+    false
+}
+
+fn letter(c: u32) -> bool {
+    let .Some(x) = std.text.Char.check(c) else { return false }
+    std.text.is_alphanumeric(x)
+}
+
+// ---- words ----
+
+fn word(raw: str, start: f32, end: f32) -> Option<Word> {
+    let whole = tidy(raw)
+    let text = trimmed(trimmed(whole, wrapping), is_mark)
+    if text.is_empty() { return .None }
+    // A "?" or "!" at the edge would jump to the wrong side without these marks.
+    let edge = punctuation(first(text)) || punctuation(last(text))
+    let shown = if edge && direction(text) == .Some(true) { "\u{200F}$text\u{200F}" } else { text.clone() }
+    .Some(Word {
+        text: shown,
+        start: start,
+        end: std.f32.max(end, start + 0.05),
+        icon: nightrust.icons.for_word(text),
+        pause: pausing(last(trimmed(whole, is_mark))),
+        glued: false,
+    })
+}
+
+// The words of a text sung from `start` to `end`. Only scripts without spaces give more than one.
+fn words_of(raw: str, start: f32, end: f32, glued: bool) -> Vec<Word> needs { nightrust.segment.Icu } {
+    let out: Vec<Word> = []
+    if !any(raw, unspaced) {
+        if word(raw, start, end) is .Some(w) { out.push(Word { glued: glued, ..w }) }
+        return out
+    }
+    let cuts = nightrust.segment.cuts(raw)
+    let total = std.num.max(count(raw), 1).to_f32()
+    let at = start
+    let joined = glued
+    for i in 1..cuts.len() {
+        let piece = raw[cuts[i - 1]..cuts[i]].clone()
+        let to = at + std.f32.min(end - std.f32.min(at, end), (end - start) * count(piece).to_f32() / total)
+        let made = word(piece, at, to)
+        let sung = if made is .Some(w) { any(w.text, letter) } else { false }
+        if tidy(piece).is_empty() {
+            joined = false
+        } else if sung {
+            if made is .Some(w) { out.push(Word { glued: joined, ..w }) }
+            joined = true
+        } else if out.len() > 0 {
+            // Punctuation of its own: "?" and "!" stay with the word before.
+            let n = out.len() - 1
+            if pausing(last(piece)) { out[n].pause = true }
+            if !any(piece, { c => !has("?!？！~～", c) }) { out[n].text.push(piece) }
+        }
+        at = to
+    }
+    out
+}
+
+// The order words stand in from left to right. In a line of one direction, runs of the other
+// keep their own order, as in an Arabic line quoting English.
+pub fn visual_order(words: [Word], rtl: bool) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..words.len() { order.push(i) }
+    let i: u64 = 0
+    while i < words.len() {
+        let from = i
+        while i < words.len() && direction(words[i].text) == .Some(!rtl) { i += 1 }
+        for k in 0..(i - from) / 2 { order.swap(from + k, i - 1 - k) }
+        if i == from { i += 1 }
+    }
+    if rtl { order.reverse() }
+    order
+}
+
+// ---- formats ----
+
+// Numbers with `by` between them.
+fn numbers(s: str, by: str) -> Vec<f32> fails { std.Malformed } {
+    let out: Vec<f32> = []
+    for p in s.split(by) { out.push(std.num.parse_f32(p)?) }
+    out
+}
+
+fn find(s: str, byte: u8, from: u64) -> Option<u64> {
+    for i in from..s.len() {
+        if s.byte(i) == byte { return .Some(i) }
+    }
+    .None
+}
+
+// The timed pieces of one yrc row. Brackets that are part of the lyrics stay in the text.
+fn yrc_words(row: str) -> Vec<FileWord> {
+    let out: Vec<FileWord> = []
+    let at: u64 = 0
+    while at < row.len() {
+        if row.byte(at) == 40 {
+            if find(row, 41, at + 1) is .Some(to) {
+                let n: Vec<f32> = numbers(row[at + 1..to], ",") ?? []
+                if n.len() == 3 {
+                    out.push(FileWord { text: "", start_ms: n[0], end_ms: .Some(n[0] + n[1]) })
+                    at = to + 1
+                    continue
+                }
+            }
+        }
+        let size = std.text.decode_char(row, at).len
+        if out.len() > 0 {
+            let n = out.len() - 1
+            out[n].text.push(row[at..at + size])
+        }
+        at += size
+    }
+    out
+}
+
+// Drops readings written after Japanese characters, as in "苦（にが）い", which are not sung twice.
+fn without_readings(words: Vec<FileWord>) -> Vec<FileWord> {
+    let out: Vec<FileWord> = []
+    let i: u64 = 0
+    while i < words.len() {
+        let before = if out.len() > 0 { last(out[out.len() - 1].text) } else { 0 }
+        if wide(before) && !kana(before) && words[i].text.starts_with("（") {
+            let to = i
+            while to < words.len() && !words[to].text.ends_with("）") { to += 1 }
+            let reading = to < words.len()
+            for k in i..std.num.min(to + 1, words.len()) {
+                if any(words[k].text, { c => !kana(c) && !has("（）", c) }) { reading = false }
+            }
+            if reading {
+                i = to + 1
+                continue
+            }
+        }
+        out.push(words[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn weight(w: str) -> f32 { width(w).to_f32() + 2.0 }
+
+// Spreads a line's words over its duration, longer words getting more time.
+fn spread(text: str, start: f32, next: f32) -> Vec<Word> needs { nightrust.segment.Icu } {
+    let words = std.text.split_whitespace(text)
+    let total: f32 = 0.0
+    for w in words { total += weight(w) }
+    // Sung lines rarely run slower than this; without the cap, words before a solo would crawl.
+    let span = std.f32.max(std.f32.min(next - start, total * 0.13 + 0.4), 0.2)
+    let at = start
+    let out: Vec<Word> = []
+    for w in words {
+        let s = at
+        at += span * weight(w) / total
+        for x in words_of(w, s, at, false) { out.push(x.clone()) }
+    }
+    out
+}
+
+fn line_of(words: Vec<Word>) -> Line {
+    let rtl = false
+    for w in words {
+        if direction(w.text) is .Some(d) {
+            rtl = d
+            break
+        }
+    }
+    Line { start: words[0].start, end: words[words.len() - 1].end, rtl: rtl, words: words.clone() }
+}
+
+// Two or three words at a time, breaking at punctuation and pauses.
+fn split_phrases(line: Line) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let cur: Vec<Word> = []
+    let len: u64 = 0
+    for w in line.words {
+        let n = width(w.text)
+        if cur.len() > 0 {
+            let prev = cur.len() - 1
+            let full = (cur.len() >= 3 && !w.glued) || len + n > 15
+            if full || w.start - cur[prev].end > 0.6 || (cur[prev].pause && cur.len() > 1) {
+                out.push(Line { rtl: line.rtl, ..line_of(cur) })
+                cur = []
+                len = 0
+            }
+        }
+        len += n + 1
+        cur.push(w.clone())
+    }
+    if cur.len() > 0 { out.push(Line { rtl: line.rtl, ..line_of(cur) }) }
+    out
+}
+
+// Damaged files can hold times that are no number or years away.
+fn sound(t: f32) -> bool { t < 1e6 && t > -1e6 }
+
+fn build(rows: Vec<Vec<Word>>, word_sync: bool) -> Option<Song> {
+    let song = Song { lines: [], phrases: [], words: [], word_sync: word_sync, loose: false }
+    for row in rows {
+        let kept: Vec<Word> = []
+        for w in row {
+            if sound(w.start) && sound(w.end) { kept.push(w.clone()) }
+        }
+        if kept.len() == 0 { continue }
+        let line = line_of(kept)
+        for p in split_phrases(line) { song.phrases.push(p.clone()) }
+        for w in kept { song.words.push(w.clone()) }
+        song.lines.push(line)
+    }
+    if song.lines.len() == 0 { return .None }
+    .Some(song)
+}
+
+// Whether a line is being sung at `t`, rather than an intro, a break or the ending.
+pub fn Song.singing(s: Song, t: f32) -> bool {
+    for l in s.lines {
+        if l.start <= t && t < l.end { return true }
+    }
+    false
+}
+
+// The first letters of a word, to compare two spellings of it.
+fn stem(s: str) -> str {
+    let all = simplify(s)
+    let at: u64 = 0
+    for _n in 0..3 {
+        if at < all.len() { at += std.text.decode_char(all, at).len }
+    }
+    all[0..at].clone()
+}
+
+fn alike(a: Line, b: Line) -> bool {
+    if a.words.len() != b.words.len() { return false }
+    let hits: u64 = 0
+    for i in 0..a.words.len() {
+        if stem(a.words[i].text) == stem(b.words[i].text) { hits += 1 }
+    }
+    hits * 10 >= a.words.len() * 6
+}
+
+// Keeps this song's line starts but takes the rhythm inside each line from another recording,
+// such as the album version when a music video only has line timings.
+pub fn Song.borrow_words(s: Song, donor: Song) -> Song {
+    let from: u64 = 0
+    let hits: u64 = 0
+    let rows: Vec<Vec<Word>> = []
+    for i in 0..s.lines.len() {
+        let l = s.lines[i].clone()
+        let j = from
+        let end = std.num.min(donor.lines.len(), from + 8)
+        while j < end && !alike(l, donor.lines[j]) { j += 1 }
+        if j < end {
+            from = j + 1
+            let d = donor.lines[j].clone()
+            let next: f32 = if i + 1 < s.lines.len() { s.lines[i + 1].start } else { 1e30 }
+            let shift = l.start - d.start
+            // Never run into the next line.
+            let squeeze = std.f32.min((next - l.start) / (d.end - d.start), 1.0)
+            if !(squeeze < 0.5) {
+                for k in 0..l.words.len() {
+                    l.words[k].start = d.start + (d.words[k].start - d.start) * squeeze + shift
+                    l.words[k].end = d.start + (d.words[k].end - d.start) * squeeze + shift
+                }
+                hits += 1
+            }
+        }
+        rows.push(l.words.clone())
+    }
+    build(rows, hits * 2 >= s.lines.len()) ?? s.clone()
+}
+
+fn yaml_text(doc: yaml.Doc, at: yaml.NodeId, key: str) -> Option<str> {
+    if doc.get(at, key) is .Some(id) { return doc.as_str(id) }
+    .None
+}
+
+fn yaml_number(doc: yaml.Doc, at: yaml.NodeId, key: str) -> Option<f32> {
+    if yaml_text(doc, at, key) is .Some(s) {
+        let n: Vec<f32> = numbers(s, ",") ?? []
+        if n.len() == 1 { return .Some(n[0]) }
+    }
+    .None
+}
+
+// LRCLIB's YAML "lyricsfile", which carries per-word start times.
+pub fn from_lyricsfile(text: str) -> Option<Song> needs { nightrust.segment.Icu } {
+    let doc = yaml.Doc.parse(text) ?? yaml.Doc.new()
+    let .Some(root) = doc.root_id() else { return .None }
+    let .Some(all) = doc.get(root, "lines") else { return .None }
+    let lines: Vec<FileLine> = []
+    let row = doc.first_child(all)
+    while row is .Some(l) {
+        let words: Vec<FileWord> = []
+        if doc.get(l, "words") is .Some(list) {
+            let item = doc.first_child(list)
+            while item is .Some(w) {
+                // A word without its text or start makes the whole file unreadable.
+                let .Some(said) = yaml_text(doc, w, "text") else { return .None }
+                let .Some(start) = yaml_number(doc, w, "start_ms") else { return .None }
+                words.push(FileWord { text: said, start_ms: start, end_ms: yaml_number(doc, w, "end_ms") })
+                item = doc.next_child(list, w)
+            }
+        }
+        lines.push(FileLine {
+            text: yaml_text(doc, l, "text") ?? "",
+            start_ms: yaml_number(doc, l, "start_ms"),
+            end_ms: yaml_number(doc, l, "end_ms"),
+            words: words,
+        })
+        row = doc.next_child(all, l)
+    }
+    from_doc(lines)
+}
+
+// Credits come as JSON rows, which have no such start, or as "作词 : name".
+fn credit(s: str) -> bool {
+    let whole = tidy(s)
+    for name in ["作词", "作曲", "编曲", "制作人", "作詞", "編曲"] {
+        if whole.starts_with(name) {
+            let rest = tidy(whole[name.len()..whole.len()])
+            if rest.starts_with(":") || rest.starts_with("：") { return true }
+        }
+    }
+    false
+}
+
+// NetEase's "yrc": `[start,length](start,length,0)word (start,length,0)word`, in milliseconds.
+pub fn from_yrc(yrc: str) -> Option<Song> needs { nightrust.segment.Icu } {
+    let lines: Vec<FileLine> = []
+    for raw in yrc.lines() {
+        let row = tidy(raw)
+        if !row.starts_with("[") { continue }
+        let .Some(to) = find(row, 93, 1) else { continue }
+        let n: Vec<f32> = numbers(row[1..to], ",") ?? []
+        if n.len() != 2 { continue }
+        let words = without_readings(yrc_words(row[to + 1..row.len()]))
+        let text = ""
+        for w in words { text.push(w.text) }
+        if words.len() == 0 || credit(text) { continue }
+        lines.push(FileLine { text: text, start_ms: .Some(n[0]), end_ms: .Some(n[0] + n[1]), words: words })
+    }
+    from_doc(lines)
+}
+
+fn from_doc(lines: Vec<FileLine>) -> Option<Song> needs { nightrust.segment.Icu } {
+    let synced = false
+    let out: Vec<Vec<Word>> = []
+    for i in 0..lines.len() {
+        let l = lines[i].clone()
+        let head: Option<f32> = if l.words.len() > 0 { .Some(l.words[0].start_ms) } else { .None }
+        let begin: Option<f32> = if l.start_ms is .Some(t) { .Some(t) } else { head }
+        let .Some(start) = begin else { continue }
+        let next: Option<f32> = if i + 1 < lines.len() { lines[i + 1].start_ms } else { .None }
+        let end = l.end_ms ?? (next ?? start + 4000.0)
+        if l.words.len() == 0 {
+            out.push(spread(l.text, start / 1000.0, end / 1000.0))
+            continue
+        }
+        synced = true
+        // Entries can be syllables: only a trailing space ends a word.
+        let words: Vec<Word> = []
+        let acc = ""
+        let from = start
+        let glued = false
+        for j in 0..l.words.len() {
+            let w = l.words[j].clone()
+            if acc.is_empty() { from = w.start_ms }
+            acc.push(w.text)
+            let ends = j + 1 == l.words.len()
+            let after = if ends { "" } else { l.words[j + 1].text.clone() }
+            let space = ends || blank(last(w.text)) || blank(first(after))
+            // Without spaces every entry is a word, so its timing is kept.
+            let cut = unspaced(last(w.text)) && unspaced(first(after))
+            if space || cut {
+                let to = w.end_ms ?? (if ends { end } else { l.words[j + 1].start_ms })
+                for x in words_of(acc, from / 1000.0, to / 1000.0, glued) { words.push(x.clone()) }
+                glued = !space
+                acc = ""
+            }
+        }
+        out.push(words)
+    }
+    build(out, synced)
+}
+
+// Plain LRC (`[mm:ss.xx] text`), with word times estimated from word length.
+pub fn from_lrc(lrc: str) -> Option<Song> needs { nightrust.segment.Icu } {
+    let rows: Vec<Row> = []
+    for raw in lrc.lines() {
+        let rest = tidy(raw)
+        let times: Vec<f32> = []
+        while rest.starts_with("[") {
+            let .Some(to) = find(rest, 93, 1) else { break }
+            let n: Vec<f32> = numbers(rest[1..to], ":") ?? []
+            if n.len() == 2 {
+                let t = n[0] * 60.0 + n[1]
+                // Not when it is no number, which has no place in the order.
+                if t == t { times.push(t) }
+            }
+            rest = tidy(rest[to + 1..rest.len()])
+        }
+        for t in times { rows.push(Row { at: t, text: rest.clone() }) }
+    }
+    rows.sort_by({ a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } })
+    let lines: Vec<Vec<Word>> = []
+    for i in 0..rows.len() {
+        let next = if i + 1 < rows.len() { rows[i + 1].at } else { rows[i].at + 5.0 }
+        lines.push(spread(rows[i].text, rows[i].at, next))
+    }
+    build(lines, false)
+}
+
+// Built-in lines so styles can be previewed with nothing playing. Loops every `demo_length`.
+pub fn demo() -> Option<Song> needs { nightrust.segment.Icu } {
+    from_lrc("[00:00.40]Quiet street, the city sleeps\n[00:03.30]Radio on and the lights down low\n[00:06.90]Hold the moon in your open hand\n[00:10.20]Drive until the morning comes\n[00:13.40]Every star is a window glowing\n[00:16.80]Every road is a song we know")
+}
+
+pub fn demo_length() -> f32 { 20.5 }
+
+// ---- titles and artists ----
+
+fn noisy(inner: str) -> bool {
+    for n in ["official", "video", "audio", "lyric", "remaster", "feat", "ft.", "visuali", "hd", "4k", "with "] {
+        if inner.contains(n) { return true }
+    }
+    inner[1..inner.len()].starts_with("from ")
+}
+
+fn without_noise(text: str, open: u8, close: u8) -> str {
+    let s = text.clone()
+    let from: u64 = 0
+    while find(s, open, from) is .Some(a) {
+        let .Some(b) = find(s, close, a) else { break }
+        if noisy(std.text.lower(s[a..b])) {
+            let kept = s[0..a].clone()
+            kept.push(s[b + 1..s.len()])
+            s = kept
+            from = a
+        } else {
+            from = b
+        }
+    }
+    s
+}
+
+// Strips what players and video titles add: "(Official Video)", "- Remastered 2011", "feat. X".
+pub fn clean_title(title: str) -> str {
+    let s = without_noise(without_noise(title, 40, 41), 91, 93)
+    if s.contains(" - ") {
+        let p = std.text.split_once(s, " - ") ?? std.text.Pair { before: s.clone(), after: "" }
+        let tail = std.text.lower(p.after)
+        for n in ["remaster", "radio edit", "single version", "live"] {
+            if tail.contains(n) {
+                s = p.before.clone()
+                break
+            }
+        }
+    }
+    std.text.join(std.text.split_whitespace(s), " ")
+}
+
+fn without_end(s: str, end: str) -> str {
+    let n = s.len()
+    while s[0..n].ends_with(end) { n -= end.len() }
+    s[0..n].clone()
+}
+
+// Turns what a player reports into something searchable.
+pub fn normalize(from: Track) -> Track {
+    let t = from.clone()
+    // Apple Music for Windows reports "Artist — Album" as the artist.
+    if t.artist.contains(" — ") {
+        let p = std.text.split_once(t.artist, " — ") ?? std.text.Pair { before: t.artist.clone(), after: "" }
+        t.artist = p.before.clone()
+        if t.album.is_empty() { t.album = p.after.clone() }
+    }
+    t.artist = tidy(without_end(without_end(t.artist, " - Topic"), "VEVO"))
+    t.title = clean_title(t.title)
+    // Browsers: "Artist - Title" as the title, channel name as the artist.
+    if t.album.is_empty() && t.title.contains(" - ") {
+        let p = std.text.split_once(t.title, " - ") ?? std.text.Pair { before: "", after: t.title.clone() }
+        t.artist = tidy(p.before)
+        t.title = tidy(p.after)
+    }
+    t
+}
+
+pub fn simplify(s: str) -> str {
+    let out = ""
+    for c in std.text.lower(s).chars() {
+        if std.text.is_alphanumeric(c) { std.text.push_char(mut out, c) }
+    }
+    out
+}

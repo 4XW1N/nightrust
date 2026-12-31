@@ -1,0 +1,99 @@
+namespace nightrust.reveal
+
+fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.001 }
+
+test "the disc closes in and becomes the moon" {
+    let first = moon(0.0, 6.0, 9.0)
+    assert first.x == 3.0 && first.r == 9.0
+    // The bite starts clear of the disc, so nothing jumps when it is first drawn.
+    let b = moon(0.45, 6.0, 9.0)
+    assert std.f32.hypot(b.bite_x, b.bite_y) > 1.0 + bite().r
+    let r: f32 = 1000.0
+    for i in 0..221 {
+        let m = moon(i.to_f32() / 100.0, 6.0, 9.0)
+        assert m.r <= r + 0.0001 && m.r >= 0.4999
+        r = m.r
+    }
+}
+
+test "nothing jumps" {
+    for i in 0..440 {
+        let a = moon(i.to_f32() / 200.0, 6.0, 9.0)
+        let b = moon((i + 1).to_f32() / 200.0, 6.0, 9.0)
+        assert std.f32.abs(a.x - b.x) < 0.25
+        assert std.f32.abs(a.r - b.r) < 0.25
+        assert std.f32.abs(a.bite_x - b.bite_x) < 0.25
+        assert std.f32.abs(a.bite_y - b.bite_y) < 0.25
+    }
+}
+
+test "the logo stands still before it gives way" {
+    let times: Vec<f32> = [1.5, handover_at(), time()]
+    for t in times {
+        let m = moon(t, 6.0, 9.0)
+        assert near(name_at(m), gap())
+        assert near(m.x, 0.5) && near(m.r, 0.5)
+        assert near(m.bite_x, bite().x) && near(m.bite_y, -bite().y)
+        for i in 0..name().len() {
+            let l = letter(t, i)
+            assert l.seen > 0.999 && l.away < 0.001
+        }
+    }
+    assert letter(0.85, 0).seen == 0.0
+    assert handover(handover_at()) == 0.0
+    assert handover(time()) == 1.0
+}
+
+test "the colour takes over a finished white moon" {
+    // White until the name stands, all colour before the interface comes.
+    for i in 0..151 { assert taken(i.to_f32() / 100.0) == 0.0 }
+    assert taken(handover_at()) == 1.0
+    let last: f32 = 0.0
+    for i in 0..101 {
+        let c = colour(i.to_f32() / 100.0)
+        assert std.f32.hypot(c.x, c.y) + c.r <= 1.0001
+        assert c.r >= last
+        last = c.r
+    }
+    let end = colour(1.0)
+    assert near(end.x, 0.0) && near(end.y, 0.0) && near(end.r, 1.0)
+}
+
+test "blood covers line completely and then leaves" {
+    for i in 0..drips() {
+        let before = drip(1.5, i)
+        assert before.top == before.bottom
+        // From above the tallest letter to below the line they stand on.
+        let full = drip(covered_at(), i)
+        assert full.top <= -0.57 && full.bottom >= 0.47
+        let after = drip(handover_at(), i)
+        assert near(after.top, after.bottom)
+    }
+    assert swapped(1.5) == 0.0 && swapped(covered_at()) == 1.0
+}
+
+test "the letters come one after another" {
+    let times: Vec<f32> = [1.0, 1.1, 1.2]
+    for t in times {
+        for i in 1..name().len() { assert letter(t, i).seen <= letter(t, i - 1).seen }
+    }
+}
+
+test "it ends and a slow start does not swallow it" {
+    let r = Reveal {}
+    let .Some(t) = r.step(5.0) else { assert false }
+    assert t <= longest_step()
+    let n: u32 = 0
+    while r.step(1.0 / 60.0) is .Some(_) { n += 1 }
+    assert n >= 250 && n <= 260
+    assert r.step(0.0) == .None
+}
+
+test "it plays only at a launch that may move" {
+    assert wanted(false, true, true, false)
+    assert !wanted(true, true, true, false)
+    assert !wanted(false, false, true, false)
+    assert !wanted(false, true, false, false)
+    assert wanted(false, true, false, true)
+    assert !wanted(true, true, true, true)
+}

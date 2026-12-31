@@ -1,0 +1,18 @@
+namespace nightrust.app
+
+test "the level rises fast and falls slowly" {
+    assert follow(0.0, 1.0, 0.01) > 0.17 && follow(1.0, 0.0, 0.01) > 0.96
+    assert follow(0.2, 0.8, 1.0) == 0.8
+    assert mouse_wait(0.0) == 9 && mouse_wait(0.02) == 0
+}
+
+test "the meter opens and reads" {
+    provide { std.Unsafe, All } {
+        nightrust.media.com_init_window()
+        let m = Meter {}
+        let level = m.read(0.016)
+        assert level >= 0.0 && level <= 1.0 && m.opened > 0.0
+        m.close()
+        assert m.meter == 0
+    }
+}

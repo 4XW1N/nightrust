@@ -1,0 +1,100 @@
+namespace nightrust.keys
+
+test "the place is told only when Windows would be wrong" {
+    let told = Line { position: 10.0, length: 200.0, playing: true, at: 100.0 }
+    assert !told.outdated(line_at(12.0, 200.0, true, 102.0))
+    // A jump, a pause, a new length, a while.
+    assert told.outdated(line_at(90.0, 200.0, true, 102.0))
+    assert told.outdated(line_at(12.0, 200.0, false, 102.0))
+    assert told.outdated(line_at(12.0, 180.0, true, 102.0))
+    assert told.outdated(line_at(14.5, 200.0, true, 104.5))
+    let paused = line_at(10.0, 200.0, false, 100.0)
+    assert !paused.outdated(line_at(10.0, 200.0, false, 160.0))
+    assert paused.outdated(line_at(50.0, 200.0, false, 160.0))
+}
+
+test "keys say what they want" {
+    assert command(1, false) is .Some(.Toggle) && command(1, true) is .None
+    assert command(2, true) is .Some(.Toggle) && command(2, false) is .None
+    assert command(3, true) is .Some(.Next) && command(4, false) is .Some(.Previous)
+    assert command(0, true) is .None && command(5, true) is .None
+}
+
+@repr(C) @derive(Copy)
+struct Message { window: u64 = 0, message: u32 = 0, a: u64 = 0, b: i64 = 0, time: u32 = 0, x: i32 = 0, y: i32 = 0, more: u32 = 0 }
+
+extern service Desk {
+    fn create(ex: u32, @ptr class: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, module: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn destroy(w: u64) -> i32 = "DestroyWindow"
+    fn next(mut m: Message, w: u64, from: u32, to: u32, take: u32) -> i32 = "PeekMessageW"
+    fn dispatch(m: Message) -> i64 = "DispatchMessageW"
+}
+
+fn wanted() -> u32 { 0x8003 }
+
+// Runs the window for this long, and gives the last message it got as its code and value.
+fn pump(ms: u64) -> (u64, i64) needs { Desk, nightrust.winrt.Rt } {
+    let got: (u64, i64) = (0, 0)
+    for _ in 0..ms / 10 {
+        let m = Message {}
+        while Desk.next(mut m, 0, 0, 0, 1) != 0 {
+            if m.message == wanted() { got = (m.a, m.b) }
+            let _ = Desk.dispatch(m)
+        }
+        nightrust.winrt.Rt.sleep(10)
+    }
+    got
+}
+
+fn sessions() -> u64 needs { nightrust.winrt.Rt, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let makers = nightrust.winrt.factory("Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager", "2050c4ee-11a0-57de-aed7-c97c70338245")?
+    nightrust.winrt.result(nightrust.winrt.given(makers, 6)?)?
+}
+
+// The session that plays this title, or 0.
+fn find(manager: u64, title: str) -> u64 needs { nightrust.winrt.Rt, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let all = nightrust.winrt.given(manager, 7)?
+    for i in 0..nightrust.winrt.whole(all, 7)? {
+        let s: u64 = 0
+        nightrust.gpu.ok(nightrust.winrt.Rt.nth(nightrust.gpu.at(all, 6), all, i, mut s))?
+        let props = nightrust.winrt.result(nightrust.winrt.given(s, 7)?)?
+        if nightrust.winrt.text(props, 6)? == title { return s }
+    }
+    0
+}
+
+test "Windows shows the place and can change it" {
+    provide { std.Unsafe, std.sys.Clock.Live, Desk, Smtc, nightrust.handler.Back, nightrust.media.Pictures, nightrust.gpu.Gpu, nightrust.winrt.Rt } {
+        nightrust.media.com_init()
+        let window = Desk.create(0, nightrust.web.wide("STATIC"), nightrust.web.wide("place test"), 0x8000_0000, 0, 0, 10, 10, 0, 0, 0, 0)
+        assert window != 0
+        let k = keys(window, wanted())?
+        k.tell(.Some(Playing { title: "Place test", artist: "Nobody", art: "" }), true)?
+        k.tell_place(42.0, 200.0, true)?
+        let _ = pump(1500)
+        let manager = sessions()?
+        let s = find(manager, "Place test")?
+        assert s != 0
+        let line = nightrust.winrt.given(s, 8)?
+        assert nightrust.winrt.long(line, 10)? == 420_000_000
+        assert nightrust.winrt.long(line, 7)? == 2_000_000_000
+        assert nightrust.winrt.long(line, 11)? > 0
+        let controls = nightrust.winrt.given(nightrust.winrt.given(s, 9)?, 6)?
+        assert nightrust.winrt.flag(controls, 20)?
+        // A jump asked for elsewhere arrives at the window, and so does a key.
+        let asked: u64 = 0
+        nightrust.gpu.ok(nightrust.winrt.Rt.move_to(nightrust.gpu.at(s, 24), s, 900_000_000, mut asked))?
+        let jump = pump(1500)
+        assert jump.0 == seek() && jump.1 == 90_000
+        nightrust.winrt.finish(asked)?
+        let next = nightrust.winrt.given(s, 16)?
+        assert pump(1000).0 == 3
+        nightrust.winrt.finish(next)?
+        k.tell(.None, false)?
+        k.close()
+        let _ = Desk.destroy(window)
+    }
+}
+
+/// What was last told to Windows.
+fn line_at(p: f32, n: f32, on: bool, at: f64) -> Line { Line { position: p, length: n, playing: on, at: at } }

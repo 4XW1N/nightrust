@@ -1,0 +1,63 @@
+namespace nightrust.motion
+
+struct Case {
+    feel: Feel
+    to: f32
+    past: bool
+}
+
+test "everything arrives and rests" {
+    let cases: Vec<Case> = [
+        Case { feel: .Fade, to: 1.0, past: false },
+        Case { feel: .Open, to: 1.0, past: false },
+        Case { feel: .Snappy, to: 1.0, past: true },
+        Case { feel: .Glide, to: 300.0, past: false },
+        Case { feel: .Lead, to: 300.0, past: true },
+        Case { feel: .Trail, to: 300.0, past: true },
+    ]
+    // Also at the few frames a second of a busy computer.
+    let times: Vec<f32> = [1.0 / 144.0, 1.0 / 60.0, 0.1]
+    for c in cases {
+        for dt in times {
+            let m = Motion { on: true }
+            m.step(dt)
+            assert m.to(1, 0.0, c.feel) == 0.0
+            assert !m.busy
+            let most: f32 = 0.0
+            let time: f32 = 0.0
+            let x: f32 = 0.0
+            let moving = true
+            while moving {
+                m.step(dt)
+                x = m.to(1, c.to, c.feel)
+                most = std.f32.max(most, x)
+                time += dt
+                assert time < 1.2
+                moving = m.busy
+            }
+            assert x == c.to
+            let room: f32 = if c.past { 1.25 } else { 1.005 }
+            assert most <= c.to * room
+        }
+    }
+}
+
+test "without animations nothing moves" {
+    let m = Motion {}
+    m.begin(0.0)
+    m.to(1, 0.0, .Snappy)
+    assert m.to(1, 1.0, .Snappy) == 1.0
+    assert m.age(2) >= longest_age()
+    assert !m.busy
+}
+
+test "what was not drawn starts afresh" {
+    let m = Motion { on: true }
+    m.step(0.1)
+    m.to(1, 0.0, .Glide)
+    m.age(2)
+    m.step(0.1)
+    m.step(0.1)
+    assert m.to(1, 50.0, .Glide) == 50.0
+    assert m.age(2) == 0.0
+}

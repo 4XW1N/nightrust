@@ -1,0 +1,43 @@
+namespace nightrust.media
+
+fn put(mut out: Vec<u8>, v: u32, n: u64) {
+    let left = v
+    for _ in 0..n {
+        out.push((left & 255).to_u8())
+        left = left >> 8
+    }
+}
+
+// A BMP file of 4 by 2: the upper row is red, the lower one blue.
+fn small_file() -> Vec<u8> {
+    let out: Vec<u8> = [66, 77]
+    for v in [78u32, 0, 54, 40, 4, 2] { put(mut out, v, 4) }
+    put(mut out, 1, 2)
+    put(mut out, 24, 2)
+    for v in [0u32, 24, 0, 0, 0, 0] { put(mut out, v, 4) }
+    for _ in 0..4 { put(mut out, 0x0000FF, 3) }
+    for _ in 0..4 { put(mut out, 0xFF0000, 3) }
+    out
+}
+
+test "pictures become pixels" {
+    provide { std.Unsafe, nightrust.gpu.Gpu, Pictures } {
+        let c = decode(small_file())?
+        assert c.w == 4 && c.h == 2 && c.bgra.len() == 32
+        assert c.bgra[0] == 0 && c.bgra[2] == 255 && c.bgra[3] == 255
+        assert c.bgra[28] == 255 && c.bgra[30] == 0 && c.bgra[31] == 255
+        let half = decode_to(small_file(), 2)?
+        assert half.w == 2 && half.h == 1 && half.bgra.len() == 8
+    }
+}
+
+test "damaged pictures are refused" {
+    provide { std.Unsafe, nightrust.gpu.Gpu, Pictures } {
+        let bad: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8]
+        let none: Vec<u8> = []
+        let refused = try { let _ = decode(bad)?; false } catch { nightrust.gpu.Broken { .. } => true }
+        assert refused
+        let empty = try { let _ = decode(none)?; false } catch { nightrust.gpu.Broken { .. } => true }
+        assert empty
+    }
+}

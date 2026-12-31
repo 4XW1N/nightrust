@@ -1,0 +1,107 @@
+namespace nightrust.media
+
+test "lyrics wait while the sound is stuck" {
+    let s = Stall {}
+    assert s.off(1, true, false, 0.25) == 0.0
+    assert s.off(1, true, false, 0.25) == 0.0
+    // Stuck: the time before it was noticed counts too, then every moment that passes.
+    assert s.off(1, true, true, 0.25) == 1.5
+    assert s.off(1, true, true, 0.25) == 1.75
+    // Moving again: the lyrics carry on from where the sound is.
+    assert s.off(1, true, false, 0.25) == 1.75
+    // A fresh position from the player needs no correction.
+    assert s.off(2, true, false, 0.25) == 0.0
+    // An ordinary pause takes nothing off.
+    assert s.off(2, false, true, 0.25) == 0.0
+    assert s.off(2, false, true, 0.25) == 0.0
+}
+
+test "players are told apart" {
+    assert kind("Spotify.exe") == .Spotify
+    assert kind("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify") == .Spotify
+    assert kind("Chrome") == .Browser
+    assert kind("308046B0AF4A39CB") == .Browser
+    assert kind("Chrome._crx_cinhimbnkkaeohfgghhklpknlkffjgod") == .YouTubeMusic
+    assert kind("nightrust.exe") == .Nightrust
+    assert kind("vlc.exe") == .Other
+}
+
+test "wide text comes back whole" {
+    let units: Vec<u32> = []
+    for u in nightrust.web.wide("Añ中😀") { if u != 0 { units.push(u.to_u32()) } }
+    assert nightrust.winrt.from_wide(units) == "Añ中😀"
+    assert nightrust.winrt.from_wide([0xD800u32, 65]) == "\u{FFFD}A"
+}
+
+test "covers in other sizes" {
+    assert nightrust.library.sized("https://lh3.googleusercontent.com/a=w60-h60-l90-rj", 1000) == "https://lh3.googleusercontent.com/a=w1000-h1000-l90-rj"
+    assert nightrust.library.sized("https://i.scdn.co/image/ab67616d00004851abc", 1000) == "https://i.scdn.co/image/ab67616d0000b273abc"
+    assert nightrust.library.sized("https://i.ytimg.com/vi/x/hq720.jpg", 1000) == "https://i.ytimg.com/vi/x/hq720.jpg"
+}
+
+fn song(title: str, duration: f32) -> nightrust.lyrics.Track { nightrust.lyrics.Track { title: title.clone(), artist: "OneRepublic", duration: duration } }
+
+test "a longer length asks for lyrics again but keeps the cover" {
+    let m = media(true)
+    let a = song("One", 0.0)
+    m.report(a, true, 1.0, 5.0, false, m.change(a))
+    m.show(Cover { w: 1, h: 1, bgra: [10, 20, 30, 255] }, true)
+    let b = song("One", 200.0)
+    assert m.change(b) is .Duration
+    m.report(b, true, 2.0, 6.0, false, m.change(b))
+    assert std.sync.Mutex.with(m.state, { mut s => s.cover is .Some(_) && s.songs == 2 && s.position == 2.0 })
+    assert m.change(b) is .None
+    let c = song("Two", 200.0)
+    m.report(c, true, 0.0, 7.0, false, m.change(c))
+    assert std.sync.Mutex.with(m.state, { mut s => s.cover is .None && s.palette is .None })
+    assert std.sync.Channel.len(m.texts) == 3
+    m.stop()
+    Media.free(move m)
+}
+
+test "online: our own player gets lyrics and a cover" {
+    provide { std.Unsafe, std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks, nightrust.segment.Icu, nightrust.web.WinHttp, nightrust.web.Web.Windows, Pictures, nightrust.gpu.Gpu, nightrust.winrt.Rt } {
+        let m = media(false)
+        std.sync.Mutex.with(m.own, { mut o => o = .Some(Own { track: song("Counting Stars", 257.0), playing: true, position: 12.0, at: seconds(), art: "" }) })
+        let done = false
+        scope {
+            let watching = fork { m.watch() }
+            let texts = fork { m.find_texts("/lyrics") }
+            let pictures = fork { m.find_pictures() }
+            for _ in 0..200 {
+                done = std.sync.Mutex.with(m.state, { mut s => s.song is .Some(_) && s.cover is .Some(_) && s.own && s.seeks })
+                if done { break }
+                nightrust.winrt.Rt.sleep(100)
+            }
+            m.stop()
+            std.tasks.Task.join_ok(move watching)
+            std.tasks.Task.join_ok(move texts)
+            std.tasks.Task.join_ok(move pictures)
+        }
+        assert done
+        Media.free(move m)
+    }
+}
+
+test "live: what Windows says is playing" {
+    provide { std.Unsafe, std.sys.SystemStdio, std.sys.Clock.Live, Pictures, nightrust.gpu.Gpu, nightrust.winrt.Rt } {
+        com_init()
+        let m = media(true)
+        let w = Watcher { last: seconds() }
+        let answered = try {
+            for _ in 0..4 { w.poll(m, .None)? }
+            true
+        } catch { nightrust.gpu.Broken { .. } => false }
+        std.sys.Stdio.eprintln(std.sync.Mutex.with(m.state, { mut s => s.line(seconds()) }))
+        nightrust.gpu.release(w.manager)
+        m.stop()
+        Media.free(move m)
+        assert answered
+    }
+}
+
+test "live: the report ends by itself" {
+    provide { std.Unsafe, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.MemFs, std.tasks.PoolTasks, Pictures, nightrust.gpu.Gpu, nightrust.winrt.Rt, nightrust.segment.Icu, nightrust.web.WinHttp, nightrust.web.Web.Windows } {
+        report(1, true, "/lyrics")
+    }
+}

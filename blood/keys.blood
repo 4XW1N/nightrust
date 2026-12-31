@@ -1,0 +1,173 @@
+// Tells Windows what the built-in player plays, so the keyboard's media keys and the volume flyout control it,
+// and other programs can show how far the song is.
+namespace nightrust.keys
+
+pub struct Keys {
+    controls: u64,
+    timeline: u64,
+    told: Option<Told> = .None,
+    line: Option<Line> = .None,
+}
+
+// As last told to Windows.
+@derive(Eq)
+struct Told { title: str, artist: str, playing: bool }
+
+// The song's place and length in seconds, as last told to Windows.
+@derive(Copy)
+struct Line { position: f32, length: f32, playing: bool, at: f64 }
+
+// The message code for a jump within the song. Its second parameter is the place in milliseconds.
+pub fn seek() -> u64 { 5 }
+
+// Whether Windows, which counts on by itself while a song plays, needs to hear the place again.
+fn Line.outdated(l: Line, now: Line) -> bool {
+    let passed = (now.at - l.at).to_f32()
+    let expected = l.position + if l.playing { passed } else { 0.0 }
+    l.playing != now.playing
+        || std.f32.abs(l.length - now.length) > 0.05
+        || std.f32.abs(expected - now.position) > 0.75
+        // Some programs only show the place they were last told.
+        || (now.playing && passed >= 4.0)
+}
+
+fn span(seconds: f32) -> i64 { if seconds > 0.0 { (seconds.to_f64() * 1e7).to_i64() } else { 0 } }
+
+// What a message from `Keys` asks for. None for a message that means nothing.
+pub fn command(code: u64, playing: bool) -> Option<nightrust.music.Command> {
+    // Play and pause say what they want, a toggle does not.
+    if (code == 1 && !playing) || (code == 2 && playing) { return .Some(.Toggle) }
+    if code == 3 { return .Some(.Next) }
+    if code == 4 { return .Some(.Previous) }
+    .None
+}
+
+pub extern service Smtc {
+    @indirect fn for_window(f: u64, this: u64, window: u64, @ptr id: [u32], mut out: u64) -> i32
+    @indirect fn flag(f: u64, this: u64, v: u8) -> i32
+    @indirect fn whole(f: u64, this: u64, v: u32) -> i32
+    @indirect fn long(f: u64, this: u64, v: i64) -> i32
+    @indirect fn object(f: u64, this: u64, v: u64) -> i32
+    @indirect fn on(f: u64, this: u64, handler: u64, mut token: i64) -> i32
+    fn activate(name: u64, mut out: u64) -> i32 = "RoActivateInstance"
+}
+
+fn flag(o: u64, n: u64, v: bool) needs { Smtc, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    nightrust.gpu.ok(Smtc.flag(nightrust.gpu.at(o, n), o, if v { 1 } else { 0 }))?
+}
+fn whole(o: u64, n: u64, v: u32) needs { Smtc, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } { nightrust.gpu.ok(Smtc.whole(nightrust.gpu.at(o, n), o, v))? }
+fn long(o: u64, n: u64, v: i64) needs { Smtc, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } { nightrust.gpu.ok(Smtc.long(nightrust.gpu.at(o, n), o, v))? }
+fn object(o: u64, n: u64, v: u64) needs { Smtc, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } { nightrust.gpu.ok(Smtc.object(nightrust.gpu.at(o, n), o, v))? }
+fn on(o: u64, n: u64, handler: u64) needs { Smtc, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let token: i64 = 0
+    nightrust.gpu.ok(Smtc.on(nightrust.gpu.at(o, n), o, handler, mut token))?
+}
+fn words(o: u64, n: u64, s: str) needs { Smtc, nightrust.winrt.Rt, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let h = nightrust.winrt.string(s)
+    defer { let _ = nightrust.winrt.Rt.drop_text(h) }
+    object(o, n, h)?
+}
+
+// Buttons arrive at `window` as `message`, with the code for `command` in its first parameter.
+pub fn keys(window: u64, message: u32) -> Keys needs { Smtc, nightrust.handler.Back, nightrust.winrt.Rt, nightrust.gpu.Gpu, std.Unsafe } fails { nightrust.gpu.Broken } {
+    let interop = nightrust.winrt.factory("Windows.Media.SystemMediaTransportControls", "ddb0472d-c911-4a1f-86d9-dc3d71a95f5a")?
+    defer nightrust.gpu.release(interop)
+    let c: u64 = 0
+    nightrust.gpu.ok(Smtc.for_window(nightrust.gpu.at(interop, 6), interop, window, nightrust.gpu.guid("99fa3ff4-1742-42a6-902e-087d41f965ec"), mut c))?
+    errdefer nightrust.gpu.release(c)
+    flag(c, 11, false)?
+    for n in [13u64, 17, 27, 25] { flag(c, n, true)? }
+    on(c, 32, nightrust.handler.handler(.MediaKey, "0557e996-7b23-5bae-aa81-ea0d671143a4", [window, message.to_u64(), 0]))?
+    let line = nightrust.gpu.ask(c, "ea98d2f6-7f3c-4af2-a586-72889808efb1")?
+    errdefer nightrust.gpu.release(line)
+    on(line, 13, nightrust.handler.handler(.MediaKey, "44e34f15-bdc0-50a7-ace4-39e91fb753f1", [window, message.to_u64(), 1]))?
+    Keys { controls: c, timeline: line }
+}
+
+pub fn Keys.close(k: Keys) needs { nightrust.gpu.Gpu } {
+    nightrust.gpu.release(k.timeline)
+    nightrust.gpu.release(k.controls)
+}
+
+// Passes on the place in the song, when Windows would otherwise have it wrong.
+pub fn Keys.tell_place(mut k: Keys, position: f32, length: f32, playing: bool) needs { Smtc, nightrust.winrt.Rt, nightrust.gpu.Gpu, std.sys.Clock } fails { nightrust.gpu.Broken } {
+    if k.told is .None { return }
+    let now = Line { position: position, length: length, playing: playing, at: nightrust.media.seconds() }
+    if k.line is .Some(l) { if !l.outdated(now) { return } }
+    let name = nightrust.winrt.string("Windows.Media.SystemMediaTransportControlsTimelineProperties")
+    let plain: u64 = 0
+    let r = Smtc.activate(name, mut plain)
+    let _ = nightrust.winrt.Rt.drop_text(name)
+    nightrust.gpu.ok(r)?
+    defer nightrust.gpu.release(plain)
+    let line = nightrust.gpu.ask(plain, "5125316a-c3a2-475b-8507-93534dc88f15")?
+    defer nightrust.gpu.release(line)
+    long(line, 7, 0)?
+    long(line, 11, 0)?
+    long(line, 15, span(if position < length { position } else { length }))?
+    long(line, 13, span(length))?
+    long(line, 9, span(length))?
+    object(k.timeline, 12, line)?
+    k.line = .Some(now)
+}
+
+pub struct Playing { pub title: str, pub artist: str, pub art: str }
+
+// Passes on the song, but only when something changed. None takes NightRust off the list.
+pub fn Keys.tell(mut k: Keys, song: Option<Playing>, playing: bool) needs { Smtc, nightrust.winrt.Rt, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let .Some(s) = song else {
+        if k.told is .None { return }
+        k.told = .None
+        k.line = .None
+        flag(k.controls, 11, false)?
+        return
+    }
+    let now = Told { title: s.title.clone(), artist: s.artist.clone(), playing: playing }
+    let same = false
+    if k.told is .Some(t) {
+        if t == now { return }
+        same = t.title == now.title && t.artist == now.artist
+    }
+    k.told = .Some(now)
+    flag(k.controls, 11, true)?
+    // 3 plays, 4 is paused.
+    whole(k.controls, 7, if playing { 3 } else { 4 })?
+    if same { return }
+    k.line = .None
+    let shown = nightrust.winrt.given(k.controls, 8)?
+    defer nightrust.gpu.release(shown)
+    nightrust.gpu.ok(nightrust.gpu.Gpu.call(nightrust.gpu.at(shown, 16), shown))?
+    // Music.
+    whole(shown, 7, 1)?
+    let music = nightrust.winrt.given(shown, 12)?
+    defer nightrust.gpu.release(music)
+    words(music, 7, s.title)?
+    words(music, 11, s.artist)?
+    if picture(s.art) is .Some(p) {
+        defer nightrust.gpu.release(p)
+        object(shown, 11, p)?
+    }
+    nightrust.gpu.ok(nightrust.gpu.Gpu.call(nightrust.gpu.at(shown, 17), shown))?
+}
+
+// Windows' reference to the picture at an address, or None when that is no address.
+fn picture(url: str) -> Option<u64> needs { nightrust.winrt.Rt, nightrust.gpu.Gpu } {
+    if url.is_empty() { return .None }
+    try {
+        let uris = nightrust.winrt.factory("Windows.Foundation.Uri", "44a9796f-723e-4fdf-a218-033e75b0c084")?
+        defer nightrust.gpu.release(uris)
+        let text = nightrust.winrt.string(url)
+        defer { let _ = nightrust.winrt.Rt.drop_text(text) }
+        let uri = made(uris, 6, text)?
+        defer nightrust.gpu.release(uri)
+        let streams = nightrust.winrt.factory("Windows.Storage.Streams.RandomAccessStreamReference", "857309dc-3fbf-4e7d-986f-ef3b1a07a964")?
+        defer nightrust.gpu.release(streams)
+        .Some(made(streams, 7, uri)?)
+    } catch { nightrust.gpu.Broken { .. } => .None }
+}
+
+fn made(o: u64, n: u64, from: u64) -> u64 needs { nightrust.winrt.Rt, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let out: u64 = 0
+    nightrust.gpu.ok(nightrust.winrt.Rt.from_object(nightrust.gpu.at(o, n), o, from, mut out))?
+    out
+}

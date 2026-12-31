@@ -1,0 +1,385 @@
+// Finding the lyrics of a song: the ones kept on disk, LRCLIB, and NetEase for word timings.
+namespace nightrust.lyrics
+
+pub enum Status {
+    Idle,
+    Searching,
+    Found { word_sync: bool, loose: bool },
+    Missing,
+    Offline,
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+struct Record {
+    id: u64 = 0,
+    track_name: Option<str> = .None,
+    artist_name: Option<str> = .None,
+    duration: Option<f32> = .None,
+    has_word_sync: bool = false,
+    synced_lyrics: Option<str> = .None,
+    lyricsfile: Option<str> = .None,
+    // NetEase's word timings.
+    yrc: Option<str> = .None,
+}
+
+// What is kept on disk for a track.
+@derive(std.Json, Eq)
+struct Cached {
+    base: Record,
+    // Another recording of the song whose word timings are borrowed.
+    donor: Option<Record>,
+    loose: bool,
+    // NetEase has been asked for word timings too.
+    asked: bool = false,
+}
+
+fn parse(r: Record) -> Option<Song> needs { nightrust.segment.Icu } {
+    if r.lyricsfile is .Some(t) {
+        if from_lyricsfile(t) is .Some(s) { return .Some(s) }
+    }
+    if r.yrc is .Some(t) {
+        if from_yrc(t) is .Some(s) { return .Some(s) }
+    }
+    if r.synced_lyrics is .Some(t) { return from_lrc(t) }
+    .None
+}
+
+fn timed(r: Record) -> bool needs { nightrust.segment.Icu } {
+    let .Some(s) = parse(r) else { return false }
+    s.word_sync
+}
+
+fn Cached.song(c: Cached) -> Option<Song> needs { nightrust.segment.Icu } {
+    let .Some(song) = parse(c.base) else { return .None }
+    if !song.word_sync {
+        if c.donor is .Some(d) {
+            if parse(d) is .Some(donor) { song = song.borrow_words(donor) }
+        }
+    }
+    song.loose = c.loose
+    .Some(song)
+}
+
+// "A & B", "A, B", "A feat. B" -> "A".
+pub fn main_artist(s: str) -> str {
+    let cut = s.len()
+    for sep in [" & ", ", ", " feat", " ft.", " x ", " и ", " and "] {
+        // The text before the first one.
+        let before = std.text.split_once(s, sep) ?? std.text.Pair { before: s.clone(), after: "" }
+        if before.before.len() < cut { cut = before.before.len() }
+    }
+    tidy(s[0..cut])
+}
+
+// Same length, give or take different fades and silence.
+pub fn close() -> f32 { 6.0 }
+// Beyond this it is not the same song at all, or an advert is playing.
+fn far() -> f32 { 40.0 }
+
+@derive(std.Json)
+struct NetSearch { result: Option<NetResult> }
+@derive(std.Json)
+struct NetResult { songs: Vec<NetSong> = [] }
+@derive(std.Json)
+struct NetSong {
+    id: u64,
+    name: str,
+    artists: Vec<NetArtist> = [],
+    // In milliseconds.
+    duration: f32 = 0.0,
+}
+@derive(std.Json)
+struct NetArtist { name: str = "" }
+@derive(std.Json)
+struct NetLyrics { yrc: Option<NetText> }
+@derive(std.Json)
+struct NetText { lyric: Option<str> }
+
+// How far two lengths are apart; nothing when the player gave none.
+fn apart(length: f32, t: Track) -> f32 {
+    if t.duration > 1.0 { std.f32.abs(length - t.duration) } else { 0.0 }
+}
+
+fn order(off: f32) -> u64 { if off < 1e9 { (off * 1000.0).to_u64() } else { 1_000_000_000_000 } }
+
+fn within(a: str, b: str) -> bool { !a.is_empty() && !b.is_empty() && (a.contains(b) || b.contains(a)) }
+
+// The songs of a NetEase search that are this track, the closest in length first.
+fn same_songs(found: Vec<NetSong>, t: Track) -> Vec<Record> {
+    let title = simplify(t.title)
+    let artist = simplify(main_artist(t.artist))
+    let good: Vec<NetSong> = []
+    let others: Vec<NetSong> = []
+    for s in found {
+        if title.is_empty() || simplify(clean_title(s.name)) != title || apart(s.duration / 1000.0, t) >= close() { continue }
+        let by = false
+        for a in s.artists {
+            if within(simplify(a.name), artist) { by = true }
+        }
+        if by { good.push(s.clone()) } else { others.push(s.clone()) }
+    }
+    // The artist may be listed in another script; then the length must tell. Covers look the same,
+    // so this is only for when nothing carries the artist's name.
+    if good.len() == 0 && t.duration > 1.0 {
+        for s in others {
+            let script = apart(s.duration / 1000.0, t) < 2.0
+            for a in s.artists {
+                if a.name.is_ascii() == t.artist.is_ascii() { script = false }
+            }
+            if script { good.push(s.clone()) }
+        }
+    }
+    let out: Vec<Record> = []
+    for s in good {
+        let by: Option<str> = if s.artists.len() > 0 { .Some(s.artists[0].name.clone()) } else { .None }
+        out.push(Record { id: s.id, artist_name: by, track_name: .Some(s.name.clone()), duration: .Some(s.duration / 1000.0) })
+    }
+    out.sort_by_key(|r| order(apart(r.duration ?? 0.0, t)))
+    out
+}
+
+fn pair(key: str, value: str) -> nightrust.web.Pair { nightrust.web.Pair { key: key.clone(), value: value.clone() } }
+
+fn unreadable() -> nightrust.web.Unreachable { nightrust.web.Unreachable { why: "an answer that can't be read" } }
+
+// Word timings from NetEase Cloud Music. Lyrics timed by line may be waiting, so it gets little time.
+fn netease(t: Track) -> Option<Record> needs { nightrust.web.Web, nightrust.segment.Icu } fails { nightrust.web.Unreachable } {
+    let who = main_artist(t.artist)
+    let words = "${t.title} $who"
+    let at = nightrust.web.address("/api/search/get", [pair("s", words), pair("type", "1"), pair("limit", "10"), pair("offset", "0")])
+    let body = nightrust.web.Web.get("music.163.com", at, 4000)? ?? ""
+    let found = try { std.json.decode<NetSearch>(body)? } catch { std.json.Bad { .. } => { fail unreadable() } }
+    let songs: Vec<NetSong> = if found.result is .Some(r) { r.songs.clone() } else { [] }
+    let tried: u64 = 0
+    for r in same_songs(songs, t) {
+        if tried == 3 { break }
+        tried += 1
+        let path = "/api/song/lyric/v1?id=${r.id}&cp=false&lv=0&kv=0&tv=0&rv=0&yv=0&ytv=0&yrv=0"
+        let text = nightrust.web.Web.get("music.163.com", path, 4000)? ?? ""
+        let l = try { std.json.decode<NetLyrics>(text)? } catch { std.json.Bad { .. } => { fail unreadable() } }
+        let full = r.clone()
+        if l.yrc is .Some(y) { full.yrc = y.lyric.clone() }
+        if timed(full) { return .Some(full) }
+    }
+    .None
+}
+
+// Adds NetEase's word timings to what LRCLIB had, keeping LRCLIB's text and line starts if they fit.
+fn with_words(had: Option<Cached>, net: Record, duration: f32) -> Cached needs { nightrust.segment.Icu } {
+    let alone = Cached { base: net.clone(), donor: .None, loose: false, asked: true }
+    let .Some(old) = had else { return alone }
+    if old.loose { return alone }
+    let mixed = Cached { base: old.base.clone(), donor: .Some(net.clone()), loose: false, asked: true }
+    let same_length = duration <= 1.0 || std.f32.abs((net.duration ?? 0.0) - duration) < 2.0
+    if same_length {
+        let fits = false
+        if parse(old.base) is .Some(b) {
+            if parse(net) is .Some(d) { fits = b.borrow_words(d).word_sync }
+        }
+        if !fits { return alone }
+    }
+    mixed
+}
+
+fn read_kept(path: str) -> Option<Cached> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.is_empty() { return .None }
+    let c: Option<Cached> = try { .Some(std.json.decode<Cached>(text)?) } catch { std.json.Bad { .. } => .None }
+    c
+}
+
+// Saves what was found for a track, so it is looked up once.
+fn keep(dir: str, path: str, c: Cached) -> Option<Song> needs { std.sys.Fs, nightrust.segment.Icu } {
+    let .Some(song) = c.song() else { return .None }
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    std.sys.Fs.write_atomic(path, std.json.encode(c)) ?? ()
+    .Some(song)
+}
+
+// Blocking lookup. Fails when the network did; None means there are no synced lyrics.
+pub fn fetch(raw: Track, dir: str) -> Option<Song> needs { nightrust.web.Web, std.sys.Fs, nightrust.segment.Icu } fails { nightrust.web.Unreachable } {
+    let t = normalize(raw)
+    let name = cache_name(t)
+    let path = "$dir/$name"
+    let had: Option<Cached> = .None
+    let trouble: Option<nightrust.web.Unreachable> = .None
+    if read_kept(path) is .Some(c) {
+        if c.song() is .Some(song) {
+            if c.asked || song.word_sync { return .Some(song) }
+            had = .Some(c.clone())
+        }
+    }
+    if had is .None {
+        try { had = lrclib(t)? } catch { e => { trouble = .Some(e) } }
+    }
+    if had is .Some(c) {
+        if c.song() is .Some(s) {
+            if s.word_sync { return keep(dir, path, c) }
+        }
+    }
+    let asked = true
+    let net: Option<Record> = .None
+    try { net = netease(t)? } catch { nightrust.web.Unreachable { .. } => { asked = false } }
+    if net is .Some(n) { return keep(dir, path, with_words(had, n, t.duration)) }
+    if had is .Some(c) {
+        // Unreachable: asked again the next time the song plays.
+        let kept = c.clone()
+        kept.asked = asked
+        return keep(dir, path, kept)
+    }
+    if trouble is .Some(e) { fail e.clone() }
+    .None
+}
+
+fn ask(path: str) -> Option<str> needs { nightrust.web.Web } fails { nightrust.web.Unreachable } {
+    nightrust.web.Web.get("lrclib.net", path, 12000)?
+}
+
+fn read_record(text: Option<str>) -> Option<Record> {
+    let .Some(s) = text else { return .None }
+    let r: Option<Record> = try { .Some(std.json.decode<Record>(s)?) } catch { std.json.Bad { .. } => .None }
+    r
+}
+
+fn read_records(text: Option<str>) -> Vec<Record> {
+    let .Some(s) = text else { return [] }
+    let r: Vec<Record> = try { std.json.decode<Vec<Record>>(s)? } catch { std.json.Bad { .. } => [] }
+    r
+}
+
+// Search results can leave out the word timings.
+fn full(r: Record) -> Record needs { nightrust.web.Web } {
+    if r.lyricsfile is .Some(_) { return r.clone() }
+    let more: Option<str> = try { ask("/api/get/${r.id}")? } catch { nightrust.web.Unreachable { .. } => .None }
+    read_record(more) ?? r.clone()
+}
+
+fn usable(r: Record) -> bool { r.synced_lyrics is .Some(_) || r.lyricsfile is .Some(_) }
+fn wordy(r: Record) -> bool { r.has_word_sync || r.lyricsfile is .Some(_) }
+
+fn first_wordy(all: Vec<Record>, limit: f32, t: Track) -> Option<u64> {
+    for i in 0..all.len() {
+        if wordy(all[i]) && apart(all[i].duration ?? 0.0, t) < limit { return .Some(i) }
+    }
+    .None
+}
+
+fn lrclib(t: Track) -> Option<Cached> needs { nightrust.web.Web, nightrust.segment.Icu } fails { nightrust.web.Unreachable } {
+    let query = [pair("track_name", t.title), pair("artist_name", t.artist)]
+    let at = nightrust.web.address("/api/get", query)
+    if t.duration > 1.0 {
+        let n = std.f32.round(t.duration).to_i64()
+        at.push("&duration=$n")
+    }
+    let exact = read_record(ask(at)?)
+    let readable = false
+    if exact is .Some(r) {
+        if timed(r) { return .Some(Cached { base: r.clone(), donor: .None, loose: false, asked: false }) }
+        readable = parse(r) is .Some(_)
+    }
+    if !readable { exact = .None }
+    let title = simplify(t.title)
+    let artist = simplify(t.artist)
+    let found: Vec<Record> = []
+    let lead = main_artist(t.artist)
+    for name in [t.artist.clone(), lead.clone()] {
+        let path = nightrust.web.address("/api/search", [pair("track_name", t.title), pair("artist_name", name)])
+        let body: Option<str> = .None
+        // Good line timings in hand beat retrying for better ones.
+        try { body = ask(path)? } catch { e => { if exact is .None { fail e } } }
+        found = []
+        for r in read_records(body) {
+            if usable(r) && within(simplify(r.track_name ?? ""), title) && within(simplify(r.artist_name ?? ""), artist) && apart(r.duration ?? 0.0, t) < far() {
+                found.push(r.clone())
+            }
+        }
+        if found.len() > 0 || name == lead { break }
+    }
+    // Artists are often listed in another script ("宇多田ヒカル"), so the title and length must do.
+    if exact is .None && found.len() == 0 && t.duration > 1.0 {
+        let path = nightrust.web.address("/api/search", [pair("track_name", t.title)])
+        let body: Option<str> = try { ask(path)? } catch { nightrust.web.Unreachable { .. } => .None }
+        for r in read_records(body) {
+            let name = r.artist_name ?? ""
+            if usable(r) && !title.is_empty() && simplify(r.track_name ?? "") == title && name.is_ascii() != t.artist.is_ascii() && apart(r.duration ?? 0.0, t) < 2.0 {
+                found.push(r.clone())
+            }
+        }
+    }
+    found.sort_by_key(|r| order(apart(r.duration ?? 0.0, t)))
+
+    let base = Record {}
+    let loose = false
+    if exact is .Some(r) {
+        base = r.clone()
+    } else {
+        if found.len() == 0 { return .None }
+        let pick: u64 = 0
+        if first_wordy(found, close(), t) is .Some(i) {
+            pick = i
+        } else if apart(found[0].duration ?? 0.0, t) >= close() {
+            loose = true
+            pick = first_wordy(found, 1e30, t) ?? 0
+        }
+        base = full(found[pick])
+        let _ = found.remove(pick) ?? Record {}
+    }
+    let donor: Option<Record> = .None
+    if !timed(base) {
+        if first_wordy(found, 1e30, t) is .Some(i) { donor = .Some(full(found[i])) }
+    }
+    .Some(Cached { base: base, donor: donor, loose: loose, asked: false })
+}
+
+// ---- file names ----
+
+struct Sip { a: u64, b: u64, c: u64, d: u64 }
+
+fn Sip.round(mut s: Sip) {
+    s.a = s.a.wrapping_add(s.b)
+    s.b = s.b.rotate_left(13) ^ s.a
+    s.a = s.a.rotate_left(32)
+    s.c = s.c.wrapping_add(s.d)
+    s.d = s.d.rotate_left(16) ^ s.c
+    s.a = s.a.wrapping_add(s.d)
+    s.d = s.d.rotate_left(21) ^ s.a
+    s.c = s.c.wrapping_add(s.b)
+    s.b = s.b.rotate_left(17) ^ s.c
+    s.c = s.c.rotate_left(32)
+}
+
+// SipHash 1-3 without a key, which named the files of the Rust version: lyrics it saved are still found.
+fn sip(bytes: Vec<u8>) -> u64 {
+    let s = Sip { a: 0x736f6d6570736575, b: 0x646f72616e646f6d, c: 0x6c7967656e657261, d: 0x7465646279746573 }
+    let word: u64 = 0
+    for i in 0..bytes.len() {
+        word = word | (bytes[i].to_u64() << ((i % 8) * 8))
+        if i % 8 == 7 {
+            s.d = s.d ^ word
+            s.round()
+            s.a = s.a ^ word
+            word = 0
+        }
+    }
+    word = word | ((bytes.len() % 256) << 56)
+    s.d = s.d ^ word
+    s.round()
+    s.a = s.a ^ word
+    s.c = s.c ^ 0xff
+    for _i in 0..3 { s.round() }
+    s.a ^ s.b ^ s.c ^ s.d
+}
+
+fn cache_name(t: Track) -> str {
+    let bytes: Vec<u8> = []
+    bytes.push_str(simplify(t.title))
+    bytes.push(0xff)
+    bytes.push_str(simplify(t.artist))
+    bytes.push(0xff)
+    bytes.push_u64_le(std.f32.round(t.duration).to_u64())
+    let name: Vec<u8> = []
+    name.push_hex(sip(bytes), 16, .Lower)
+    name.push_str("-2.json")
+    name.into_str_lossy()
+}

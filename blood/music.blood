@@ -1,0 +1,1142 @@
+// What the built-in player is doing: the queue, the pages of songs and the messages exchanged with
+// the hidden page that makes the sound. Nothing here draws, blocks or reads the clock: whoever owns
+// the player keeps `now` up to date.
+namespace nightrust.music
+
+// A song (`id`) or something that opens a page of songs (`list`).
+@derive(std.Json, Eq)
+pub struct Item {
+    pub id: str = ""
+    pub list: str = ""
+    pub title: str = ""
+    pub artist: str = ""
+    // The artist's page, where the song's row links to it.
+    pub by: str = ""
+    pub album: str = ""
+    pub duration: f32 = 0.0
+    pub art: str = ""
+    // Its place in the queue before that was shuffled.
+    pub place: u32 = 0
+}
+
+// When the music stops by itself.
+@derive(Copy, Eq)
+pub enum Stop {
+    At { time: f64 }
+    SongEnd
+}
+
+@derive(std.Json, Eq)
+pub struct Shelf {
+    pub title: str = ""
+    pub items: Vec<Item> = []
+}
+
+@derive(std.Json, Eq)
+struct Answer {
+    title: str = ""
+    artist: str = ""
+    art: str = ""
+    shelves: Vec<Shelf> = []
+}
+
+@derive(Eq)
+enum Message {
+    Ready { signed_in: bool, zone: str }
+    State { state: i64, id: str, at: f32, length: f32 }
+    Page { n: u32, page: Answer }
+    Failed { n: u32, why: str }
+    Error { code: i64, id: str }
+    Offline
+}
+
+// What the hidden page is told.
+@derive(Eq)
+pub enum Ask {
+    // `page` marks a request that was refused elsewhere, so the page has to answer it.
+    Get { n: u32, what: str, arg: str, page: bool }
+    Load { id: str, at: f32, play: bool }
+    Play
+    Pause
+    Seek { at: f32 }
+    Volume { to: f32 }
+}
+
+pub fn Ask.text(a: Ask) -> str {
+    match a {
+        .Get { n, what, arg, .. } => "{\"do\":\"get\",\"n\":$n,\"what\":${std.json.encode(what)},\"arg\":${std.json.encode(arg)}}",
+        .Load { id, at, play } => "{\"do\":\"load\",\"id\":${std.json.encode(id)},\"at\":${std.json.encode(at)},\"play\":$play}",
+        .Play => "{\"do\":\"play\"}",
+        .Pause => "{\"do\":\"pause\"}",
+        .Seek { at } => "{\"do\":\"seek\",\"at\":${std.json.encode(at)}}",
+        .Volume { to } => "{\"do\":\"volume\",\"to\":${std.json.encode(to)}}",
+    }
+}
+
+fn Ask.is_get(a: Ask) -> bool { a is .Get { .. } }
+fn Ask.is_load(a: Ask) -> bool { a is .Load { .. } }
+fn Ask.number(a: Ask) -> u32 { if a is .Get { n, .. } { n } else { 0 } }
+
+@derive(Eq)
+pub enum Kind {
+    Home
+    Library
+    Search { words: str }
+    List { id: str }
+    // The page of the artist of this song.
+    Artist { song: str }
+    // One shelf of another page, shown in full.
+    Shelf
+    Queue
+}
+
+@derive(Eq)
+pub enum Load {
+    Waiting
+    Done
+    Failed { why: str }
+}
+
+pub struct Page {
+    pub kind: Kind
+    pub title: str = ""
+    pub artist: str = ""
+    pub art: str = ""
+    pub shelves: Vec<Shelf> = []
+    pub load: Load = .Waiting
+    pub scroll: f32 = 0.0
+    n: u32 = 0
+}
+
+// The libraries a song can be added to.
+pub struct Choice {
+    pub lists: Vec<Item>
+    pub load: Load
+    n: u32
+}
+
+struct Save { n: u32, done: str }
+struct Told { since: f64, what: str }
+@derive(Eq)
+struct Radio { n: u32, id: str }
+
+@derive(Copy, Eq)
+pub enum Command {
+    Toggle
+    Next
+    Previous
+    Seek { to: f32 }
+}
+
+// How long a message about something done stays.
+fn told_for() -> f64 { 4.0 }
+// After this many songs the hidden page starts afresh, as YouTube's player keeps growing.
+fn songs_per_page() -> u32 { 12 }
+// What Spotify's page reports when nobody is signed in, and when a song does not start.
+fn not_signed_in() -> i64 { 1000 }
+fn refused_song() -> i64 { 1001 }
+// Pages kept for going back.
+fn history() -> u64 { 12 }
+
+pub struct Player {
+    // Seconds on a clock that never goes back.
+    pub now: f64 = 0.0
+    pub service: nightrust.config.Service = .YouTubeMusic
+    pub queue: Vec<Item> = []
+    pub at: u64 = 0
+    pub playing: bool = false
+    pub signed_in: bool = false
+    pub ready: bool = false
+    // Something to tell the user about playback.
+    pub note: str = ""
+    pub pages: Vec<Page>
+    pub choice: Option<Choice> = .None
+    // Songs being added to a library: the request, and what to say when it is done.
+    saves: Vec<Save> = []
+    told: Option<Told> = .None
+    // How many songs after the current one were added by hand.
+    added: u64 = 0
+    pub shuffle: bool = false
+    pub repeat: nightrust.config.Repeat = .Off
+    pub stop: Option<Stop> = .None
+    // How long the sleep timer runs once it is started.
+    pub minutes: u32 = 30
+    pub volume: f32 = 1.0
+    // The volume before it was muted.
+    loud: f32 = 0.5
+    place: f32 = 0.0
+    since: f64 = 0.0
+    long: f32 = 0.0
+    // Whether music should be playing, whatever the page has reported so far.
+    wants: bool = false
+    // Song whose radio is to fill the queue, and the number of that request.
+    radio: Option<Radio> = .None
+    // The queue is at its end and the next song starts as soon as the radio has come.
+    ahead: bool = false
+    failures: u32 = 0
+    loads: u32 = 0
+    offline: bool = false
+    // When a page that could not be reached is loaded again by itself, and how often that was needed in a row.
+    again: Option<f64> = .None
+    tries: u32 = 0
+    next_n: u32 = 0
+    out: Vec<Ask> = []
+    // Requests being answered without the page.
+    direct: Vec<u32> = []
+    // The time zone the page reported, such as Europe/Paris.
+    pub zone: str = ""
+    // The hidden page should be loaded again.
+    pub refresh: bool = false
+    // The hidden page was closed because nothing had played for a while.
+    pub asleep: bool = false
+    // Something needs the closed page again.
+    pub rouse: bool = false
+    // The page has made a sound; whoever looks at this puts it back.
+    pub heard: bool = false
+    // Whether the page was given the current song. A new page is not told about a paused one.
+    loaded: bool = true
+    // The page has reported the current song playing since it was loaded.
+    started: bool = false
+    used: f64 = 0.0
+    seed: u64 = 1
+}
+
+pub fn player(service: nightrust.config.Service, volume: f32, seed: u64, now: f64) -> Player {
+    Player { service: service, volume: volume, seed: seed | 1, now: now, since: now, used: now, pages: [Page { kind: .Home }] }
+}
+
+// The next number without an order.
+fn Player.chance(mut p: Player) -> u64 {
+    p.seed = p.seed ^ (p.seed << 13)
+    p.seed = p.seed ^ (p.seed >> 7)
+    p.seed = p.seed ^ (p.seed << 17)
+    p.seed >> 8
+}
+
+// Shuffles the queue from `from` on.
+fn Player.mix(mut p: Player, from: u64) {
+    let i = p.queue.len()
+    while i > from + 1 {
+        i -= 1
+        let k = from + p.chance() % (i - from + 1)
+        if k != i { p.queue.swap(i, k) }
+    }
+}
+
+pub fn Player.song(p: Player) -> Option<Item> {
+    if p.at < p.queue.len() { .Some(p.queue[p.at].clone()) } else { .None }
+}
+fn Player.has_song(p: Player) -> bool { p.at < p.queue.len() }
+fn Player.is_now(p: Player, id: str) -> bool { p.at < p.queue.len() && p.queue[p.at].id == id }
+
+pub fn Player.length(p: Player) -> f32 {
+    if p.long > 0.0 { return p.long }
+    if p.has_song() { p.queue[p.at].duration } else { 0.0 }
+}
+
+pub fn Player.position(p: Player) -> f32 {
+    let run: f32 = if p.playing { (p.now - p.since).to_f32() } else { 0.0 }
+    let end = std.f32.max(p.length(), p.place)
+    std.f32.min(p.place + run, end)
+}
+
+pub fn Player.track(p: Player) -> Option<nightrust.lyrics.Track> {
+    let .Some(s) = p.song() else { return .None }
+    .Some(nightrust.lyrics.Track { title: s.title.clone(), artist: s.artist.clone(), album: s.album.clone(), duration: p.length() })
+}
+
+// The place in `pages` of the page on show; there is always one. To change it: `p.pages[p.top()].scroll = 0.0`.
+pub fn Player.top(p: Player) -> u64 { p.pages.len() - 1 }
+pub fn Player.page(p: Player) -> view Page { p.pages[p.top()] }
+pub fn Player.waiting(p: Player) -> bool { p.pages[p.top()].load is .Waiting }
+
+// Messages for the hidden page. They wait until it can take them.
+pub fn Player.take_messages(mut p: Player) -> Vec<Ask> {
+    if !p.ready { return [] }
+    std.mem.take(mut p.out)
+}
+
+// Takes the requests that can be answered without the page.
+pub fn Player.take_direct(mut p: Player, can: (Ask) -> bool) -> Vec<Ask> {
+    let taken: Vec<Ask> = []
+    let rest: Vec<Ask> = []
+    for a in p.out {
+        if a.is_get() && can(a) { taken.push(a.clone()) } else { rest.push(a.clone()) }
+    }
+    p.out = rest
+    for a in taken { p.direct.push(a.number()) }
+    taken
+}
+
+fn Player.drop_direct(mut p: Player, n: u32) {
+    let rest: Vec<u32> = []
+    for d in p.direct { if d != n { rest.push(d) } }
+    p.direct = rest
+}
+
+fn number_of(text: str) -> u32 fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    std.json.Cursor.new(bytes.view_of()).u64_or("n", 0)?.to_u32()
+}
+
+// An answer to one of those.
+pub fn Player.answered(mut p: Player, text: str) {
+    let n: u32 = try { number_of(text)? } catch { std.json.Bad { .. } => 0 }
+    p.drop_direct(n)
+    p.receive(text)
+}
+
+// One of those that the page has to answer after all.
+pub fn Player.refused(mut p: Player, ask: Ask) {
+    let .Get { n, what, arg, .. } = ask else { return }
+    p.drop_direct(n)
+    // Nobody waits for a page that was left meanwhile, or for the mix of an earlier song.
+    let wanted = p.radio_is(n)
+    for page in p.pages {
+        if page.n == n && page.load is .Waiting { wanted = true }
+    }
+    // Marked, or it would be asked directly again while the page starts.
+    if wanted { p.out.push(Ask.Get { n: n, what: what.clone(), arg: arg.clone(), page: true }) }
+}
+
+fn Player.radio_is(p: Player, n: u32) -> bool {
+    if p.radio is .Some(r) { r.n == n } else { false }
+}
+
+fn Player.ask_radio(mut p: Player, id: str) {
+    let n = p.get("radio", id)
+    p.radio = .Some(Radio { n: n, id: id.clone() })
+}
+
+// Answers still on their way will not come; the page is asked instead.
+pub fn Player.end_direct(mut p: Player) {
+    let lost = std.mem.take(mut p.direct)
+    for i in 0..p.top() {
+        if p.pages[i].load is .Waiting && lost.contains(p.pages[i].n) { p.pages[i].load = Load.Failed { why: "This page did not load" } }
+    }
+    if lost.contains(p.pages[p.top()].n) { p.fetch() }
+    let id: Option<str> = .None
+    if p.radio is .Some(r) {
+        if lost.contains(r.n) { id = .Some(r.id.clone()) }
+    }
+    if id is .Some(i) { p.ask_radio(i) }
+}
+
+// ---- pages ----
+
+pub fn Player.open(mut p: Player, kind: Kind) {
+    let top = p.top()
+    if kind is .Home || kind is .Library {
+        p.pages.clear()
+    } else if p.pages[top].kind == kind && p.pages[top].load is .Done {
+        return
+    } else if kind is .Search { .. } && p.pages[top].kind is .Search { .. } {
+        p.pages.truncate(top)
+    }
+    if p.pages.len() >= history() { p.drop_page(1) }
+    p.pages.push(Page { kind: kind.clone() })
+    p.fetch()
+}
+
+fn Player.drop_page(mut p: Player, i: u64) {
+    try { let _ = p.pages.remove(i)? } catch { std.NotFound { .. } => {} }
+}
+
+pub fn Player.open_shelf(mut p: Player, n: u64) {
+    let top = p.top()
+    if n >= p.pages[top].shelves.len() { return }
+    let s = p.pages[top].shelves[n].clone()
+    p.pages.push(Page { kind: .Shelf, title: s.title.clone(), shelves: [Shelf { items: s.items.clone() }], load: .Done })
+}
+
+pub fn Player.back(mut p: Player) {
+    let top = p.top()
+    if top > 0 {
+        p.pages.truncate(top)
+        // Its answer was lost, or it failed, while another page was open.
+        if p.pages[top - 1].load is .Failed { .. } { p.fetch() }
+    } else if p.pages[0].kind != Kind.Home {
+        p.open(.Home)
+    }
+}
+
+// Asks for the current page, also again after a failure.
+pub fn Player.fetch(mut p: Player) {
+    let top = p.top()
+    let what = ""
+    let arg = ""
+    match p.pages[top].kind {
+        .Home => { what = "home" }
+        .Library => { what = "library" }
+        .Search { words } => { what = "search"; arg = words.clone() }
+        .List { id } => { what = "list"; arg = id.clone() }
+        .Artist { song } => { what = "artist"; arg = song.clone() }
+        .Shelf => {}
+        .Queue => {}
+    }
+    if what.is_empty() {
+        p.pages[top].load = .Done
+        return
+    }
+    // Without a connection the hidden page never got going.
+    if p.offline {
+        p.offline = false
+        p.refresh = true
+        p.again = .None
+        p.note = ""
+    }
+    let n = p.get(what, arg)
+    p.pages[top].n = n
+    p.pages[top].load = .Waiting
+}
+
+fn Player.get(mut p: Player, what: str, arg: str) -> u32 {
+    p.next_n += 1
+    p.out.push(Ask.Get { n: p.next_n, what: what.clone(), arg: arg.clone(), page: false })
+    p.next_n
+}
+
+// ---- the menu of a song ----
+
+// Puts a song after the current one and those added before it.
+pub fn Player.add(mut p: Player, item: Item) {
+    if item.id.is_empty() { return }
+    if p.queue.len() == 0 {
+        p.play_song(item)
+        return
+    }
+    p.tell("Added “${item.title}” to the queue")
+    p.put(p.at + p.added + 1, item)
+}
+
+// Puts a song right after the current one.
+pub fn Player.add_next(mut p: Player, item: Item) {
+    if item.id.is_empty() { return }
+    if p.queue.len() == 0 {
+        p.play_song(item)
+        return
+    }
+    p.tell("“${item.title}” plays next")
+    p.put(p.at + 1, item)
+}
+
+fn Player.put(mut p: Player, want: u64, item: Item) {
+    let at = if want < p.queue.len() { want } else { p.queue.len() }
+    let new = item.clone()
+    // Without the shuffling it stays behind the song it was put after.
+    new.place = p.queue[at - 1].place
+    p.queue.insert(at, move new) ?? ()
+    p.added += 1
+    if p.ahead { p.skip() }
+}
+
+// Takes a song out of the queue. The current one stays.
+pub fn Player.remove(mut p: Player, n: u64) {
+    if n >= p.queue.len() || n == p.at { return }
+    let title = p.queue[n].title.clone()
+    try { let _ = p.queue.remove(n)? } catch { std.NotFound { .. } => { return } }
+    if n < p.at {
+        p.at -= 1
+    } else if n <= p.at + p.added {
+        p.added -= 1
+    }
+    p.tell("Removed “$title” from the queue")
+}
+
+pub fn Player.open_artist(mut p: Player, item: Item) {
+    if item.by.is_empty() {
+        p.open(Kind.Artist { song: item.id.clone() })
+    } else {
+        p.open(Kind.List { id: item.by.clone() })
+    }
+}
+
+// Asks which libraries the song can go into.
+pub fn Player.choose(mut p: Player, item: Item) {
+    let n = p.get("libraries", item.id)
+    p.choice = .Some(Choice { lists: [], load: .Waiting, n: n })
+}
+
+// Adds a song to a library, or to Liked Songs when it has no address.
+pub fn Player.save(mut p: Player, item: Item, to: Item) {
+    let arg = if to.list.is_empty() { item.id.clone() } else { "${item.id} ${to.list}" }
+    let n = p.get("save", arg)
+    p.saves.push(Save { n: n, done: "Added “${item.title}” to ${to.title}" })
+    p.tell("Adding “${item.title}” to ${to.title}…")
+}
+
+// Says something for a moment.
+fn Player.tell(mut p: Player, what: str) {
+    p.note = what.clone()
+    p.told = .Some(Told { since: p.now, what: what.clone() })
+}
+
+// Takes away what was said a while ago. Says whether something is still to be taken away.
+pub fn Player.settle(mut p: Player) -> bool {
+    let same = false
+    if p.told is .Some(t) {
+        if p.now - t.since < told_for() { return true }
+        same = p.note == t.what
+    } else {
+        return false
+    }
+    if same { p.note = "" }
+    p.told = .None
+    false
+}
+
+// ---- playback ----
+
+// Plays one song and lets the service fill the queue with similar ones.
+pub fn Player.play_song(mut p: Player, item: Item) {
+    p.queue = [item.clone()]
+    p.at = 0
+    p.added = 0
+    p.load(0.0)
+    p.ask_radio(item.id)
+}
+
+// Fills the queue with a mix made from this song. If it is playing already, it plays on.
+pub fn Player.start_radio(mut p: Player, item: Item) {
+    if p.wants && !p.ahead && p.is_now(item.id) {
+        p.queue = [item.clone()]
+        p.at = 0
+        p.added = 0
+        p.ask_radio(item.id)
+    } else {
+        p.play_song(item)
+    }
+    p.tell("Radio mix of “${item.title}”")
+}
+
+// Plays a list from its start, or shuffled from any of its songs.
+pub fn Player.play_all(mut p: Player, items: Vec<Item>) {
+    let songs: Vec<Item> = []
+    for i in items { if !i.id.is_empty() { songs.push(i.clone()) } }
+    let first: u64 = 0
+    if p.shuffle && songs.len() > 0 { first = p.chance() % songs.len() }
+    p.play_list(songs, first)
+}
+
+// Plays a list from its item `n`; the same song can be in it more than once.
+pub fn Player.play_list(mut p: Player, items: Vec<Item>, n: u64) {
+    p.queue = []
+    p.at = 0
+    for i in 0..items.len() {
+        if items[i].id.is_empty() { continue }
+        if i < n { p.at += 1 }
+        p.queue.push(items[i].clone())
+    }
+    p.radio = .None
+    p.added = 0
+    p.number(0)
+    if p.shuffle && p.at < p.queue.len() {
+        // The song pressed comes first and all others follow in any order.
+        if p.at > 0 { p.queue.swap(0, p.at) }
+        p.at = 0
+        p.mix(1)
+    }
+    p.load(0.0)
+}
+
+// Notes the order of the songs from `from` on, for when they are shuffled.
+fn Player.number(mut p: Player, from: u64) {
+    let place: u32 = 0
+    for i in 0..from {
+        if p.queue[i].place + 1 > place { place = p.queue[i].place + 1 }
+    }
+    for i in from..p.queue.len() {
+        p.queue[i].place = place
+        place += 1
+    }
+}
+
+// Shuffles what is still to come, or puts the queue back in order. Songs added by hand stay next.
+pub fn Player.set_shuffle(mut p: Player, on: bool) {
+    if on == p.shuffle { return }
+    p.shuffle = on
+    if p.at >= p.queue.len() { return }
+    let next = p.at + 1 + p.added
+    if next > p.queue.len() { next = p.queue.len() }
+    if on {
+        p.mix(next)
+        return
+    }
+    let place = p.queue[p.at].place
+    let kept: Vec<Item> = []
+    let others: Vec<Item> = []
+    for i in 0..p.queue.len() {
+        let s = p.queue[i].clone()
+        if i >= p.at && i < next {
+            // Later, those added belong where they are now.
+            s.place = place
+            kept.push(move s)
+        } else {
+            others.push(move s)
+        }
+    }
+    others.sort_by_key(|s| s.place)
+    let at: u64 = 0
+    while at < others.len() && others[at].place < place { at += 1 }
+    let all: Vec<Item> = []
+    for i in 0..at { all.push(others[i].clone()) }
+    for s in kept { all.push(s.clone()) }
+    for i in at..others.len() { all.push(others[i].clone()) }
+    p.queue = all
+    p.at = at
+}
+
+// Off, then the whole queue, then the one song.
+pub fn Player.next_repeat(mut p: Player) {
+    p.repeat = match p.repeat {
+        .Off => .All,
+        .All => .One,
+        .One => .Off,
+    }
+}
+
+pub fn Player.play_queued(mut p: Player, n: u64) {
+    if n >= p.queue.len() { return }
+    if n == p.at + 1 {
+        if p.added > 0 { p.added -= 1 }
+    } else if n != p.at {
+        p.added = 0
+    }
+    p.at = n
+    p.load(0.0)
+}
+
+// Presses meant for the song before must not reach the page after it.
+fn Player.forget_presses(mut p: Player) {
+    p.out.retain(|a| a is .Get { .. } || a is .Volume { .. })
+}
+fn Player.only_requests(mut p: Player) { p.out.retain(|a| a is .Get { .. }) }
+
+fn Player.load(mut p: Player, at: f32) {
+    if !p.has_song() { return }
+    p.wants = true
+    p.ahead = false
+    p.loaded = true
+    p.started = false
+    p.playing = false
+    p.place = at
+    p.long = 0.0
+    p.since = p.now
+    p.note = ""
+    p.loads += 1
+    if p.loads > songs_per_page() && p.service == .YouTubeMusic {
+        p.restart()
+        return
+    }
+    p.forget_presses()
+    p.out.push(Ask.Load { id: p.queue[p.at].id.clone(), at: at, play: true })
+}
+
+// Whether the page has had nothing to do for this many seconds.
+pub fn Player.idle_for(mut p: Player, time: f64) -> bool {
+    let waiting = p.waiting()
+    if p.choice is .Some(c) {
+        if c.load is .Waiting { waiting = true }
+    }
+    if !p.ready || p.wants || p.playing || waiting || p.radio is .Some(_) || p.saves.len() > 0 || p.out.len() > 0 { p.used = p.now }
+    p.now - p.used >= time
+}
+
+// The page is closed to save memory. The song, its place and the queue stay.
+pub fn Player.sleep(mut p: Player) {
+    p.stopped()
+    p.asleep = true
+}
+
+// Whether a request is still on its way, to the page or without it.
+fn Player.asked(p: Player, n: u32) -> bool {
+    if p.direct.contains(n) { return true }
+    for a in p.out {
+        if a is .Get { n: m, .. } {
+            if m == n { return true }
+        }
+    }
+    false
+}
+
+// Starts with the page closed, for a user known to be signed in whose lists come directly.
+pub fn Player.rest(mut p: Player) {
+    p.sleep()
+    p.signed_in = true
+    let top = p.top()
+    if !(p.pages[top].load is .Done) && !p.asked(p.pages[top].n) { p.fetch() }
+}
+
+// Whether the closed page is needed again, for music or for a list.
+pub fn Player.wakes(mut p: Player) -> bool {
+    let needed = p.rouse || p.wants
+    for a in p.out { if a.is_get() { needed = true } }
+    needed = needed && p.asleep
+    p.rouse = false
+    if needed {
+        p.asleep = false
+        p.tell("Starting ${p.service.name()}…")
+    }
+    needed
+}
+
+// Loads a page that could not be reached again once its wait is over, as Try again does.
+pub fn Player.retry(mut p: Player) {
+    let .Some(t) = p.again else { return }
+    if p.now < t { return }
+    p.again = .None
+    if p.pages[p.top()].load is .Failed { .. } { p.fetch() }
+    // Pages without a request of their own, such as the queue, need the player too.
+    if p.offline {
+        p.offline = false
+        p.refresh = true
+        p.note = ""
+    }
+}
+
+// The page is going away; `Ready` picks the song up again.
+pub fn Player.restart(mut p: Player) {
+    p.stopped()
+    p.refresh = true
+}
+
+pub fn Player.stopped(mut p: Player) {
+    p.again = .None
+    p.place = p.position()
+    p.playing = false
+    p.ready = false
+    p.loads = 0
+    // Only page requests are still worth sending; playback starts from the state kept here.
+    p.only_requests()
+    // What the old page was still asked for gets no answer any more.
+    let lost = false
+    if p.choice is .Some(c) { lost = c.load is .Waiting && !p.asked(c.n) }
+    if lost { p.choice = .Some(Choice { lists: [], load: Load.Failed { why: "Your libraries did not load" }, n: 0 }) }
+    let kept: Vec<Save> = []
+    for s in p.saves {
+        if p.asked(s.n) { kept.push(s.clone()) }
+    }
+    let fewer = kept.len() < p.saves.len()
+    p.saves = kept
+    if fewer { p.tell("The song may not have been added") }
+}
+
+// Forgets the music, for when another service takes over.
+pub fn Player.clear(mut p: Player, service: nightrust.config.Service) {
+    let new = player(service, p.volume, p.seed, p.now)
+    new.shuffle = p.shuffle
+    new.repeat = p.repeat
+    new.stop = p.stop
+    new.minutes = p.minutes
+    new.loud = p.loud
+    p = new
+}
+
+pub fn Player.command(mut p: Player, c: Command) {
+    match c {
+        .Toggle => { p.set_playing(!p.wants) }
+        .Next => { p.skip() }
+        .Previous => {
+            if p.ahead {
+                p.play_queued(p.at)
+            } else if p.position() > 4.0 || p.at == 0 {
+                p.seek(0.0)
+            } else {
+                p.play_queued(p.at - 1)
+            }
+        }
+        .Seek { to } => { p.seek(to) }
+    }
+}
+
+pub fn Player.set_playing(mut p: Player, on: bool) {
+    if !p.has_song() || on == p.wants { return }
+    p.place = p.position()
+    if on && p.ready && !p.loaded {
+        let long = p.long
+        p.load(p.place)
+        p.long = long
+        return
+    }
+    p.since = p.now
+    p.wants = on
+    if on {
+        p.out.push(.Play)
+        return
+    }
+    p.playing = false
+    if p.ahead {
+        p.ahead = false
+        p.note = ""
+    }
+    // Spotify's page gives up a song that is paused before it began, so Play loads it again.
+    if p.ready && !p.started && p.service == .Spotify {
+        p.loaded = false
+        p.out.retain(|a| !(a is .Load { .. }))
+    }
+    p.out.push(.Pause)
+}
+
+// The song is over.
+fn Player.ended(mut p: Player) {
+    if p.stop == .Some(Stop.SongEnd) {
+        p.stop = .None
+        p.wants = false
+        p.playing = false
+        p.forget_presses()
+        p.out.push(.Pause)
+        // Play goes on with the next song.
+        if p.repeat != .One && p.at + 1 < p.queue.len() {
+            p.at += 1
+            if p.added > 0 { p.added -= 1 }
+        }
+        p.loaded = false
+        p.place = 0.0
+        p.long = 0.0
+        p.tell("The sleep timer stopped the music")
+    } else if p.repeat == .One {
+        p.load(0.0)
+    } else {
+        p.skip()
+    }
+}
+
+// The sleep timer goes from off to the chosen time, to the end of the song, and off again.
+pub fn Player.next_stop(mut p: Player) {
+    match p.stop {
+        .None => { p.stop_after(p.minutes) }
+        .Some(s) => { p.stop = if s == Stop.SongEnd { .None } else { .Some(Stop.SongEnd) } }
+    }
+}
+
+// Starts the sleep timer, from now.
+pub fn Player.stop_after(mut p: Player, minutes: u32) {
+    let longest = nightrust.config.longest()
+    p.minutes = if minutes < 1 { 1 } else if minutes > longest { longest } else { minutes }
+    p.stop = .Some(Stop.At { time: p.now + p.minutes.to_f64() * 60.0 })
+}
+
+@derive(Copy, Eq)
+pub struct Time { pub hours: u32, pub minutes: u32 }
+
+// The chosen hours and minutes, while the sleep timer runs by the clock.
+pub fn Player.stop_time(p: Player) -> Option<Time> {
+    if p.stop is .Some(s) {
+        if s is .At { .. } { return .Some(Time { hours: p.minutes / 60, minutes: p.minutes % 60 }) }
+    }
+    .None
+}
+
+pub fn Player.stop_name(p: Player) -> str {
+    let .Some(s) = p.stop else { return "Off" }
+    let .At { time } = s else { return "End of song" }
+    // Rounded up, so that a time just chosen is shown as it was chosen.
+    let left = std.f64.ceil((time - p.now) / 60.0).to_u32()
+    if left < 1 { left = 1 }
+    let h = left / 60
+    let m = left % 60
+    if h == 0 { "$m min" } else if m == 0 { "$h h" } else { "$h h $m min" }
+}
+
+// Stops the music once the sleep timer is over.
+pub fn Player.tick(mut p: Player) {
+    let .Some(s) = p.stop else { return }
+    let .At { time } = s else { return }
+    if p.now < time { return }
+    p.stop = .None
+    if p.wants {
+        p.set_playing(false)
+        p.tell("The sleep timer stopped the music")
+    }
+}
+
+fn Player.skip(mut p: Player) {
+    if p.at + 1 < p.queue.len() {
+        p.play_queued(p.at + 1)
+    } else if p.radio is .Some(_) {
+        // Similar songs are still on their way.
+        p.ahead = true
+        p.loaded = false
+        p.playing = false
+        p.forget_presses()
+        p.out.push(.Pause)
+        p.note = "Finding similar songs…"
+    } else if p.repeat == .All && p.queue.len() > 0 {
+        p.play_queued(0)
+    } else {
+        p.wants = false
+        p.playing = false
+        p.ahead = false
+        p.note = ""
+        p.forget_presses()
+        p.out.push(.Pause)
+        // The page may have moved on, or never got the song, so Play loads it again.
+        p.loaded = false
+        p.place = 0.0
+    }
+}
+
+pub fn Player.seek(mut p: Player, to: f32) {
+    if !p.has_song() { return }
+    p.place = to
+    p.since = p.now
+    if !p.loaded { return }
+    p.out.retain(|a| !(a is .Seek { .. }))
+    p.out.push(Ask.Seek { at: to })
+}
+
+// Forwards, or back with a negative number of seconds.
+pub fn Player.seek_by(mut p: Player, by: f32) {
+    let at = p.position()
+    let end: f32 = if p.length() > 0.0 { std.f32.max(p.length() - 1.0, 0.0) } else { 1e30 }
+    // At the very end, forwards must not go back.
+    end = std.f32.max(end, at)
+    p.seek(std.f32.max(std.f32.min(at + by, end), 0.0))
+}
+
+// Silences the music, or gives it the volume from before.
+pub fn Player.mute(mut p: Player) {
+    if p.volume > 0.0 {
+        p.loud = p.volume
+        p.set_volume(0.0)
+    } else {
+        p.set_volume(p.loud)
+    }
+}
+
+pub fn Player.set_volume(mut p: Player, to: f32) {
+    p.volume = std.f32.max(std.f32.min(to, 1.0), 0.0)
+    p.out.retain(|a| !(a is .Volume { .. }))
+    p.out.push(Ask.Volume { to: std.f32.round(p.volume * 100.0) })
+}
+
+// ---- what the page says ----
+
+fn read(text: str) -> Option<Message> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let what = c.field("type")?.as_str()?
+    if what == "ready" {
+        return .Some(Message.Ready { signed_in: c.field("signed_in")?.as_bool()?, zone: c.str_or("zone", "")? })
+    }
+    if what == "state" {
+        return .Some(Message.State {
+            state: c.field("state")?.as_i64()?,
+            id: c.field("id")?.as_str()?,
+            at: c.field("at")?.as_f64()?.to_f32(),
+            length: c.field("length")?.as_f64()?.to_f32(),
+        })
+    }
+    if what == "page" { return .Some(Message.Page { n: c.field("n")?.as_u64()?.to_u32(), page: c.field("page")?.decode<Answer>()? }) }
+    if what == "failed" { return .Some(Message.Failed { n: c.field("n")?.as_u64()?.to_u32(), why: c.field("why")?.as_str()? }) }
+    if what == "error" { return .Some(Message.Error { code: c.field("code")?.as_i64()?, id: c.str_or("id", "")? }) }
+    if what == "offline" { return .Some(.Offline) }
+    .None
+}
+
+pub fn Player.receive(mut p: Player, text: str) {
+    let m: Option<Message> = try { read(text)? } catch { std.json.Bad { .. } => .None }
+    let .Some(message) = m else { return }
+    match message {
+        // This page is about to be replaced; the next one says when it is ready.
+        .Ready { signed_in, zone } => { if !p.refresh { p.on_ready(signed_in, zone) } }
+        .State { state, id, at, length } => { p.on_state(state, id, at, length) }
+        .Page { n, page } => { p.on_page(n, page) }
+        .Failed { n, why } => { p.on_failed(n, why) }
+        .Error { code, id } => { p.on_error(code, id) }
+        .Offline => { p.on_offline() }
+    }
+}
+
+fn Player.loading(p: Player) -> bool {
+    for a in p.out { if a.is_load() { return true } }
+    false
+}
+
+fn Player.on_ready(mut p: Player, signed_in: bool, zone: str) {
+    p.zone = zone.clone()
+    p.ready = true
+    p.again = .None
+    p.tries = 0
+    // A page that was only slow must not be loaded again.
+    if p.offline {
+        p.offline = false
+        p.note = ""
+    }
+    let changed = signed_in != p.signed_in
+    // Whatever asked for a sign-in has been answered.
+    if changed && signed_in { p.note = "" }
+    p.signed_in = signed_in
+    // Presses meant for an earlier page are already part of the state kept here.
+    p.only_requests()
+    p.set_volume(p.volume)
+    // Spotify's page cannot open a song without playing it, so a paused one waits for Play.
+    p.loaded = !p.ahead && (p.wants || p.service != .Spotify)
+    p.started = false
+    if p.loaded && p.has_song() {
+        p.out.push(Ask.Load { id: p.queue[p.at].id.clone(), at: p.place, play: p.wants })
+        p.loads = 1
+    }
+    // Pages behind the one on show are asked for again on going back to them.
+    let top = p.top()
+    for i in 0..top {
+        if p.pages[i].load is .Waiting && !p.asked(p.pages[i].n) { p.pages[i].load = Load.Failed { why: "This page did not load" } }
+    }
+    // Answers to anything asked of an earlier page are lost, and signing in changes them.
+    let own = p.pages[top].kind is .Home || p.pages[top].kind is .Library
+    let missing = !(p.pages[top].load is .Done) && !p.asked(p.pages[top].n)
+    if (changed && own) || missing { p.fetch() }
+    let id: Option<str> = .None
+    if p.radio is .Some(r) {
+        if !p.asked(r.n) { id = .Some(r.id.clone()) }
+    }
+    if id is .Some(i) { p.ask_radio(i) }
+}
+
+fn Player.on_state(mut p: Player, state: i64, id: str, at: f32, length: f32) {
+    if state == 1 && at > 0.0 { p.heard = true }
+    // Reports about the song before the current one are out of date, also when it was the same song.
+    if p.ahead || p.loading() || !p.is_now(id) { return }
+    if state == 1 || state == 2 { p.started = true }
+    if state == 0 && p.wants {
+        p.ended()
+        return
+    }
+    if state == 0 && p.service == .Spotify {
+        // It ended just as it was paused; Spotify's page has moved on, so Play loads it again.
+        p.playing = false
+        p.loaded = false
+        p.place = 0.0
+        p.forget_presses()
+    } else if state == 1 {
+        p.failures = 0
+        p.playing = p.wants
+    } else {
+        p.playing = false
+    }
+    if state == 1 || state == 2 {
+        p.place = at
+        p.since = p.now
+    }
+    // While a song loads, Spotify's page still shows the length of the one before.
+    if length > 0.0 && (state != 3 || p.started) { p.long = length }
+}
+
+fn Player.save_at(p: Player, n: u32) -> Option<u64> {
+    for i in 0..p.saves.len() { if p.saves[i].n == n { return .Some(i) } }
+    .None
+}
+fn Player.page_at(p: Player, n: u32) -> Option<u64> {
+    for i in 0..p.pages.len() { if p.pages[i].n == n { return .Some(i) } }
+    .None
+}
+fn Player.choice_is(p: Player, n: u32) -> bool {
+    if p.choice is .Some(c) { c.n == n } else { false }
+}
+fn Player.drop_save(mut p: Player, i: u64) {
+    try { let _ = p.saves.remove(i)? } catch { std.NotFound { .. } => {} }
+}
+
+fn Player.on_page(mut p: Player, n: u32, page: Answer) {
+    if p.radio_is(n) {
+        let id = if p.radio is .Some(r) { r.id.clone() } else { "" }
+        p.radio = .None
+        // Still the same song: keep it and those added by hand, and let the rest follow.
+        if p.queue.len() > 0 && p.queue[0].id == id {
+            let from = p.queue.len()
+            for s in page.shelves {
+                for i in s.items {
+                    let had = i.id.is_empty()
+                    for k in 0..from { if p.queue[k].id == i.id { had = true } }
+                    if !had { p.queue.push(i.clone()) }
+                }
+            }
+            p.number(from)
+            if p.shuffle { p.mix(from) }
+        }
+        if p.ahead {
+            p.ahead = false
+            p.skip()
+        }
+    } else if p.save_at(n) is .Some(k) {
+        let done = p.saves[k].done.clone()
+        p.drop_save(k)
+        p.tell(done)
+    } else if p.choice_is(n) {
+        let lists: Vec<Item> = []
+        for s in page.shelves { for i in s.items { lists.push(i.clone()) } }
+        p.choice = .Some(Choice { lists: lists, load: .Done, n: n })
+    } else if p.page_at(n) is .Some(k) {
+        p.pages[k].load = .Done
+        if !page.title.is_empty() { p.pages[k].title = page.title.clone() }
+        p.pages[k].artist = page.artist.clone()
+        p.pages[k].art = page.art.clone()
+        p.pages[k].shelves = page.shelves.clone()
+    }
+}
+
+fn Player.on_failed(mut p: Player, n: u32, why: str) {
+    if p.radio_is(n) {
+        p.radio = .None
+        if p.ahead {
+            p.ahead = false
+            p.skip()
+        }
+    } else if p.save_at(n) is .Some(k) {
+        p.drop_save(k)
+        p.tell(why)
+    } else if p.choice_is(n) {
+        p.choice = .Some(Choice { lists: [], load: Load.Failed { why: why.clone() }, n: n })
+    } else if p.page_at(n) is .Some(k) {
+        p.pages[k].load = Load.Failed { why: why.clone() }
+    }
+}
+
+fn Player.on_error(mut p: Player, code: i64, id: str) {
+    // About the song before; the next one is still being looked for, or on its way to the page.
+    if p.ahead || (!id.is_empty() && !p.is_now(id)) || p.loading() { return }
+    // Paused while it was loading: nothing was to play, so nothing else may start.
+    if !p.wants && code != not_signed_in() {
+        p.loaded = false
+        p.playing = false
+        return
+    }
+    let title = if p.has_song() { p.queue[p.at].title.clone() } else { "" }
+    p.failures = if code == not_signed_in() { 4 } else { p.failures + 1 }
+    // One song may be barred from playing here; several in a row is something else.
+    if p.failures < 4 { p.skip() }
+    if p.failures >= 4 || !p.wants {
+        p.wants = false
+        p.playing = false
+        // The page has nothing it could go on with, so Play loads the song again.
+        p.loaded = false
+    }
+    p.note = if code == not_signed_in() {
+        "Sign in to Spotify to play songs"
+    } else if code == refused_song() {
+        "Spotify did not start “$title”"
+    } else if code == 100 {
+        "“$title” is no longer available"
+    } else if code == 101 || code == 150 {
+        "“$title” can't be played outside YouTube"
+    } else {
+        "“$title” could not be played (error $code)"
+    }
+}
+
+fn Player.on_offline(mut p: Player) {
+    p.offline = true
+    // A short drop heals quickly. Spotify's page may still come for three minutes, so it gets that long.
+    let wait: f64 = 180.0
+    if p.service != .Spotify {
+        wait = 3.0
+        for _i in 0..p.tries { if wait < 60.0 { wait = wait * 2.0 } }
+        if wait > 60.0 { wait = 60.0 }
+    }
+    p.tries += 1
+    p.again = .Some(p.now + wait)
+    p.note = "Can't reach ${p.service.name()}. Check the internet connection."
+    // What has loaded already stays readable.
+    let top = p.top()
+    if !(p.pages[top].load is .Done) { p.pages[top].load = Load.Failed { why: "Can't reach ${p.service.name()}" } }
+}

@@ -1,0 +1,118 @@
+namespace nightrust.window
+
+fn run(d: Desk) needs { Win } {
+    let m = Message {}
+    while Win.peek(mut m, 0, 0, 0, 1) != 0 { let _ = Win.dispatch(m) }
+}
+
+fn all(d: Desk) -> Vec<Event> needs { std.Unsafe } {
+    let out: Vec<Event> = []
+    while d.next() is .Some(e) { out.push(e) }
+    out
+}
+
+fn at(x: i32, y: i32) -> i64 { ((y.to_i64() & 0xffff) << 16) | (x.to_i64() & 0xffff) }
+
+test "the window splits into player, settings and page" {
+    let p = places(1000, 700, 1.0, .Behind, false)
+    assert p.library == Rect { left: 0, top: 0, right: 628, bottom: 700 } && p.page == p.library
+    assert p.panel == Rect { left: 628, top: 0, right: 1000, bottom: 700 }
+    assert places(1000, 700, 1.0, .Tiny, false).page == Rect { left: 0, top: 0, right: 256, bottom: 200 }
+    let s = places(2000, 1400, 2.0, .SignIn, false)
+    assert s.library.bottom == 96 && s.page == Rect { left: 0, top: 96, right: 1256, bottom: 1400 }
+    assert places(1000, 700, 1.0, .Shown, true).page.right == 1000
+    assert places(100, 700, 1.0, .Shown, false).page.right == 0
+}
+
+test "windows record what happens and lay themselves out" {
+    provide { std.Unsafe, Win, nightrust.handler.Back, nightrust.desktop.Screens } {
+        register(0)
+        let d = desk()
+        // Never shown, so nothing of it is on the screen.
+        let main = create("nightrust-window", "nightrust test", 0, NORMAL, 0, Rect { left: 10, top: 10, right: 1010, bottom: 710 })
+        let small = Rect { left: 0, top: 0, right: 1, bottom: 1 }
+        let panel = create("nightrust", "test panel", 0, 0x5400_0000, main, small)
+        let library = create("nightrust", "test library", 0, 0x5400_0000, main, small)
+        let overlay = create("nightrust", "test overlay", 0x80, POPUP, 0, Rect { left: 0, top: 0, right: 50, bottom: 50 })
+        let backdrop = create("nightrust-backdrop", "test backdrop", 0x80, POPUP, 0, small)
+        assert main != 0 && panel != 0 && library != 0 && overlay != 0 && backdrop != 0
+        d.adopt(main, .Main)
+        d.adopt(panel, .Panel)
+        d.adopt(library, .Library)
+        d.adopt(overlay, .Overlay)
+        assert d.next() is .None
+        d.set_page(.Behind, 0)
+        d.layout()
+        assert all(d) == [Event.Resized { of: .Panel }, Event.Resized { of: .Library }, Event.Laid]
+        let c = Rect {}
+        let _ = Win.client(main, mut c)
+        let k = Win.dpi(main).to_f32() / 96.0
+        let want = places(c.right, c.bottom, k, .Behind, false)
+        let r = Rect {}
+        let _ = Win.client(library, mut r)
+        assert r.right == want.library.right && r.bottom == c.bottom && r.right > 0
+        assert d.page_place() == want.page
+
+        let _ = Win.send(library, 0x200, 0, at(5, 6))
+        let _ = Win.send(library, 0x200, 0, at(-7, 8))
+        let _ = Win.send(panel, 0x200, 0, at(1, 2))
+        let _ = Win.send(panel, 0x20A, 0xFF88_0000, 0)
+        let _ = Win.send(library, 0x102, 0x41, 0)
+        let _ = Win.send(library, 0x100, 0x1B, 0)
+        let _ = Win.send(library, 0x204, 0, at(3, 4))
+        assert all(d) == [Event.Mouse { of: .Library, x: -7.0, y: 8.0 }, Event.Mouse { of: .Panel, x: 1.0, y: 2.0 }, Event.Wheel { of: .Panel, by: -90.0 }, Event.Char { unit: 0x41 }, Event.Key { key: 0x1B }, Event.Mouse { of: .Library, x: 3.0, y: 4.0 }, Event.Menu]
+        let _ = Win.send(overlay, 0x100, 0x1B, 0)
+        let _ = Win.send(overlay, 0x100, 0x20, 0)
+        let _ = Win.send(overlay, 0x100, 0x25, 0)
+        let _ = Win.send(overlay, 0x312, 2, 0)
+        let _ = Win.send(overlay, OPEN, 0, 0)
+        let _ = Win.send(overlay, TRAY, 1, 0x205)
+        let _ = Win.send(overlay, MEDIA, 5, 1500)
+        let _ = Win.send(main, WEB, 77, -3)
+        let _ = Win.send(main, 0x113, 9, 0)
+        let _ = Win.send(main, 0x10, 0, 0)
+        let _ = Win.send(overlay, 0x10, 0, 0)
+        assert all(d) == [Event.Escape, Event.Space, Event.Shortcut { key: 0x25 }, Event.Command { id: 2 }, Event.Command { id: 10 }, Event.TrayMenu, Event.MediaKey { code: 5, place: 1500 }, Event.Web { a: 77, b: -3 }, Event.Timer { id: 9 }, Event.WindowClose, Event.Escape]
+
+        // More than there is room for at first, starting in the middle, keeps its order.
+        for i in 0..300 { let _ = Win.send(main, 0x113, i, 0) }
+        let many = all(d)
+        assert many.len() == 300 && many[0] == Event.Timer { id: 0 } && many[299] == Event.Timer { id: 299 }
+
+        assert Win.send(overlay, 0x20, 0, 0) != 1
+        d.set_no_cursor(true)
+        assert Win.send(overlay, 0x20, 0, 0) == 1 && Win.send(overlay, 0x14, 0, 0) == 1
+
+        // The minimum size is asked of us.
+        let _ = Win.position(main, 0, 0, 0, 300, 200, NO_MOVE | NO_ORDER | NO_ACTIVATE)
+        let _ = Win.outer(main, mut r)
+        assert r.right - r.left >= (792.0 * k).to_i32() && r.bottom - r.top >= (460.0 * k).to_i32()
+        run(d)
+        assert all(d).contains(Event.Laid)
+
+        for w in [overlay, backdrop, main] { let _ = Win.destroy(w) }
+        run(d)
+        let _ = all(d)
+        d.close()
+    }
+}
+
+test "a key or click only ends the logo reveal" {
+    provide { std.Unsafe, Win, nightrust.handler.Back } {
+        register(0)
+        let d = desk()
+        let main = create("nightrust-window", "nightrust test", 0, NORMAL, 0, Rect { left: 0, top: 0, right: 900, bottom: 600 })
+        d.adopt(main, .Main)
+        let key = Message { window: main, message: 0x100, a: 0x41 }
+        assert !d.ends_reveal(key) && !d.ends_reveal(Message { window: 0, message: 0x201 })
+        d.set_revealing(true)
+        assert d.ends_reveal(key) && d.ends_reveal(Message { window: main, message: 0x201 })
+        assert !d.ends_reveal(Message { window: main, message: 0x100, a: 0xAF })
+        d.set_revealing(false)
+        // The same key, still held down.
+        assert d.ends_reveal(Message { window: main, message: 0x100, a: 0x41, b: 0x4000_0000 })
+        assert !d.ends_reveal(key) && !d.ends_reveal(Message { window: main, message: 0x100, a: 0x41, b: 0x4000_0000 })
+        let _ = Win.destroy(main)
+        d.close()
+    }
+}

@@ -1,0 +1,93 @@
+namespace nightrust.app
+
+// Everything is kept in a folder of its own: opening the window forgets sign-ins and writes settings.
+fn own_folder(name: str) -> str needs { std.Unsafe, All } {
+    let f = std.path.join(nightrust.config.base_dir("TEMP"), "nightrust-rooms-$name-${std.sys.Clock.now()}")
+    std.sys.Fs.make_dir_all(f) ?? ()
+    f
+}
+fn room_side() -> Side {
+    Side { media: nightrust.media.media(false), covers: nightrust.library.covers(), update: nightrust.update.updates(), directs: std.sync.Channel.unbounded(), chores: std.sync.Channel.unbounded() }
+}
+fn room_app(cfg: nightrust.config.Config, folder: str) -> App needs { std.Unsafe, All } fails { nightrust.gpu.Broken } {
+    let now = nightrust.media.seconds()
+    App {
+        cfg: cfg.clone(), folder: folder.clone(), local: folder.clone(), player: nightrust.music.player(cfg.service, 0.5, 7, now),
+        thumbs: nightrust.library.thumbs(), p: nightrust.painter.painter()?, desk: nightrust.window.desk(), overlay: 0, backdrop: 0,
+        size: nightrust.painter.Point { x: 800.0, y: 600.0 }, origin: nightrust.window.Point {}, mouse_at: nightrust.painter.Point { x: 0.0, y: 0.0 },
+        mouse_moved: now, mode_since: now, rest: 300.0, icon: 0, clock: Clock {}, ear: nightrust.beat.ear(), palette: cfg.palette(), demo: .None, last: now
+    }
+}
+fn finish(move a: App, move s: Side, folder: str) needs { std.Unsafe, All } {
+    a.close_window()
+    a.drop_direct()
+    a.p.close()
+    a.desk.close()
+    std.sys.Fs.remove_tree(folder) ?? ()
+    let App { direct, .. } = move a
+    match move direct {
+        .Some(d) => free_direct(move d)
+        .None => {}
+    }
+    let Side { media, covers, update, directs, chores } = move s
+    nightrust.media.Media.free(move media)
+    nightrust.library.Covers.free(move covers)
+    nightrust.update.Updates.free(move update)
+    std.sync.Channel.close_drain(move directs) { move d => free_direct(move d) }
+    std.sync.Channel.release(move chores)
+}
+fn opened(mut a: App, side: Side) -> bool needs { std.Unsafe, All } {
+    try { a.open_window(side)?; true } catch { nightrust.gpu.Broken { .. } => false }
+}
+fn direct_config() -> nightrust.config.Config { nightrust.config.Config { service: .Spotify, spotify_built_in: true, spotify_direct: true, check_updates: false } }
+
+test "colours for the border have blue first" {
+    assert color_of(nightrust.colour.rgb(1.0, 0.0, 0.0)) == 0xFF && color_of(nightrust.colour.rgb(0.0, 0.0, 2.0)) == 0xFF0000
+}
+
+test "the window opens with Spotify's page closed, hides and closes" {
+    provide { std.Unsafe, All } {
+        nightrust.window.register(0)
+        let folder = own_folder("life")
+        let a = room_app(direct_config(), folder)?
+        let s = room_side()
+        nightrust.session.save(a.session_file(), nightrust.session.Session { cookie: "made up", zone: "UTC" })
+        a.launch = true
+        assert opened(mut a, s)
+        assert a.direct is .Some(_) && a.player.asleep && a.told.len() == 0 && a.player.zone == "UTC"
+        assert a.reveal is .Some(_) && a.desk.revealing()
+        let main: u64 = 0
+        if a.window is .Some(w) {
+            main = w.main
+            assert w.shown && w.view.built_in && !w.view.is_open()
+            assert w.surface is .Some(_) && w.library_surface is .Some(_)
+        }
+        assert main != 0 && nightrust.window.Win.visible(main) != 0
+        // Behind our own interface the page is never drawn.
+        a.update_player()
+        if a.window is .Some(w) { assert !w.drawing }
+        a.draw_reveal(false)
+        a.end_reveal()
+        assert a.reveal is .None && !a.desk.revealing()
+
+        assert try { a.draw_library(s)?; true } catch { nightrust.gpu.Broken { .. } => false }
+        let first: Option<f64> = if a.window is .Some(w) { w.library_drawn } else { Option.None }
+        assert first is .Some(_)
+        a.color_border()
+        if a.window is .Some(w) { assert w.border == color_of(a.palette.accent) }
+
+        // Signing out needs the page, which has to open first.
+        a.ask(s, .SignOut)
+        assert a.asking is .Some(_) && a.player.rouse
+
+        a.hide_window()
+        if a.window is .Some(w) { assert !w.shown }
+        assert nightrust.window.Win.visible(main) == 0
+        assert (std.sys.Fs.exists(std.path.join(folder, "config.json")) ?? false) && nightrust.desktop.load_place(folder) is .Some(_)
+        assert opened(mut a, s)
+        if a.window is .Some(w) { assert w.shown && w.main == main }
+        a.close_window()
+        assert a.window is .None && a.asking is .None && nightrust.window.Win.visible(main) == 0
+        finish(move a, move s, folder)
+    }
+}

@@ -1,0 +1,232 @@
+// Finds the loudness and the bass beats in what the PC plays, so the light along the edges can move with it.
+// The sound is measured as it passes and never kept.
+namespace nightrust.beat
+
+/// Quieter than this counts as silence.
+fn silence() -> f32 { 0.0004 }
+
+pub struct Bass {
+    /// Samples in a hundredth of a second.
+    block: u64,
+    /// How far the filter follows each sample; lets through what is below about 150 Hz.
+    follow: f32,
+    low_a: f32 = 0.0,
+    low_b: f32 = 0.0,
+    sum_all: f32 = 0.0,
+    sum_low: f32 = 0.0,
+    count: u64 = 0,
+    /// The loudest lately, for all sound and for the bass, so quiet songs move the light as well.
+    peak_all: f32 = 0.0004,
+    peak_low: f32 = 0.0004,
+    level: f32 = 0.0,
+    /// Usual strength of the bass.
+    usual: f32 = 0.0,
+    /// Blocks since the last beat.
+    since: u64 = 100,
+    beat: f32 = 0.0,
+    heard: bool = false,
+}
+
+pub fn listen(rate: f32) -> Bass {
+    Bass {
+        block: std.f32.max(rate / 100.0, 1.0).to_u64(),
+        follow: 1.0 - std.f32.exp(-6.2831855 * 150.0 / rate),
+    }
+}
+
+pub fn Bass.hear(mut b: Bass, sample: f32) {
+    let x: f32 = if std.f32.is_finite(sample) { sample } else { 0.0 }
+    b.low_a += (x - b.low_a) * b.follow
+    b.low_b += (b.low_a - b.low_b) * b.follow
+    b.sum_all += x * x
+    b.sum_low += b.low_b * b.low_b
+    b.count += 1
+    if b.count < b.block { return }
+    let n = b.count.to_f32()
+    let all = std.f32.sqrt(b.sum_all / n)
+    let low = std.f32.sqrt(b.sum_low / n)
+    b.sum_all = 0.0
+    b.sum_low = 0.0
+    b.count = 0
+    // Half of a peak is forgotten in about seven seconds.
+    b.peak_all = std.f32.max(std.f32.max(b.peak_all * 0.999, all), silence())
+    b.peak_low = std.f32.max(std.f32.max(b.peak_low * 0.999, low), silence())
+    b.level = std.f32.max(b.level * 0.94, all / b.peak_all)
+    if all > silence() { b.heard = true }
+    b.since += 1
+    let strength = low / b.peak_low
+    if low > silence() && low > b.usual * 1.4 && strength > 0.4 && b.since > 20 {
+        b.beat = std.f32.max(b.beat, strength)
+        b.since = 0
+    }
+    b.usual += (low - b.usual) * 0.06
+}
+
+/// The strength of a beat that came since the last call, or 0.
+pub fn Bass.take_beat(mut b: Bass) -> f32 {
+    let found = b.beat
+    b.beat = 0.0
+    found
+}
+
+pub shareable extern service Sound {
+    fn create(@ptr class: [u32], outer: u64, place: u32, @ptr id: [u32], mut out: u64) -> i32 = "CoCreateInstance"
+    fn task_free(at: u64) = "CoTaskMemFree"
+    fn copy(@ptr mut to: [f32], from: u64, size: u64) = "RtlMoveMemory"
+
+    @indirect fn device(f: u64, this: u64, way: u32, role: u32, mut out: u64) -> i32
+    @indirect fn activate(f: u64, this: u64, @ptr id: [u32], place: u32, params: u64, mut out: u64) -> i32
+    @indirect fn initialize(f: u64, this: u64, mode: u32, flags: u32, buffer: i64, period: i64, format: u64, session: u64) -> i32
+    @indirect fn waiting(f: u64, this: u64, mut frames: u32) -> i32
+    @indirect fn packet(f: u64, this: u64, mut data: u64, mut frames: u32, mut flags: u32, position: u64, stamp: u64) -> i32
+}
+
+/// Everything the PC plays, on its way to the speakers. Without a `client` nothing is listened to.
+struct Stream {
+    client: u64,
+    capture: u64,
+    channels: u64,
+    bass: Bass,
+}
+
+fn deaf() -> Stream { Stream { client: 0, capture: 0, channels: 1, bass: listen(48000.0) } }
+
+fn open() -> Stream needs { Sound, nightrust.gpu.Gpu } {
+    try { try_open()? } catch { nightrust.gpu.Broken { .. } => deaf() }
+}
+
+fn try_open() -> Stream needs { Sound, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let all: u64 = 0
+    nightrust.gpu.ok(Sound.create(nightrust.gpu.guid("bcde0395-e52f-467c-8e3d-c4579291692e"), 0, 23, nightrust.gpu.guid("a95664d2-9614-4f35-a746-de8db63617e6"), mut all))?
+    defer nightrust.gpu.release(all)
+    // The speakers used for most things.
+    let device: u64 = 0
+    nightrust.gpu.ok(Sound.device(nightrust.gpu.at(all, 4), all, 0, 0, mut device))?
+    defer nightrust.gpu.release(device)
+    let client: u64 = 0
+    nightrust.gpu.ok(Sound.activate(nightrust.gpu.at(device, 3), device, nightrust.gpu.guid("1cb9ad4c-dbfa-4c32-b178-c2f568a703b2"), 23, 0, mut client))?
+    errdefer nightrust.gpu.release(client)
+    let format: u64 = 0
+    nightrust.gpu.ok(nightrust.gpu.Gpu.give(nightrust.gpu.at(client, 8), client, mut format))?
+    if format == 0 { fail nightrust.gpu.Broken { code: -1 } }
+    let head: u64 = 0
+    let tail: u64 = 0
+    nightrust.gpu.Gpu.peek(mut head, format, 8)
+    nightrust.gpu.Gpu.peek(mut tail, format + 8, 8)
+    let channels = (head >> 16) & 0xffff
+    let rate = head >> 32
+    let bits = tail >> 48
+    // Windows mixes in 32-bit floats. A fifth of a second is kept between two frames.
+    // 0x20000: listen to what the speakers play.
+    let code: i32 = -1
+    if bits == 32 && channels > 0 && rate > 0 {
+        code = Sound.initialize(nightrust.gpu.at(client, 3), client, 0, 0x20000, 2_000_000, 0, format, 0)
+    }
+    Sound.task_free(format)
+    nightrust.gpu.ok(code)?
+    let capture: u64 = 0
+    nightrust.gpu.ok(nightrust.gpu.Gpu.ask(nightrust.gpu.at(client, 14), client, nightrust.gpu.guid("c8adbd64-e71e-48a0-a4de-185c395cd317"), mut capture))?
+    errdefer nightrust.gpu.release(capture)
+    nightrust.gpu.ok(nightrust.gpu.Gpu.call(nightrust.gpu.at(client, 10), client))?
+    Stream { client: client, capture: capture, channels: channels, bass: listen(rate.to_f32()) }
+}
+
+/// Hears the mean of the channels of every frame.
+fn hear_frames(mut b: Bass, samples: [f32], channels: u64) {
+    let i: u64 = 0
+    while i + channels <= samples.len() {
+        let sum: f32 = 0.0
+        for c in 0..channels { sum += samples[i + c] }
+        b.hear(sum / channels.to_f32())
+        i += channels
+    }
+}
+
+/// Takes in everything played since the last call.
+fn Stream.read(mut s: Stream) needs { Sound, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    loop {
+        let left: u32 = 0
+        nightrust.gpu.ok(Sound.waiting(nightrust.gpu.at(s.capture, 5), s.capture, mut left))?
+        if left == 0 { return }
+        let data: u64 = 0
+        let frames: u32 = 0
+        let flags: u32 = 0
+        nightrust.gpu.ok(Sound.packet(nightrust.gpu.at(s.capture, 3), s.capture, mut data, mut frames, mut flags, 0, 0))?
+        // 2: nothing but silence.
+        if (flags & 2) != 0 || data == 0 {
+            for _ in 0..frames { s.bass.hear(0.0) }
+        } else {
+            let samples: Vec<f32> = []
+            let n = frames.to_u64() * s.channels
+            for _ in 0..n { samples.push(0.0) }
+            Sound.copy(mut samples, data, n * 4)
+            hear_frames(mut s.bass, samples, s.channels)
+        }
+        nightrust.gpu.ok(nightrust.gpu.Gpu.number_ok(nightrust.gpu.at(s.capture, 4), s.capture, frames))?
+    }
+}
+
+fn Stream.close(s: Stream) needs { nightrust.gpu.Gpu } {
+    if s.client == 0 { return }
+    let _ = nightrust.gpu.Gpu.call(nightrust.gpu.at(s.client, 11), s.client)
+    nightrust.gpu.release(s.capture)
+    nightrust.gpu.release(s.client)
+}
+
+/// Listens to the PC. Its thread has to have begun COM (com_init), and `rest` has to be called before it is let go.
+pub struct Ear {
+    stream: Stream,
+    /// When the sound was last looked for, in nanoseconds.
+    tried: Option<u64>,
+    heard: u64,
+}
+
+/// `level` is the loudness, or nothing in silence, and `beat` the strength of a beat that just came, both 0..1.
+@derive(Copy, Eq, Show)
+pub struct Heard { pub level: Option<f32>, pub beat: f32 }
+
+fn second() -> u64 { 1_000_000_000 }
+
+pub fn ear() -> Ear needs { std.sys.Clock } { Ear { stream: deaf(), tried: .None, heard: std.sys.Clock.now() } }
+
+fn Ear.drop_stream(mut e: Ear) needs { nightrust.gpu.Gpu } {
+    e.stream.close()
+    e.stream = deaf()
+}
+
+/// Stops listening while there is nothing to light up.
+pub fn Ear.rest(mut e: Ear) needs { nightrust.gpu.Gpu } {
+    e.drop_stream()
+    e.tried = .None
+}
+
+fn since(t: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now > t { now - t } else { 0 }
+}
+
+/// None if the sound can't be heard on this PC.
+pub fn Ear.read(mut e: Ear) -> Option<Heard> needs { Sound, nightrust.gpu.Gpu, std.sys.Clock } {
+    // A long silence may mean that the sound now goes to another device.
+    let retry = if e.tried is .Some(t) { since(t) > 4 * second() } else { true }
+    if retry && (e.stream.client == 0 || since(e.heard) > 4 * second()) {
+        e.drop_stream()
+        e.stream = open()
+        e.tried = .Some(std.sys.Clock.now())
+    }
+    if e.stream.client == 0 { return .None }
+    let works = try {
+        e.stream.read()?
+        true
+    } catch { nightrust.gpu.Broken { .. } => false }
+    if !works {
+        e.drop_stream()
+        return .None
+    }
+    if e.stream.bass.heard {
+        e.stream.bass.heard = false
+        e.heard = std.sys.Clock.now()
+    }
+    let beat = e.stream.bass.take_beat()
+    .Some(Heard { level: if since(e.heard) < second() { .Some(e.stream.bass.level) } else { .None }, beat: beat })
+}

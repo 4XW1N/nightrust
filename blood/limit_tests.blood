@@ -1,0 +1,60 @@
+namespace nightrust.limit
+
+fn sum(v: Vec<u64>) -> u64 {
+    let n: u64 = 0
+    for x in v { n += x }
+    n
+}
+
+test "shares stay below the limit" {
+    let a: Vec<u64> = [30 * MB, 160 * MB, 58 * MB, 40 * MB, 10 * MB]
+    let b: Vec<u64> = [30 * MB, 900 * MB, 58 * MB, 40 * MB, 10 * MB]
+    let c: Vec<u64> = [300 * MB, 300 * MB, 300 * MB]
+    let d: Vec<u64> = [5 * MB]
+    for h in [a, b, c, d] { assert sum(shares(h, 400 * MB)) <= 400 * MB }
+    // The small ones keep what they have.
+    let two: Vec<u64> = [30 * MB, 900 * MB]
+    assert shares(two, 400 * MB) == [30 * MB, 350 * MB]
+    let none: Vec<u64> = []
+    assert shares(none, 400 * MB).len() == 0
+}
+
+test "a hungry process is held back" {
+    provide { std.Unsafe, Processes } {
+        // This test process itself takes 200 MB and may keep 100.
+        let me = open(Processes.my_id())
+        assert me != 0 && ours(me, Processes.my_id())
+        let data = std.Vec.zeroed_u8(200 * MB)
+        cap(me, 100 * MB)
+        for i in 0..200 * 256 { data[i * 4096] = 2 }
+        let .Some(h) = held(me) else { assert false }
+        let _ = Processes.set_size(me, MB, 1000 * MB, 10)
+        assert h.whole <= 101 * MB && h.whole > 50 * MB
+        for i in 0..200 * 256 { assert data[i * 4096] == 2 }
+        let _ = Processes.close(me)
+    }
+}
+
+test "looking after the memory can be stopped" {
+    provide { std.Unsafe, Processes, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let stop = std.sync.WaitFlag.new()
+        let job = begin()
+        assert job != 0
+        let me = members(job).len()
+        let before = std.sys.Clock.now()
+        scope {
+            // Far more than this test takes, so nothing is squeezed.
+            let watching = fork { watch(job, 4000, stop) }
+            std.sys.Clock.sleep(std.time.millis(400))
+            stop.notify_all()
+            std.tasks.Task.join_ok(move watching)
+        }
+        let took = std.sys.Clock.now() - before
+        // Refused by Windows: nothing to do.
+        watch(0, 4000, stop)
+        std.sync.WaitFlag.close(move stop)
+        let _ = Processes.set_size(Processes.me(), MB, 1000 * MB, 10)
+        assert me == 1
+        assert took >= 400_000_000 && took < 2_000_000_000
+    }
+}

@@ -1,0 +1,76 @@
+namespace nightrust.look
+
+fn wait(mut p: Pulse, frames: u64, loud: Option<f32>) {
+    for _ in 0..frames { p.step(0.016, loud, 0.0) }
+}
+
+test "beats brighten and hurry the light" {
+    let p = Pulse {}
+    wait(mut p, 200, .None)
+    let calm = p.step(0.016, .None, 0.0)
+    // Without sound to follow it is the steady light of the previews.
+    assert std.f32.abs(calm.level - 0.5) < 0.001
+    let bright = p.step(0.016, .None, 1.0)
+    assert bright.level > 0.95 && bright.time - calm.time > 0.05
+    wait(mut p, 120, .None)
+    assert p.step(0.016, .None, 0.0).level < 0.51
+    let quiet = Pulse {}
+    wait(mut quiet, 200, .Some(0.0))
+    assert quiet.step(0.016, .Some(0.0), 0.0).level < 0.2
+}
+
+fn moves(e: nightrust.config.Edge) -> bool {
+    for u in 0..50 {
+        let at = u.to_f32() / 50.0
+        if edge_light(e, at, 0.0, 0.5) != edge_light(e, at, 2.0, 0.5) { return true }
+    }
+    false
+}
+
+test "every edge light moves without a seam" {
+    let all: Vec<nightrust.config.Edge> = [.Chase, .Breathe, .Comet, .Waves, .Sparkle, .Cross]
+    for e in all {
+        let brightest: f32 = 0.0
+        for n in 0..400 {
+            let t = n.to_f32() * 0.13
+            for u in 0..200 {
+                let l = edge_light(e, u.to_f32() / 200.0, t, 1.0)
+                assert l.mix >= 0.0 && l.mix <= 1.0 && l.on >= 0.0 && l.on <= 1.0
+                brightest = std.f32.max(brightest, l.on)
+            }
+            let a = edge_light(e, 0.0, t, 0.5).on
+            let b = edge_light(e, 0.99999, t, 0.5).on
+            assert std.f32.abs(a - b) < 0.02
+        }
+        assert brightest > 0.8
+        assert moves(e)
+    }
+}
+
+test "text stays readable on any cover" {
+    for n in 0..36 {
+        let c = nightrust.colour.hsv(n.to_f32() / 36.0, 0.8, 0.7)
+        let p = nightrust.colour.Palette { lyric: c, accent: c, glow_a: c, glow_b: c }
+        let l = material(p)
+        assert std.f32.abs(lab(l.bg).light - 6.0) < 1.0
+        assert std.f32.abs(lab(l.text).light - 91.0) < 1.0
+        assert std.f32.abs(lab(l.main).light - lab(l.on_main).light) > 55.0
+    }
+}
+
+test "the glass is blood red, and as readable in any other colour" {
+    let red = glass(blood())
+    assert red.bg == background() && red.main == deep() && red.text == text()
+    for n in 0..36 {
+        let c = nightrust.colour.hsv(n.to_f32() / 36.0, 0.8, 0.7)
+        let p = nightrust.colour.Palette { lyric: c, accent: c, glow_a: c, glow_b: c }
+        for l in [glass(p), of(.Legacy, p)] {
+            assert std.f32.abs(lab(l.bg).light - lab(red.bg).light) < 1.0
+            assert std.f32.abs(lab(l.text).light - lab(red.text).light) < 1.0
+            assert lab(l.on_main).light - lab(l.main).light > 55.0 && lab(l.on_pick).light - lab(l.pick).light > 55.0
+        }
+    }
+    let blue = nightrust.colour.rgb(0.1, 0.3, 0.8)
+    let l = glass(nightrust.colour.Palette { lyric: blue, accent: blue, glow_a: blue, glow_b: blue })
+    assert l.main.b > l.main.r && l.bg.b > l.bg.r
+}

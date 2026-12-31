@@ -1,0 +1,147 @@
+namespace nightrust.view
+
+test "signing in ends at YouTube" {
+    assert leads_home("https://music.youtube.com/") && leads_home("https://www.youtube.com/")
+    assert leads_home("https://www.youtube.com/?app=desktop")
+    assert !leads_home(page())
+    assert !leads_home("https://www.youtube.com/signin?next=https%3A%2F%2Fmusic.youtube.com%2F")
+    assert !leads_home("https://accounts.google.com/signin?continue=https://music.youtube.com/")
+}
+
+test "only music and sign-in stay inside" {
+    assert stays_inside(nightrust.config.Service.Spotify.home()) && stays_inside(nightrust.config.Service.YouTubeMusic.home())
+    assert stays_inside("https://music.youtube.com/watch?v=x") && stays_inside("https://accounts.google.com/signin")
+    assert stays_inside("https://accounts.spotify.com/en/login")
+    assert !stays_inside("https://www.youtube.com/watch?v=x") && !stays_inside("https://music.youtube.com.evil.example/")
+    assert !stays_inside("https://open.spotify.com@evil.example/") && !stays_inside("https://a@open.spotify.com@evil.example/")
+    assert host("file:///C:/Windows/notepad.exe") is .None && host("ms-settings:display") is .None
+}
+
+test "signing out leaves the other service alone" {
+    assert belongs(.Spotify, ".spotify.com") && belongs(.Spotify, "open.spotify.com") && !belongs(.Spotify, ".youtube.com")
+    assert belongs(.YouTubeMusic, ".youtube.com") && belongs(.YouTubeMusic, "accounts.google.com")
+    assert !belongs(.YouTubeMusic, ".spotify.com") && !belongs(.YouTubeMusic, "notgoogle.com")
+}
+
+test "error codes read as Windows writes them" {
+    assert hex(-2147019873) == "0x8007139F" && hex(5) == "0x00000005" && signed(0x8007139F) == -2147019873 && signed(0xAB_0000_0000) == 0
+}
+
+@repr(C) @derive(Copy)
+struct Message { window: u64 = 0, message: u32 = 0, a: u64 = 0, b: i64 = 0, time: u32 = 0, x: i32 = 0, y: i32 = 0, more: u32 = 0 }
+
+extern service Desk {
+    fn create(ex: u32, @ptr class: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, module: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn destroy(w: u64) -> i32 = "DestroyWindow"
+    fn next(mut m: Message, w: u64, from: u32, to: u32, take: u32) -> i32 = "PeekMessageW"
+    fn dispatch(m: Message) -> i64 = "DispatchMessageW"
+    fn temp(n: u32, @ptr mut into: [u16]) -> u32 = "GetTempPathW"
+    fn whole_path(@ptr path: [u16], n: u32, @ptr mut into: [u16], part: u64) -> u32 = "GetFullPathNameW"
+}
+
+fn said(w: [u16], n: u32) -> str {
+    let units: Vec<u32> = []
+    for i in 0..n.to_u64() { units.push(w[i].to_u32()) }
+    nightrust.winrt.from_wide(units)
+}
+
+fn room() -> Vec<u16> {
+    let w: Vec<u16> = []
+    for _ in 0..600 { w.push(0) }
+    w
+}
+
+fn full_path(p: str) -> str needs { Desk } {
+    let w = room()
+    let n = Desk.whole_path(nightrust.web.wide(p), 600, mut w, 0)
+    said(w, n)
+}
+
+fn places(name: str) -> Places needs { Desk } {
+    let w = room()
+    let n = Desk.temp(600, mut w)
+    Places { loader: full_path("../vendor/WebView2Loader.dll"), data: "${said(w, n)}nightrust-test-$name", adblock: full_path("../target/adblock") }
+}
+
+fn seen_as(n: Notice) -> str {
+    match n {
+        .Still { .. } => "still", .Ready => "ready", .Failed { why } => "failed $why", .FullScreen { .. } => "full"
+        .NoBlocker => "no blocker", .Stopped => "stopped", .Message { text } => text.clone(), .SignedIn => "signed in"
+        .Session { .. } => "session", .Crashed => "crashed"
+    }
+}
+
+// Runs the window until a notice contains `want`, for at most `ms`. Gives everything heard.
+fn pump(mut v: View, want: str, ms: u64) -> Vec<str> needs { Desk, Engine, nightrust.handler.Back, nightrust.winrt.Rt, nightrust.gpu.Gpu, std.Unsafe } {
+    let heard: Vec<str> = []
+    for _ in 0..ms / 10 {
+        let m = Message {}
+        while Desk.next(mut m, 0, 0, 0, 1) != 0 {
+            let n: Option<Notice> = .None
+            if m.message == 0x8003 { n = v.handle(m.a, m.b) }
+            else if m.message == 0x113 && m.window == v.window { n = v.timer(m.a).1 }
+            else { let _ = Desk.dispatch(m) }
+            if n is .Some(x) {
+                let s = seen_as(x)
+                heard.push(s.clone())
+                if s.contains(want) { return heard }
+            }
+        }
+        nightrust.winrt.Rt.sleep(10)
+    }
+    heard
+}
+
+fn hidden_window() -> u64 needs { Desk } {
+    Desk.create(0, nightrust.web.wide("STATIC"), nightrust.web.wide("view test"), 0x8000_0000, 0, 0, 1000, 700, 0, 0, 0, 0)
+}
+
+test "live: our page loads on YouTube Music and answers" {
+    provide { std.Unsafe, Desk, Engine, nightrust.media.Pictures, nightrust.handler.Back, nightrust.winrt.Rt, nightrust.gpu.Gpu } {
+        nightrust.media.com_init_window()
+        let window = hidden_window()
+        let v = view(window, 0x8003, places("youtube"))
+        let first = v.open(.YouTubeMusic, true, true)
+        assert first is .None && v.is_open()
+        let a = pump(mut v, "ready", 15000)
+        assert a.len() == 1 && a[0] == "ready"
+        v.fit(Area { left: 0, top: 0, right: 1000, bottom: 700 })
+        let b = pump(mut v, "\"type\":\"ready\"", 25000)
+        assert b.len() > 0 && b[b.len() - 1].contains("\"signed_in\":false")
+        assert v.source() == page()
+        v.close()
+        assert !v.is_open()
+        let _ = Desk.destroy(window)
+    }
+}
+
+test "live: Spotify's hidden page answers" {
+    provide { std.Unsafe, Desk, Engine, nightrust.media.Pictures, nightrust.handler.Back, nightrust.winrt.Rt, nightrust.gpu.Gpu } {
+        nightrust.media.com_init_window()
+        let window = hidden_window()
+        let v = view(window, 0x8003, places("spotify"))
+        let _ = v.open(.Spotify, true, true)
+        assert pump(mut v, "ready", 15000).len() == 1
+        v.fit(Area { left: 0, top: 0, right: 1000, bottom: 700 })
+        let b = pump(mut v, "\"type\":\"ready\"", 30000)
+        assert b.len() > 0 && b[b.len() - 1].contains("\"signed_in\":false")
+        v.close()
+        let _ = Desk.destroy(window)
+    }
+}
+
+test "live: Spotify's own page opens with the blocker" {
+    provide { std.Unsafe, Desk, Engine, nightrust.media.Pictures, nightrust.handler.Back, nightrust.winrt.Rt, nightrust.gpu.Gpu } {
+        nightrust.media.com_init_window()
+        let window = hidden_window()
+        let v = view(window, 0x8003, places("own"))
+        let _ = v.open(.Spotify, false, true)
+        assert pump(mut v, "ready", 15000).len() == 1
+        // Neither a missing blocker nor a crash is heard of.
+        let b = pump(mut v, "no blocker", 9000)
+        for x in b { assert x == "still" }
+        assert is_spotify(v.source())
+        v.close()
+        let _ = Desk.destroy(window)
+    }
+}

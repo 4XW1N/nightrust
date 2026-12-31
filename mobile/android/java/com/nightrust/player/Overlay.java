@@ -167,7 +167,7 @@ public class Overlay extends AccessibilityService {
                 | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
             PixelFormat.TRANSLUCENT);
         p.gravity = Gravity.TOP | Gravity.LEFT;
-        p.setTitle("NightRust over other apps");
+        p.setTitle("Nightline over other apps");
         if (Build.VERSION.SDK_INT >= 30) {
             p.setFitInsetsTypes(0);
             p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;

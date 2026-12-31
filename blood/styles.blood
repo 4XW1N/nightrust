@@ -1,0 +1,502 @@
+// Lyric styles. Each is a pure function of song time, so seeking and pausing just work.
+namespace nightrust.styles
+
+fn within(c: u32, from: u32, to: u32) -> bool { c >= from && c <= to }
+
+// Whether the letters of a word change shape next to each other or run right to left, as in
+// Arabic, Hebrew and Hindi. Such words are drawn whole, never letter by letter.
+pub fn joined(s: str) -> bool {
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c < 0x0590 { continue }
+        if within(c, 0x0590, 0x0DFF) || within(c, 0xFB1D, 0xFDFF) || within(c, 0xFE70, 0xFEFF) { return true }
+        // Tibetan, Burmese, Khmer, Mongolian and the smaller right-to-left scripts.
+        if within(c, 0x0F00, 0x109F) || within(c, 0x1780, 0x18AF) || within(c, 0xA9E0, 0xA9FF) { return true }
+        if within(c, 0xAA60, 0xAA7F) || within(c, 0x10800, 0x10FFF) || within(c, 0x1E800, 0x1EFFF) { return true }
+    }
+    false
+}
+
+// Where and how big to draw. `size` is the font size, (cx, cy) the centre of the lyrics.
+@derive(Copy)
+pub struct View {
+    pub cx: f32
+    pub cy: f32
+    pub w: f32
+    pub h: f32
+    pub size: f32
+    pub alpha: f32
+    pub icons: bool
+    // Soft dark halo that keeps words readable over a bright desktop.
+    pub shadow: bool
+}
+
+// Words start appearing slightly early so they land on the beat.
+const LEAD: f32 = 0.07
+const SPACE: f32 = 0.27
+const ICON_W: f32 = 1.3
+const ICON_SCALE: f32 = 0.88
+// Lines the code style keeps on screen.
+const KEEP: u64 = 5
+
+fn unit(x: f32) -> f32 { std.f32.clamp(x, 0.0, 1.0) }
+
+pub fn smooth(v: f32) -> f32 {
+    let x = unit(v)
+    x * x * (3.0 - 2.0 * x)
+}
+fn ease_out(v: f32) -> f32 {
+    let x = 1.0 - unit(v)
+    1.0 - x * x * x
+}
+// Overshoots a little before settling at 1.
+fn ease_back(v: f32) -> f32 {
+    let x = unit(v) - 1.0
+    1.0 + 2.4 * x * x * x + 1.4 * x * x
+}
+fn bump(x: f32) -> f32 { std.f32.exp(-x * x) }
+
+// The angle whose tangent is `x`: halved twice, then a short series.
+fn atan(x: f32) -> f32 {
+    let a = std.f32.abs(x)
+    let y = if a > 1.0 { 1.0 / a } else { a }
+    y = y / (1.0 + std.f32.sqrt(1.0 + y * y))
+    y = y / (1.0 + std.f32.sqrt(1.0 + y * y))
+    let q = y * y
+    let r = 4.0 * y * (1.0 - q * (1.0 / 3.0 - q * (0.2 - q * (1.0 / 7.0 - q / 9.0))))
+    if a > 1.0 { r = 1.5707964 - r }
+    if x < 0.0 { -r } else { r }
+}
+
+fn before(i: u64) -> u64 { if i > 0 { i - 1 } else { 0 } }
+fn white() -> nightrust.colour.Rgb { nightrust.colour.white() }
+
+pub fn draw(style: nightrust.config.Style, mut p: nightrust.painter.Painter, song: nightrust.lyrics.Song, at: f32, v: View, pal: nightrust.colour.Palette) needs { nightrust.gpu.Gpu } {
+    let t = at + LEAD
+    match style {
+        .Butter => butter(mut p, song.phrases, t, v, pal)
+        .Silk => silk(mut p, song.phrases, t, v, pal)
+        .Fisheye => fisheye(mut p, song.words, t, v, pal)
+        .Wall => wall(mut p, song.lines, t, v, pal)
+        .Constellation => constellation(mut p, song.lines, t, v, pal)
+        .Code => code(mut p, song.lines, t, v, pal)
+    }
+}
+
+// How one glyph looks at a moment.
+@derive(Copy)
+struct Look {
+    dy: f32 = 0.0
+    scale: f32 = 1.0
+    blur: f32 = 0.0
+    color: nightrust.colour.Rgb
+    alpha: f32
+}
+
+fn put(mut p: nightrust.painter.Painter, v: View, text: str, icon: bool, x: f32, top: f32, size: f32, l: Look) needs { nightrust.gpu.Gpu } {
+    let a = l.alpha * v.alpha
+    let y = top + l.dy * size
+    if v.shadow { p.glyph(text, icon, x, y + size * 0.03, size, l.scale, 0.75, nightrust.colour.black(), a * 0.75) }
+    p.glyph(text, icon, x, y, size, l.scale, l.blur, l.color, a)
+}
+
+fn word_width(mut p: nightrust.painter.Painter, w: nightrust.lyrics.Word, icons: bool) -> f32 needs { nightrust.gpu.Gpu } {
+    let run = p.run(w.text)
+    run.w + if icons && w.icon is .Some(_) { ICON_W } else { 0.0 }
+}
+
+// Draws a word glyph by glyph with its line box starting at (left, y). `look` gets the glyph's
+// position in the word (0..1) and whether it is the icon.
+fn draw_word(mut p: nightrust.painter.Painter, v: View, w: nightrust.lyrics.Word, left: f32, y: f32, size: f32, icons: bool, look: (f32, bool) -> Look) needs { nightrust.gpu.Gpu } {
+    let x = left
+    if icons {
+        if w.icon is .Some(icon) {
+            put(mut p, v, icon, true, x, y, size * ICON_SCALE, look(0.0, true))
+            x += ICON_W * size
+        }
+    }
+    let run = p.run(w.text)
+    let n = std.num.max(run.glyphs.len(), 1).to_f32()
+    for i in 0..run.glyphs.len() {
+        put(mut p, v, run.glyphs[i].text, false, x + run.glyphs[i].x * size, y, size, look(i.to_f32() / n, false))
+    }
+}
+
+// Where each word starts, in units of font size and in reading direction, and the full width.
+struct Row { at: Vec<f32>, w: f32 }
+
+fn row(mut p: nightrust.painter.Painter, words: [nightrust.lyrics.Word], rtl: bool, icons: bool) -> Row needs { nightrust.gpu.Gpu } {
+    let at: Vec<f32> = Vec.filled(words.len(), 0.0)
+    let x: f32 = 0.0
+    let last: Option<u64> = .None
+    for i in nightrust.lyrics.visual_order(words, rtl) {
+        if last is .Some(j) {
+            let high = std.num.max(i, j)
+            let near = high - std.num.min(i, j) == 1
+            if !(near && words[high].glued) { x += SPACE }
+        }
+        at[i] = x
+        x += word_width(mut p, words[i], icons)
+        last = .Some(i)
+    }
+    Row { at: at, w: x }
+}
+
+// Shrinks the font so a phrase never runs off the view.
+struct Fit { size: f32, w: f32 }
+
+fn fit(mut p: nightrust.painter.Painter, words: [nightrust.lyrics.Word], v: View, icons: bool) -> Fit needs { nightrust.gpu.Gpu } {
+    let r = row(mut p, words, false, icons)
+    let size = std.f32.min(v.size, v.w * 0.92 / std.f32.max(r.w, 0.1))
+    Fit { size: size, w: r.w * size }
+}
+
+// Index of the last line that has started, if any.
+fn current(lines: [nightrust.lyrics.Line], t: f32) -> Option<u64> {
+    let n: u64 = 0
+    while n < lines.len() && lines[n].start <= t { n += 1 }
+    if n > 0 { .Some(n - 1) } else { .None }
+}
+
+fn letters(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+// How long letters take to appear within a word: quick, but never slower than it is sung.
+fn stagger(w: nightrust.lyrics.Word) -> f32 {
+    std.f32.min(std.f32.min((w.end - w.start) * 0.75, 0.06 * letters(w.text).to_f32()), 0.5)
+}
+
+// ---- Butter: the style from the video. Short phrases, each letter melting into place. ----
+
+fn butter(mut p: nightrust.painter.Painter, all: [nightrust.lyrics.Line], t: f32, v: View, pal: nightrust.colour.Palette) needs { nightrust.gpu.Gpu } {
+    let .Some(i) = current(all, t) else { return }
+    for k in before(i)..i + 1 { butter_phrase(mut p, all, k, t, v, pal) }
+}
+
+// When a phrase moves up from the lower row, by which time the one above it is gone.
+fn rise(l: nightrust.lyrics.Line) -> f32 { l.start + std.f32.clamp((l.end - l.start) * 0.6, 0.35, 1.3) }
+
+fn butter_phrase(mut p: nightrust.painter.Painter, all: [nightrust.lyrics.Line], k: u64, t: f32, v: View, pal: nightrust.colour.Palette) needs { nightrust.gpu.Gpu } {
+    let start = all[k].start
+    let end = all[k].end
+    let below = k > 0 && start - all[before(k)].end < 1.4
+    let up = smooth((t - rise(all[k])) / 0.45)
+    let lower: f32 = if below { 1.0 - up } else { 0.0 }
+    // Leaving: dim as the next phrase starts, dissolve before it rises.
+    let fade: f32 = 1.0
+    let melt: f32 = 0.0
+    if k + 1 < all.len() && all[k + 1].start - end < 1.4 {
+        let next = all[k + 1].start
+        let u = (t - next) / (rise(all[k + 1]) - next)
+        fade = 1.0 - 0.3 * smooth(u * 3.0) - 0.7 * smooth((u - 0.35) / 0.65)
+        melt = smooth((u - 0.4) / 0.6) * 0.5
+    } else {
+        let u = (t - end - 0.9) / 0.6
+        fade -= smooth(u)
+        melt += smooth(u) * 0.5
+    }
+    if fade <= 0.0 { return }
+    let f = fit(mut p, all[k].words, v, v.icons)
+    let size = f.size * (1.0 - 0.06 * up)
+    let left = v.cx - f.w * (1.0 - 0.06 * up) / 2.0
+    let y = v.cy - size * nightrust.painter.LINE_H / 2.0 + lower * v.size * 1.16
+    let r = row(mut p, all[k].words, all[k].rtl, v.icons)
+    for n in 0..all[k].words.len() {
+        let begin = all[k].words[n].start
+        if begin > t { break }
+        let spread = stagger(all[k].words[n])
+        draw_word(mut p, v, all[k].words[n], left + r.at[n] * size, y, size, v.icons, |at: f32, icon: bool| {
+            let age = t - begin - at * spread
+            let e = ease_out(age / 0.42)
+            let flash = smooth(age / 0.12) * (1.0 - smooth((age - 0.15) / 0.5))
+            // A darker band sweeps through each word once it has settled.
+            let color = if icon {
+                pal.accent.mix(pal.lyric.mix(white(), 0.3), flash * 0.7)
+            } else {
+                pal.lyric.mix(white(), flash * 0.3).mix(pal.accent, bump((age - 0.75) / 0.13) * 0.6)
+            }
+            Look {
+                dy: (1.0 - e) * 0.24, scale: 1.0 + (1.0 - e) * 0.16, blur: std.f32.pow(1.0 - e, 0.8) + melt
+                color: color, alpha: smooth(age / 0.2) * fade
+            }
+        })
+    }
+}
+
+// ---- Silk: a phrase at a time, words sharpening into focus where they stand. ----
+
+fn silk(mut p: nightrust.painter.Painter, all: [nightrust.lyrics.Line], t: f32, v: View, pal: nightrust.colour.Palette) needs { nightrust.gpu.Gpu } {
+    let .Some(i) = current(all, t + 0.15) else { return }
+    for k in before(i)..i + 1 {
+        let start = all[k].start
+        let out = all[k].end + 1.5
+        if k + 1 < all.len() { out = std.f32.min(all[k + 1].start - 0.15, out) }
+        let gone = smooth((t - out) / 0.35)
+        let f = fit(mut p, all[k].words, v, false)
+        let left = v.cx - f.w / 2.0
+        let y = v.cy - f.size * nightrust.painter.LINE_H / 2.0
+        let r = row(mut p, all[k].words, all[k].rtl, false)
+        // Unsung words are already there as a faint haze.
+        let haze = smooth((t - start + 0.15) / 0.3) * 0.22
+        for n in 0..all[k].words.len() {
+            let begin = all[k].words[n].start
+            let dur = std.f32.clamp(all[k].words[n].end - begin, 0.25, 0.7)
+            draw_word(mut p, v, all[k].words[n], left + r.at[n] * f.size, y, f.size, false, |at: f32, _: bool| {
+                let e = smooth((t - begin + 0.12 - at * 0.08) / dur)
+                Look { blur: (1.0 - e) + gone, alpha: (haze + (1.0 - haze) * e) * (1.0 - gone), color: pal.accent.mix(pal.lyric, e) }
+            })
+        }
+    }
+}
+
+// ---- Fisheye: a column of words rolling past a lens. ----
+
+fn fisheye(mut p: nightrust.painter.Painter, words: [nightrust.lyrics.Word], t: f32, v: View, pal: nightrust.colour.Palette) needs { nightrust.gpu.Gpu } {
+    let begun: u64 = 0
+    while begun < words.len() && words[begun].start <= t { begun += 1 }
+    if begun == 0 { return }
+    let i = begun - 1
+    let roll = i.to_f32() - 1.0 + ease_out((t - words[i].start) / 0.32)
+    let quiet = smooth((t - words[i].end - 1.5) / 0.5)
+    let from = std.f32.max(std.f32.floor(roll) - 2.0, 0.0).to_u64()
+    for n in from..std.num.min(from + 6, words.len()) {
+        let d = n.to_f32() - roll
+        // Words far in the future would spoil the pause before them.
+        let soon = 1.0 - smooth((words[n].start - t - 1.2) / 0.6)
+        let lens = bump(d * 0.95)
+        let near = v
+        near.size = v.size * (0.42 + 1.15 * lens)
+        let f = fit(mut p, words[n..n + 1], near, false)
+        let y = v.cy + v.size * 1.75 * atan(d * 0.85) - f.size * nightrust.painter.LINE_H / 2.0
+        let l = Look {
+            blur: std.f32.max(std.f32.abs(d) - 0.6, 0.0) * 0.3
+            alpha: unit(1.0 - std.f32.abs(d) * 0.4) * (1.0 - quiet) * soon
+            color: pal.accent.mix(pal.lyric, lens)
+        }
+        draw_word(mut p, v, words[n], v.cx - f.w / 2.0, y, f.size, false, |_: f32, _: bool| l)
+    }
+}
+
+// ---- Wall: the whole song rising past, the sung line lit word by word. ----
+
+@derive(Copy)
+struct Spot { n: u64, x: f32 }
+
+// Long lines wrap: the words of each row and where they start.
+fn wrapped(mut p: nightrust.painter.Painter, l: nightrust.lyrics.Line, base: f32, most: f32) -> Vec<Vec<Spot>> needs { nightrust.gpu.Gpu } {
+    let ends: Vec<u64> = []
+    let x: f32 = 0.0
+    let from: u64 = 0
+    for n in 0..l.words.len() {
+        let wide = word_width(mut p, l.words[n], false) * base
+        let gap: f32 = if l.words[n].glued || n == from { 0.0 } else { SPACE * base }
+        if x + gap + wide > most && n > from {
+            ends.push(n)
+            x = wide
+            from = n
+        } else {
+            x += gap + wide
+        }
+    }
+    ends.push(l.words.len())
+    let out: Vec<Vec<Spot>> = []
+    from = 0
+    for end in ends {
+        let r = row(mut p, l.words[from..end], l.rtl, false)
+        // Right-to-left lines start from the right edge.
+        let edge: f32 = if l.rtl { most - r.w * base } else { 0.0 }
+        let spots: Vec<Spot> = []
+        for i in 0..r.at.len() { spots.push(Spot { n: from + i, x: edge + r.at[i] * base }) }
+        out.push(move spots)
+        from = end
+    }
+    out
+}
+
+fn wall(mut p: nightrust.painter.Painter, lines: [nightrust.lyrics.Line], t: f32, v: View, pal: nightrust.colour.Palette) needs { nightrust.gpu.Gpu } {
+    if lines.len() == 0 { return }
+    let i = current(lines, t + 0.2) ?? 0
+    let base = v.size * 0.72
+    let left = v.cx - v.w * 0.36
+    let row_h = base * 1.22
+    let gap = base * 0.5
+    let first = if i > 4 { i - 4 } else { 0 }
+    let laid: Vec<Vec<Vec<Spot>>> = []
+    for k in first..std.num.min(i + 5, lines.len()) { laid.push(wrapped(mut p, lines[k], base, v.w * 0.72)) }
+    let settle = ease_out((t - lines[i].start + 0.2) / 0.55)
+    let above: f32 = 0.0
+    for k in first..i { above += laid[k - first].len().to_f32() * row_h + gap }
+    let y = v.cy - row_h / 2.0 - above
+    if i > 0 { y += (laid[i - 1 - first].len().to_f32() * row_h + gap) * (1.0 - settle) }
+    for m in 0..laid.len() {
+        let k = first + m
+        let h = laid[m].len().to_f32() * row_h
+        let far = std.f32.min(std.f32.abs(y + h / 2.0 - v.cy) / (v.h * 0.5), 1.0)
+        let lit: f32 = if k == i { settle } else if k + 1 == i { 1.0 - settle } else { 0.0 }
+        let edge = 1.0 - smooth((far - 0.45) / 0.55)
+        for spots in laid[m] {
+            for s in spots {
+                let begin = lines[k].words[s.n].start
+                let dur = std.f32.min(lines[k].words[s.n].end - begin, 1.2)
+                draw_word(mut p, v, lines[k].words[s.n], left + s.x, y, base, false, |at: f32, _: bool| {
+                    let sung = smooth((t - begin - at * dur) / 0.18) * lit
+                    Look {
+                        dy: -0.04 * sung, blur: far * 0.35 * (1.0 - lit)
+                        alpha: (0.30 + 0.25 * lit + 0.45 * sung) * edge
+                        color: pal.accent.mix(pal.lyric, 0.35 + 0.65 * sung)
+                    }
+                })
+            }
+            y += row_h
+        }
+        y += gap
+    }
+}
+
+// ---- Constellation: each line is traced through stars, one per word. ----
+
+fn noise(n: u64) -> f32 {
+    let a: u32 = n.to_u32().wrapping_mul(0x9E3779B9) ^ 0x5bd1e995
+    let b: u32 = (a ^ (a >> 15)).wrapping_mul(0x85ebca6b)
+    ((b ^ (b >> 13)) & 0xffff).to_f32() / 65535.0
+}
+
+fn constellation(mut p: nightrust.painter.Painter, lines: [nightrust.lyrics.Line], t: f32, v: View, pal: nightrust.colour.Palette) needs { nightrust.gpu.Gpu } {
+    let .Some(i) = current(lines, t) else { return }
+    // A few background stars, twinkling out of step.
+    for n in 0..36u64 {
+        let x = noise(n * 3 + 1) - 0.5
+        let y = noise(n * 3 + 2) - 0.5
+        let a = 0.10 + 0.14 * std.f32.abs(std.f32.sin(t * (0.5 + noise(n)) + n.to_f32()))
+        p.circle(v.cx + x * v.w * 0.9, v.cy + y * v.size * 7.0, v.size * 0.018 * (0.6 + noise(n + 99)), pal.lyric, a * v.alpha)
+    }
+    for k in before(i)..i + 1 {
+        let out = lines[k].end + 1.5
+        if k + 1 < lines.len() { out = std.f32.min(lines[k + 1].start, out) }
+        let gone = smooth((t - out) / 0.4)
+        let count = lines[k].words.len()
+        if gone >= 1.0 || count == 0 { continue }
+        let fade = (1.0 - gone) * v.alpha
+        // Two staggered rows once a line gets long, tracing down and back.
+        let per = if count > 6 { (count + 1) / 2 } else { count }
+        let rows = (count + per - 1) / per
+        let step = std.f32.min(v.w * 0.84 / per.to_f32(), v.size * 3.4)
+        let stars: Vec<nightrust.painter.Point> = []
+        for n in 0..count {
+            let r = n / per
+            let c = if (r == 1) != lines[k].rtl { per - 1 - n % per } else { n % per }
+            let seed = k * 31 + n
+            let zig: f32 = if n % 2 == 0 { -0.32 } else { 0.32 }
+            stars.push(nightrust.painter.point(
+                v.cx + (c.to_f32() - (per.to_f32() - 1.0) / 2.0) * step + (noise(seed) - 0.5) * step * 0.2,
+                v.cy + (r.to_f32() - (rows.to_f32() - 1.0) / 2.0) * v.size * 2.3 + (zig + (noise(seed + 7) - 0.5) * 0.4) * v.size
+            ))
+        }
+        for n in 0..count {
+            let begin = lines[k].words[n].start
+            let x = stars[n].x
+            let y = stars[n].y
+            let age = t - begin
+            // The line reaches out during the previous word and lands as this one is sung.
+            if n > 0 {
+                let from = lines[k].words[n - 1].start
+                let u = smooth((t - from) / std.f32.max(begin - from, 0.1))
+                let a = stars[n - 1]
+                if u > 0.0 { p.line(a, nightrust.painter.point(a.x + (x - a.x) * u, a.y + (y - a.y) * u), v.size * 0.022, pal.accent, 0.9 * fade) }
+            }
+            if age < 0.0 { continue }
+            let pop = 1.0 - smooth(age / 0.7)
+            p.circle(x, y, v.size * (0.10 + 0.22 * ease_out(age / 0.4)), pal.accent, 0.35 * pop * fade)
+            p.circle(x, y, v.size * 0.075 * ease_back(age / 0.3), pal.lyric.mix(white(), pop), fade)
+            let width = word_width(mut p, lines[k].words[n], false)
+            let size = std.f32.min(v.size * 0.5, step * 1.25 / width)
+            let spread = stagger(lines[k].words[n])
+            draw_word(mut p, v, lines[k].words[n], x - width * size / 2.0, y + v.size * 0.14, size, false, |at: f32, _: bool| {
+                let e = ease_out((age - at * spread) / 0.4)
+                Look { dy: (1.0 - e) * 0.2, blur: 1.0 - e + gone, alpha: e * (1.0 - gone), color: pal.lyric.mix(white(), pop * 0.3) }
+            })
+        }
+    }
+}
+
+// ---- Code: the song typed into an editor. ----
+
+struct Piece { text: str, c: nightrust.colour.Rgb, a: f32 }
+
+// Marks that make the text a right-to-left passage, whatever its words are.
+fn mark(s: str, rtl: bool) -> str { if rtl { "\u{202B}${s}\u{202C}" } else { s.clone() } }
+
+fn code(mut p: nightrust.painter.Painter, lines: [nightrust.lyrics.Line], t: f32, v: View, pal: nightrust.colour.Palette) needs { nightrust.gpu.Gpu } {
+    let font = "Consolas"
+    let .Some(i) = current(lines, t) else { return }
+    let size = v.size * 0.42
+    let tall = size * 1.6
+    let cell = p.text_width("0", font, size, 400)
+    let cols = std.f32.min(44.0, v.w * 0.9 / cell)
+    let left = v.cx - cols * cell / 2.0
+    let dim = pal.accent.mix(pal.lyric, 0.25)
+    let settle = ease_out((t - lines[i].start) / 0.25)
+    let first = if i > KEEP { i - KEEP } else { 0 }
+    for k in first..i + 1 {
+        let rtl = lines[k].rtl
+        let back = (i - k).to_f32() + if i > 0 { settle - 1.0 } else { 0.0 }
+        let y = v.cy + tall * 1.5 - back * tall
+        let a = v.alpha * (1.0 - std.f32.max(back / KEEP.to_f32(), 0.0)) * if k == i { 1.0 } else { 0.7 }
+        let typed = ""
+        for w in lines[k].words {
+            if t < w.start { break }
+            let n = letters(w.text).to_f32()
+            let shown = std.f32.clamp((t - w.start) / std.f32.max(stagger(w), 0.05) * n, 0.0, n).to_u64()
+            if typed.len() > 0 && !w.glued { typed.push(" ") }
+            let m: u64 = 0
+            for c in w.text.chars() {
+                if m >= shown { break }
+                std.text.push_char(mut typed, c)
+                m += 1
+            }
+        }
+        // Overlong lines are typed smaller instead of running off. They start at `left`, so the room
+        // for them ends at the right edge, with everything around the words and the caret inside.
+        let whole = ""
+        for w in lines[k].words {
+            if whole.len() > 0 && !w.glued { whole.push(" ") }
+            whole.push(w.text)
+        }
+        let done = t > lines[k].end
+        let call = match k % 4 { 0 => "sing", 1 => "echo", 2 => "print", _ => "play" }
+        let number = "${k + 1}  "
+        while number.len() < 5 { number = " ${number}" }
+        let sung = p.text_width(mark(whole, rtl), font, size, 400)
+        let rest = p.text_width("${number}${call}(\"\");", font, size, 400) + cell
+        let s = size * std.f32.min((v.cx + v.w * 0.47 - left) / (sung + rest), 1.0)
+        let pieces: Vec<Piece> = [
+            Piece { text: number, c: dim, a: 0.45 },
+            Piece { text: call, c: pal.glow_b.mix(pal.accent, 0.4), a: 1.0 },
+            Piece { text: "(\"", c: dim, a: 0.9 },
+            Piece { text: mark(typed, rtl), c: pal.lyric, a: 1.0 },
+            Piece { text: if done { "\");" } else { "" }, c: dim, a: 0.9 },
+        ]
+        let x = left
+        let caret: Option<f32> = .None
+        for n in 0..pieces.len() {
+            let width = p.text_width(pieces[n].text, font, s, 400)
+            let next = x + width
+            // Right-to-left words are typed from the right edge of the room the line needs.
+            if rtl && n == 3 {
+                next = x + sung * s / size
+                x = next - width
+                caret = .Some(x - s * 0.56)
+            }
+            if v.shadow { p.text(pieces[n].text, font, x + 1.5, y + 1.5, s, 400, .Left, nightrust.colour.black(), a * 0.8) }
+            p.text(pieces[n].text, font, x, y, s, 400, .Left, pieces[n].c, a * pieces[n].a)
+            x = next
+        }
+        if !done { x = caret ?? x }
+        if k == i && (!done || (t * 1.8).to_i64() % 2 == 0) {
+            p.fill(nightrust.painter.rect(x + s * 0.06, y + s * 0.1, s * 0.5, s * 1.08), 0.0, pal.lyric, a * 0.85)
+        }
+    }
+}

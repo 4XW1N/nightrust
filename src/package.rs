@@ -4,7 +4,9 @@ use std::process::Command;
 use windows::Win32::Security::Cryptography::*;
 
 /// How its name in a release starts and ends.
-pub const NAME: (&str, &str) = ("nightrust-setup-", ".exe");
+pub const NAME: (&str, &str) = ("nightline-setup-", ".exe");
+/// Another start that is accepted: the one from before the app was called Nightline.
+pub const ALSO: &str = "nightrust-setup-";
 
 pub fn folder() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);

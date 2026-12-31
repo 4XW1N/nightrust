@@ -1,0 +1,139 @@
+// The Windows drawing libraries: Direct3D, Direct2D, DirectWrite and DirectComposition.
+//
+// Their objects are kept as plain numbers. A method is called by its place in the object's table,
+// and whoever makes an object releases it.
+namespace nightrust.gpu
+
+@derive(Eq, Show)
+pub struct Broken { pub code: i32 }
+
+@repr(C) @derive(Copy, Eq)
+pub struct Rect { pub left: f32, pub top: f32, pub right: f32, pub bottom: f32 }
+@repr(C) @derive(Copy)
+pub struct Color { pub r: f32, pub g: f32, pub b: f32, pub a: f32 }
+@repr(C) @derive(Copy)
+pub struct Round { pub area: Rect, pub rx: f32, pub ry: f32 }
+@repr(C) @derive(Copy)
+pub struct Ellipse { pub x: f32, pub y: f32, pub rx: f32, pub ry: f32 }
+@repr(C) @derive(Copy)
+pub struct Matrix { pub a: f32, pub b: f32, pub c: f32, pub d: f32, pub x: f32, pub y: f32 }
+@repr(C) @derive(Copy, Eq)
+pub struct Size { pub w: u32, pub h: u32 }
+@repr(C) @derive(Copy, Eq)
+pub struct Format { pub format: u32, pub alpha: u32 }
+@repr(C) @derive(Copy)
+pub struct Props { pub format: u32, pub alpha: u32, pub dpi_x: f32, pub dpi_y: f32, pub options: u32, pub context: u64 }
+@repr(C) @derive(Copy)
+pub struct Modes { pub x: u32, pub y: u32, pub between: u32 }
+@repr(C) @derive(Copy)
+pub struct Place { pub opacity: f32, pub m: Matrix }
+@repr(C) @derive(Copy)
+pub struct Layer { pub area: Rect, pub mask: u64, pub mode: u32, pub m: Matrix, pub opacity: f32, pub brush: u64, pub options: u32 }
+@repr(C) @derive(Copy)
+pub struct Mapped { pub pitch: u32, pub bits: u64 }
+@repr(C) @derive(Copy)
+pub struct Metrics {
+    pub left: f32, pub top: f32, pub width: f32, pub whole: f32, pub height: f32
+    pub layout_w: f32, pub layout_h: f32, pub depth: u32, pub lines: u32
+}
+@repr(C) @derive(Copy)
+pub struct Chain {
+    pub w: u32, pub h: u32, pub format: u32, pub stereo: u32, pub count: u32, pub quality: u32
+    pub usage: u32, pub buffers: u32, pub scaling: u32, pub effect: u32, pub alpha: u32, pub flags: u32
+}
+
+pub shareable extern service Gpu {
+    fn d3d(adapter: u64, driver: u32, software: u64, flags: u32, levels: u64, count: u32, sdk: u32, mut out: u64, level: u64, context: u64) -> i32 = "D3D11CreateDevice"
+    fn d2d(kind: u32, @ptr id: [u32], options: u64, mut out: u64) -> i32 = "D2D1CreateFactory"
+    fn dwrite(kind: u32, @ptr id: [u32], mut out: u64) -> i32 = "DWriteCreateFactory"
+    fn dcomp(dxgi: u64, @ptr id: [u32], mut out: u64) -> i32 = "DCompositionCreateDevice"
+    fn peek(mut to: u64, from: u64, size: u64) = "RtlMoveMemory"
+    fn take(@ptr mut to: [u8], from: u64, size: u64) = "RtlMoveMemory"
+
+    @indirect fn call(f: u64, this: u64) -> i32
+    @indirect fn run(f: u64, this: u64)
+    @indirect fn number(f: u64, this: u64, n: u32)
+    @indirect fn number_ok(f: u64, this: u64, n: u32) -> i32
+    @indirect fn object(f: u64, this: u64, o: u64)
+    @indirect fn object_ok(f: u64, this: u64, o: u64) -> i32
+    @indirect fn two(f: u64, this: u64, a: u64, b: u64) -> i32
+    @indirect fn three(f: u64, this: u64, a: u64, b: u64, c: u64) -> i32
+    @indirect fn give(f: u64, this: u64, mut out: u64) -> i32
+    @indirect fn give_plain(f: u64, this: u64, mut out: u64)
+    @indirect fn ask(f: u64, this: u64, @ptr id: [u32], mut out: u64) -> i32
+    @indirect fn make(f: u64, this: u64, a: u64, mut out: u64) -> i32
+    @indirect fn make_kind(f: u64, this: u64, a: u32, mut out: u64) -> i32
+    @indirect fn size(f: u64, this: u64, mut s: Size)
+    @indirect fn format(f: u64, this: u64, mut s: Format)
+    @indirect fn color(f: u64, this: u64, c: Color)
+    @indirect fn matrix(f: u64, this: u64, m: Matrix)
+    @indirect fn solid(f: u64, this: u64, c: Color, props: u64, mut out: u64) -> i32
+    @indirect fn stops(f: u64, this: u64, @ptr s: [f32], n: u32, gamma: u32, extend: u32, mut out: u64) -> i32
+    @indirect fn gradient(f: u64, this: u64, line: Rect, props: u64, stops: u64, mut out: u64) -> i32
+    @indirect fn line(f: u64, this: u64, a: u64, b: u64, brush: u64, width: f32, style: u64)
+    @indirect fn fill(f: u64, this: u64, r: Rect, brush: u64)
+    @indirect fn fill_round(f: u64, this: u64, r: Round, brush: u64)
+    @indirect fn draw_round(f: u64, this: u64, r: Round, brush: u64, width: f32, style: u64)
+    @indirect fn ellipse(f: u64, this: u64, e: Ellipse, brush: u64)
+    @indirect fn text(f: u64, this: u64, @ptr t: [u16], n: u32, format: u64, r: Rect, brush: u64, options: u32, measuring: u32)
+    @indirect fn clip(f: u64, this: u64, r: Rect, mode: u32)
+    @indirect fn bitmap(f: u64, this: u64, size: u64, @ptr px: Option<[u8]>, pitch: u32, props: Props, mut out: u64) -> i32
+    @indirect fn shared(f: u64, this: u64, surface: u64, props: Props, mut out: u64) -> i32
+    @indirect fn bitmap_brush(f: u64, this: u64, bitmap: u64, modes: Modes, place: Place, mut out: u64) -> i32
+    @indirect fn image(f: u64, this: u64, image: u64, @ptr at: Option<[f32]>, @ptr from: Option<[f32]>, between: u32, how: u32)
+    @indirect fn picture(f: u64, this: u64, bitmap: u64, r: Rect, a: f32, between: u32, from: u64, m: u64)
+    @indirect fn layer(f: u64, this: u64, l: Layer, kept: u64)
+    @indirect fn mask(f: u64, this: u64, bitmap: u64, brush: u64, to: Rect, from: u64)
+    @indirect fn set_floats(f: u64, this: u64, n: u32, kind: u32, @ptr v: [f32], size: u32) -> i32
+    @indirect fn set_number(f: u64, this: u64, n: u32, kind: u32, @ptr v: [u32], size: u32) -> i32
+    @indirect fn input(f: u64, this: u64, n: u32, image: u64, now: i32)
+    @indirect fn text_format(f: u64, this: u64, @ptr name: [u16], fonts: u64, weight: u32, style: u32, stretch: u32, size: f32, @ptr locale: [u16], mut out: u64) -> i32
+    @indirect fn spacing(f: u64, this: u64, how: u32, height: f32, base: f32) -> i32
+    @indirect fn layout(f: u64, this: u64, @ptr t: [u16], n: u32, format: u64, w: f32, h: f32, mut out: u64) -> i32
+    @indirect fn metrics(f: u64, this: u64, mut m: Metrics) -> i32
+    @indirect fn clusters(f: u64, this: u64, @ptr mut m: [u64], most: u32, mut n: u32) -> i32
+    @indirect fn map(f: u64, this: u64, how: u32, mut m: Mapped) -> i32
+    @indirect fn copy_area(f: u64, this: u64, at: u64, from: u64, @ptr area: [u32]) -> i32
+    @indirect fn chain(f: u64, this: u64, device: u64, d: Chain, only: u64, mut out: u64) -> i32
+    @indirect fn window_chain(f: u64, this: u64, device: u64, window: u64, d: Chain, full: u64, only: u64, mut out: u64) -> i32
+    @indirect fn buffer(f: u64, this: u64, n: u32, @ptr id: [u32], mut out: u64) -> i32
+    @indirect fn window_target(f: u64, this: u64, window: u64, top: i32, mut out: u64) -> i32
+    @indirect fn present(f: u64, this: u64, wait: u32, flags: u32) -> i32
+    @indirect fn resize(f: u64, this: u64, n: u32, w: u32, h: u32, format: u32, flags: u32) -> i32
+}
+
+// The address of an object's method.
+pub fn at(o: u64, n: u64) -> u64 needs { Gpu } {
+    assert o != 0
+    let table: u64 = 0
+    Gpu.peek(mut table, o, 8)
+    let f: u64 = 0
+    Gpu.peek(mut f, table + n * 8, 8)
+    f
+}
+
+pub fn ok(code: i32) fails { Broken } {
+    if code < 0 { fail Broken { code: code } }
+}
+
+pub fn release(o: u64) needs { Gpu } {
+    if o != 0 { let _ = Gpu.call(at(o, 2), o) }
+}
+
+fn hex(s: str) -> u32 { (std.num.parse_u64_radix(s, 16) ?? 0).to_u32() }
+
+// "bb12d362-daee-4b9a-aa1d-14ba401cfa1f" the way it lies in memory.
+pub fn guid(s: str) -> Vec<u32> {
+    let last: Vec<u32> = []
+    for i in [19u64, 21, 24, 26, 28, 30, 32, 34] { last.push(hex(s[i..i + 2])) }
+    let out: Vec<u32> = [hex(s[0..8]), hex(s[9..13]) | (hex(s[14..18]) << 16)]
+    out.push(last[0] | (last[1] << 8) | (last[2] << 16) | (last[3] << 24))
+    out.push(last[4] | (last[5] << 8) | (last[6] << 16) | (last[7] << 24))
+    out
+}
+
+pub fn ask(o: u64, id: str) -> u64 needs { Gpu } fails { Broken } {
+    let out: u64 = 0
+    ok(Gpu.ask(at(o, 0), o, guid(id), mut out))?
+    out
+}

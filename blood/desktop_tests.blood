@@ -1,0 +1,52 @@
+namespace nightrust.desktop
+
+fn r(left: i32, top: i32, right: i32, bottom: i32) -> nightrust.window.Rect { nightrust.window.Rect { left: left, top: top, right: right, bottom: bottom } }
+
+test "refresh rates give at most 60 or so pictures a second" {
+    assert refreshes(59) == 1 && refreshes(60) == 1 && refreshes(75) == 1 && refreshes(119) == 2 && refreshes(144) == 2
+    assert refreshes(240) == 4 && refreshes(360) == 4 && refreshes(30) == 1 && refreshes(0) == 1
+}
+
+test "displays come primary first, then left to right" {
+    let v = in_order([r(1920, 0, 3840, 1080), r(-1920, 0, 0, 1080), r(0, 0, 1920, 1080), r(-1920, -500, 0, 0)])
+    assert v[0].left == 0 && v[1].top == -500 && v[2].left == -1920 && v[3].left == 1920
+}
+
+test "a new window is in the middle and fits" {
+    assert middle(r(0, 0, 1920, 1040), 1.0) == r(240, 90, 1680, 950)
+    assert middle(r(100, 0, 1100, 600), 2.0) == r(100, 0, 1100, 600)
+}
+
+test "this PC's displays, icon and program are known" {
+    provide { std.Unsafe, Screens, nightrust.handler.Back, nightrust.window.Win } {
+        let all = monitors()
+        assert all.len() > 0 && all[0].left == 0 && all[0].top == 0 && all[0].right > 0
+        assert chosen(50) == .Some(all[0])
+        assert refresh_rate(all[0]) >= 24
+        let i = make_icon()
+        assert i != 0 && Screens.drop_icon(i) != 0
+        assert our_path().contains(":")
+        let (p, k) = fresh_place()
+        assert p.right - p.left > 200 && k >= 1.0
+        let _ = full_screen_in_front()
+        let name = "nightrust-test-autostart"
+        assert !autostart(name)
+        set_autostart(name, true)
+        assert autostart(name)
+        set_autostart(name, false)
+        assert !autostart(name)
+    }
+}
+
+test "the window's place is kept, unless its display is gone" {
+    provide { std.Unsafe, Screens, std.sys.MemFs } {
+        let dir = "place"
+        assert load_place(dir) is .None
+        save_place(dir, nightrust.window.Placement { show: 3, normal: r(20, 30, 900, 800) })
+        assert load_place(dir) == .Some(Place { left: 20, top: 30, right: 900, bottom: 800, maximized: true })
+        save_place(dir, nightrust.window.Placement { normal: r(90000, 90000, 91000, 91000) })
+        assert load_place(dir) is .None
+        save_place(dir, nightrust.window.Placement { normal: r(20, 30, 100, 800) })
+        assert load_place(dir) is .None
+    }
+}

@@ -1,0 +1,95 @@
+// The menu of a song: add it to the queue or to a library, start its radio mix, or go to its artist.
+// It opens with the right mouse button.
+namespace nightrust.menu
+
+@derive(Eq)
+pub enum Act {
+    // Right after the current song.
+    Next
+    Queue
+    // Out of the queue.
+    Remove
+    // Shows the libraries to choose from.
+    Choose
+    // Into this library; one without an address is Liked Songs.
+    Save { to: nightrust.music.Item }
+    // Plays the song and similar ones after it.
+    Radio
+    Artist
+}
+
+// A line of the menu. One without an action only says something.
+@derive(Eq)
+pub struct Row {
+    pub name: str
+    pub act: Option<Act>
+}
+
+pub struct Menu {
+    pub song: nightrust.music.Item
+    // Where it was asked for.
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub scroll: f32 = 0.0
+    // Its place, when it was asked for in the queue.
+    pub queued: Option<u64> = .None
+    choosing: bool = false
+}
+
+pub fn menu(song: nightrust.music.Item, x: f32, y: f32) -> Menu { Menu { song: song.clone(), x: x, y: y } }
+
+fn row(name: str, act: Act) -> Row { Row { name: name.clone(), act: .Some(act.clone()) } }
+
+pub fn Menu.rows(m: Menu, p: nightrust.music.Player) -> Vec<Row> {
+    let liked = Act.Save { to: nightrust.music.Item { title: "Liked Songs" } }
+    let rows: Vec<Row> = []
+    if !m.choosing {
+        rows.push(row("Play next", .Next))
+        rows.push(row("Add to queue", .Queue))
+        if p.service == .Spotify {
+            rows.push(row("Add to Liked Songs", liked))
+        } else {
+            rows.push(row("Add to a library", .Choose))
+        }
+        rows.push(row("Start radio mix", .Radio))
+        rows.push(row("Go to artist", .Artist))
+        if m.queued is .Some(n) {
+            if n != p.at { rows.push(row("Remove from queue", .Remove)) }
+        }
+        return rows
+    }
+    rows.push(row("Liked Songs", liked))
+    if p.choice is .Some(c) {
+        match c.load {
+            .Waiting => { rows.push(Row { name: "Loading your libraries…", act: .None }) }
+            .Failed { why } => { rows.push(Row { name: why.clone(), act: .None }) }
+            .Done => {
+                for l in c.lists { rows.push(row(l.title, Act.Save { to: l.clone() })) }
+            }
+        }
+    }
+    rows
+}
+
+// Does what was chosen. Says whether the menu stays open.
+pub fn Menu.act(mut m: Menu, act: Act, mut p: nightrust.music.Player) -> bool {
+    match act {
+        .Next => { p.add_next(m.song.clone()) }
+        .Queue => { p.add(m.song.clone()) }
+        .Remove => {
+            // The queue may have changed under the menu.
+            let .Some(n) = m.queued else { return false }
+            if n < p.queue.len() && p.queue[n].id == m.song.id { p.remove(n) }
+        }
+        .Choose => {
+            p.choose(m.song)
+            m.choosing = true
+            m.scroll = 0.0
+            return true
+        }
+        .Save { to } => { p.save(m.song, to) }
+        .Radio => { p.start_radio(m.song.clone()) }
+        .Artist => { p.open_artist(m.song) }
+    }
+    false
+}

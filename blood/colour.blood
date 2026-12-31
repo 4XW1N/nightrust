@@ -1,0 +1,139 @@
+// Colours, and those taken from a cover.
+namespace nightrust.colour
+
+@derive(Copy, Eq)
+pub struct Rgb {
+    pub r: f32
+    pub g: f32
+    pub b: f32
+}
+
+@derive(Copy)
+pub struct Hue {
+    // In degrees.
+    pub hue: f32
+    pub sat: f32
+}
+
+pub fn rgb(r: f32, g: f32, b: f32) -> Rgb { Rgb { r: r, g: g, b: b } }
+pub fn white() -> Rgb { rgb(1.0, 1.0, 1.0) }
+pub fn black() -> Rgb { rgb(0.0, 0.0, 0.0) }
+
+// "#F58C9A" or "F58C9A".
+pub fn hex(s: str) -> Option<Rgb> {
+    let from: u64 = 0
+    while from < s.len() && s.byte(from) == '#' { from += 1 }
+    let n = std.num.parse_u64_radix(s[from..], 16) ?? 0x1_0000_0000
+    if n > 0xFFFF_FFFF { return .None }
+    .Some(rgb(part(n >> 16), part(n >> 8), part(n)))
+}
+fn part(n: u64) -> f32 { (n & 255).to_f32() / 255.0 }
+
+pub fn Rgb.mix(a: Rgb, o: Rgb, k: f32) -> Rgb {
+    let k = std.f32.clamp(k, 0.0, 1.0)
+    rgb(a.r + (o.r - a.r) * k, a.g + (o.g - a.g) * k, a.b + (o.b - a.b) * k)
+}
+
+fn most(c: Rgb) -> f32 { std.f32.max(std.f32.max(c.r, c.g), c.b) }
+fn least(c: Rgb) -> f32 { std.f32.min(std.f32.min(c.r, c.g), c.b) }
+
+// Sixths of the way round the colour wheel. `d` is the difference between the parts, above 0.
+fn sixths(c: Rgb, d: f32) -> f32 {
+    let max = most(c)
+    if max == c.r { return std.f32.rem_euclid((c.g - c.b) / d, 6.0) }
+    if max == c.g { return (c.b - c.r) / d + 2.0 }
+    (c.r - c.g) / d + 4.0
+}
+
+// Hue in degrees and saturation, whatever the brightness.
+pub fn Rgb.hue_sat(c: Rgb) -> Hue {
+    let d = most(c) - least(c)
+    if d <= 0.0 { return Hue { hue: 0.0, sat: 0.0 } }
+    Hue { hue: sixths(c, d) * 60.0, sat: d / most(c) }
+}
+
+pub fn hsv(h: f32, s: f32, v: f32) -> Rgb {
+    rgb(hsv_part(5.0, h, s, v), hsv_part(3.0, h, s, v), hsv_part(1.0, h, s, v))
+}
+fn hsv_part(n: f32, h: f32, s: f32, v: f32) -> f32 {
+    let k = std.f32.rem_euclid(n + h / 60.0, 6.0)
+    v - v * s * std.f32.clamp(std.f32.min(k, 4.0 - k), 0.0, 1.0)
+}
+
+// The four colours everything is drawn from.
+@derive(Copy, Eq)
+pub struct Palette {
+    pub lyric: Rgb
+    pub accent: Rgb
+    pub glow_a: Rgb
+    pub glow_b: Rgb
+}
+
+pub fn Palette.mix(p: Palette, o: Palette, k: f32) -> Palette {
+    Palette {
+        lyric: p.lyric.mix(o.lyric, k)
+        accent: p.accent.mix(o.accent, k)
+        glow_a: p.glow_a.mix(o.glow_a, k)
+        glow_b: p.glow_b.mix(o.glow_b, k)
+    }
+}
+
+// Picks the most vivid hue of the cover, plus a second one if there is a clear runner-up.
+// `px` is BGRA. (Nearly) greyscale covers give soft whites.
+pub fn from_cover(px: [u8]) -> Palette {
+    let bins: Vec<f32> = Vec.filled(24, 0.0)
+    let sums: Vec<Rgb> = Vec.filled(24, black())
+    let at: u64 = 0
+    while at + 4 <= px.len() {
+        let c = rgb(px[at + 2].to_f32() / 255.0, px[at + 1].to_f32() / 255.0, px[at].to_f32() / 255.0)
+        at += 28
+        let d = most(c) - least(c)
+        if d < 0.12 { continue }
+        let i = std.num.min((sixths(c, d) * 4.0).to_u64(), 23)
+        let k = d * d
+        bins[i] += k
+        let s = sums[i]
+        sums[i] = rgb(s.r + c.r * k, s.g + c.g * k, s.b + c.b * k)
+    }
+    let total: f32 = 0.0
+    for b in bins { total += b }
+    if total < 0.002 * (px.len() / 28).to_f32() {
+        return Palette {
+            lyric: rgb(0.93, 0.93, 0.94)
+            accent: rgb(0.52, 0.52, 0.54)
+            glow_a: rgb(0.92, 0.92, 0.95)
+            glow_b: rgb(0.58, 0.58, 0.62)
+        }
+    }
+    let a = strongest(bins, .None)
+    let b = strongest(bins, .Some(a))
+    // The cover's own hue and strength, only made bright enough to glow.
+    let one = sums[a].hue_sat()
+    let two = if bins[b] > bins[a] * 0.25 {
+        sums[b].hue_sat()
+    } else {
+        Hue { hue: std.f32.rem_euclid(one.hue + 345.0, 360.0), sat: one.sat }
+    }
+    Palette {
+        lyric: hsv(one.hue, std.f32.clamp(one.sat * 0.5, 0.15, 0.38), 0.97)
+        accent: hsv(one.hue, std.f32.clamp(one.sat, 0.3, 0.82), 0.72)
+        glow_a: hsv(one.hue, std.f32.clamp(one.sat, 0.35, 0.9), 1.0)
+        glow_b: hsv(two.hue, std.f32.clamp(two.sat, 0.4, 0.9), 0.9)
+    }
+}
+
+// The fullest bin, the last of equal ones, at least three away from `other`.
+fn strongest(bins: [f32], other: Option<u64>) -> u64 {
+    let best: Option<u64> = .None
+    for i in 0..bins.len() {
+        if other is .Some(o) {
+            let d = if i > o { i - o } else { o - i }
+            if std.num.min(d, 24 - d) < 3 { continue }
+        }
+        if best is .Some(b) {
+            if bins[i] < bins[b] { continue }
+        }
+        best = .Some(i)
+    }
+    best ?? 0
+}

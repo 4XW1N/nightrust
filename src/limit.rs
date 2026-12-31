@@ -6,6 +6,7 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::JobObjects::*;
@@ -15,6 +16,8 @@ use windows::Win32::System::Threading::*;
 use windows::core::PWSTR;
 
 const MB: usize = 1 << 20;
+/// The group of our processes, once there is one.
+static JOB: AtomicUsize = AtomicUsize::new(0);
 /// Left free for a process that starts between two looks.
 const SPARE: usize = 20 * MB;
 /// No process is pushed below this, or it could hardly run.
@@ -123,6 +126,7 @@ pub fn start(limit_mb: u32) {
             return;
         }
         let job = job.0 as usize;
+        JOB.store(job, Ordering::Relaxed);
         std::thread::spawn(move || {
             let job = HANDLE(job as *mut c_void);
             loop {
@@ -132,6 +136,20 @@ pub fn start(limit_mb: u32) {
             }
         });
     }
+}
+
+/// Whether a process may be started outside the group, if it asks for that.
+pub fn let_go(on: bool) {
+    let job = JOB.load(Ordering::Relaxed);
+    if job == 0 {
+        return;
+    }
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    if on {
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+    }
+    let size = size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+    let _ = unsafe { SetInformationJobObject(HANDLE(job as *mut c_void), JobObjectExtendedLimitInformation, &info as *const _ as *const c_void, size) };
 }
 
 #[cfg(test)]

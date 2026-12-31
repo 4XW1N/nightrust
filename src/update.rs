@@ -61,6 +61,11 @@ fn numbers(s: &str) -> Option<[u32; 3]> {
     Some(out)
 }
 
+/// Whether a file is named like an update, under the current name or the other one.
+fn ours(name: &str) -> bool {
+    name.starts_with(package::NAME.0) || name.starts_with(package::ALSO)
+}
+
 /// The release in GitHub's answer, if it is newer than `current` and safe to install.
 fn newer(json: &str, current: &str) -> Result<Option<Release>, String> {
     let r: Reply = serde_json::from_str(json).map_err(|_| "GitHub's answer made no sense")?;
@@ -70,7 +75,7 @@ fn newer(json: &str, current: &str) -> Result<Option<Release>, String> {
     let a = r
         .assets
         .into_iter()
-        .find(|a| a.name.starts_with(package::NAME.0) && a.name.ends_with(package::NAME.1))
+        .find(|a| ours(&a.name) && a.name.ends_with(package::NAME.1))
         .ok_or("The newest version is not out for this device yet")?;
     let sha256 = a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).ok_or("The update has no checksum")?;
     if !a.browser_download_url.starts_with(FILES) || a.size > MOST {
@@ -130,7 +135,7 @@ pub fn file() -> PathBuf {
 /// Removes the file left by the last update.
 pub fn tidy() {
     if let Ok(files) = std::fs::read_dir(package::folder()) {
-        for f in files.flatten().filter(|f| f.file_name().to_string_lossy().starts_with(package::NAME.0)) {
+        for f in files.flatten().filter(|f| ours(&f.file_name().to_string_lossy())) {
             let _ = std::fs::remove_file(f.path());
         }
     }
@@ -192,6 +197,16 @@ mod tests {
     fn setups_without_a_checksum_or_from_elsewhere_are_refused() {
         assert!(newer(&reply("v9", &format!("{FILES}v9/x.exe"), "null"), "1.0.0").is_err());
         assert!(newer(&reply("v9", "https://example.com/x.exe", "\"sha256:AB\""), "1.0.0").is_err());
+    }
+
+    #[test]
+    fn both_names_are_accepted() {
+        let json = reply("v9", &format!("{FILES}v9/x"), "\"sha256:AB\"");
+        let other = json.replace(package::NAME.0, package::ALSO);
+        assert_ne!(json, other);
+        assert!(newer(&json, "1.0.0").unwrap().is_some());
+        assert!(newer(&other, "1.0.0").unwrap().is_some());
+        assert!(newer(&json.replace(package::NAME.0, "someone-"), "1.0.0").is_err());
     }
 
     #[test]

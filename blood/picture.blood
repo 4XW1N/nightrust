@@ -1,0 +1,61 @@
+// Turns the bytes of a JPEG, PNG or any other picture Windows knows into pixels.
+namespace nightrust.media
+
+pub struct Cover { pub w: u32, pub h: u32, pub bgra: Vec<u8> }
+
+pub shareable extern service Pictures {
+    fn begin(kept: u64, how: u32) -> i32 = "CoInitializeEx"
+    fn create(@ptr class: [u32], outer: u64, place: u32, @ptr id: [u32], mut out: u64) -> i32 = "CoCreateInstance"
+
+    @indirect fn from_memory(f: u64, this: u64, @ptr bytes: [u8], size: u32) -> i32
+    @indirect fn decoder(f: u64, this: u64, stream: u64, vendor: u64, how: u32, mut out: u64) -> i32
+    @indirect fn extent(f: u64, this: u64, mut w: u32, mut h: u32) -> i32
+    @indirect fn scale(f: u64, this: u64, from: u64, w: u32, h: u32, how: u32) -> i32
+    @indirect fn convert(f: u64, this: u64, from: u64, @ptr format: [u32], dither: u32, palette: u64, least: f64, kind: u32) -> i32
+    @indirect fn pixels(f: u64, this: u64, area: u64, pitch: u32, size: u32, @ptr mut px: [u8]) -> i32
+}
+
+// Every thread that decodes pictures or talks to the media service needs this first; more than once does no harm.
+pub fn com_init() needs { Pictures } { let _ = Pictures.begin(0, 0) }
+
+/// The same for the thread with the window, which the web view needs to be in its one-thread mode.
+pub fn com_init_window() needs { Pictures } { let _ = Pictures.begin(0, 2) }
+
+pub fn decode(bytes: [u8]) -> Cover needs { Pictures, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    decode_to(bytes, 1000)?
+}
+
+// Decodes a picture, scaled down to at most `most` pixels a side.
+pub fn decode_to(bytes: [u8], most: u32) -> Cover needs { Pictures, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    com_init()
+    let wic: u64 = 0
+    nightrust.gpu.ok(Pictures.create(nightrust.gpu.guid("cacaf262-9370-4615-a13b-9f5539da4c0a"), 0, 1, nightrust.gpu.guid("ec5ec8a9-c395-4314-9c77-54d7a935ff70"), mut wic))?
+    defer nightrust.gpu.release(wic)
+    let stream: u64 = 0
+    nightrust.gpu.ok(nightrust.gpu.Gpu.give(nightrust.gpu.at(wic, 14), wic, mut stream))?
+    defer nightrust.gpu.release(stream)
+    nightrust.gpu.ok(Pictures.from_memory(nightrust.gpu.at(stream, 16), stream, bytes, bytes.len().to_u32()))?
+    let decoder: u64 = 0
+    nightrust.gpu.ok(Pictures.decoder(nightrust.gpu.at(wic, 4), wic, stream, 0, 1, mut decoder))?
+    defer nightrust.gpu.release(decoder)
+    let frame: u64 = 0
+    nightrust.gpu.ok(nightrust.gpu.Gpu.make_kind(nightrust.gpu.at(decoder, 13), decoder, 0, mut frame))?
+    defer nightrust.gpu.release(frame)
+    let w: u32 = 0
+    let h: u32 = 0
+    nightrust.gpu.ok(Pictures.extent(nightrust.gpu.at(frame, 3), frame, mut w, mut h))?
+    let k = std.f32.min(most.to_f32() / std.num.max(std.num.max(w, h), 1).to_f32(), 1.0)
+    w = std.num.max((w.to_f32() * k).to_u32(), 1)
+    h = std.num.max((h.to_f32() * k).to_u32(), 1)
+    let scaler: u64 = 0
+    nightrust.gpu.ok(nightrust.gpu.Gpu.give(nightrust.gpu.at(wic, 11), wic, mut scaler))?
+    defer nightrust.gpu.release(scaler)
+    nightrust.gpu.ok(Pictures.scale(nightrust.gpu.at(scaler, 8), scaler, frame, w, h, 3))?
+    let conv: u64 = 0
+    nightrust.gpu.ok(nightrust.gpu.Gpu.give(nightrust.gpu.at(wic, 10), wic, mut conv))?
+    defer nightrust.gpu.release(conv)
+    nightrust.gpu.ok(Pictures.convert(nightrust.gpu.at(conv, 8), conv, scaler, nightrust.gpu.guid("6fddc324-4e03-4bfe-b185-3d77768dc910"), 0, 0, 0.0, 0))?
+    let bgra: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 0)
+    nightrust.gpu.ok(Pictures.pixels(nightrust.gpu.at(conv, 7), conv, 0, w * 4, w * h * 4, mut bgra))?
+    Cover { w: w, h: h, bgra: move bgra }
+}

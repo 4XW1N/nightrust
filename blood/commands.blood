@@ -1,0 +1,101 @@
+// What the tray icon, its menu and the global keys do, and the overlay's window.
+namespace nightrust.app
+
+/// Shows or removes the icon beside the clock.
+pub fn App.tray(a: App, on: bool) needs { std.Unsafe, All } {
+    if on { let _ = nightrust.tray.add(a.overlay, a.icon) } else { nightrust.tray.remove(a.overlay) }
+}
+
+pub fn App.tray_menu(mut a: App, side: Side) needs { std.Unsafe, All } {
+    let id = nightrust.tray.choose(a.overlay, a.cfg)
+    if id != 0 { a.command(side, id) }
+}
+
+pub fn App.command(mut a: App, side: Side, id: u64) needs { std.Unsafe, All } {
+    let styles = nightrust.config.Style.all()
+    if id == nightrust.tray.LYRICS { a.cfg.show_lyrics = !a.cfg.show_lyrics }
+    else if id == nightrust.tray.GLOW { a.cfg.show_glow = !a.cfg.show_glow }
+    else if id == nightrust.tray.NIGHT {
+        a.set_mode(if a.mode == .Night { Mode.Desktop } else { Mode.Night })
+        return
+    }
+    else if id == nightrust.tray.PLAYER {
+        a.set_mode(if a.mode == .Player { Mode.Desktop } else { Mode.Player })
+        return
+    }
+    else if id == nightrust.tray.STYLE {
+        let at: u64 = 0
+        for i in 0..styles.len() { if styles[i] == a.cfg.style { at = i } }
+        a.cfg.style = styles[(at + 1) % styles.len()]
+    }
+    else if id == nightrust.tray.OPEN {
+        try { a.open_window(side)? } catch { nightrust.gpu.Broken { code } => std.sys.Stdio.eprintln("window: $code") }
+        return
+    }
+    else if id == nightrust.tray.QUIT {
+        a.quit = true
+        return
+    }
+    else if id >= nightrust.tray.STYLES && id < nightrust.tray.STYLES + styles.len() { a.cfg.style = styles[id - nightrust.tray.STYLES] }
+    else { return }
+    a.save()
+}
+
+pub fn App.set_mode(mut a: App, mode: Mode) needs { std.Unsafe, All } {
+    if mode == a.mode { return }
+    if a.mode == .Desktop { a.curtain = 0.0 }
+    a.mode = mode
+    a.scrub = .None
+    let now = nightrust.media.seconds()
+    a.mode_since = now
+    a.mouse_moved = now
+    if mode == .Desktop {
+        a.snooze = Input.ticks()
+        // Clicks go through it again.
+        let _ = nightrust.window.Win.set_long(a.overlay, -20, nightrust.window.THROUGH.to_i64())
+        let _ = nightrust.window.Win.layered(a.overlay, 0, 255, 2)
+    } else {
+        let _ = nightrust.window.Win.set_long(a.overlay, -20, nightrust.window.OVERLAY.to_i64())
+        a.show(true)
+        let _ = nightrust.window.Win.to_front(a.overlay)
+        let _ = nightrust.window.Win.focus(a.overlay)
+    }
+}
+
+pub fn App.show(mut a: App, on: bool) needs { std.Unsafe, All } {
+    if on == a.visible { return }
+    a.visible = on
+    // Without taking the focus.
+    let _ = nightrust.window.Win.show(a.overlay, if on { 4 } else { 0 })
+    let seen = if a.window is .Some(w) { w.shown } else { false }
+    if !on && !seen { a.p.trim() }
+}
+
+/// The overlay is see-through to Windows even where it is black, so a live wallpaper behind it kept playing and
+/// could come out in front. An opaque window in between really covers it.
+pub fn App.back(mut a: App, on: bool) needs { std.Unsafe, All } {
+    if on == a.backdrop_shown { return }
+    a.backdrop_shown = on
+    if on {
+        let still = nightrust.window.NO_MOVE | nightrust.window.NO_SIZE | nightrust.window.NO_ACTIVATE
+        let _ = nightrust.window.Win.position(a.overlay, nightrust.window.TOPMOST, 0, 0, 0, 0, still)
+        let _ = nightrust.window.Win.position(a.backdrop, a.overlay.to_i64(), a.origin.x, a.origin.y, a.size.x.to_i32(), a.size.y.to_i32(), nightrust.window.NO_ACTIVATE | nightrust.window.SHOW_WINDOW)
+    } else { let _ = nightrust.window.Win.show(a.backdrop, 0) }
+}
+
+/// Makes the overlay's swap chain, again after a change, to fit its display.
+pub fn App.place(mut a: App) needs { std.Unsafe, All } fails { nightrust.gpu.Broken } {
+    let .Some(r) = nightrust.desktop.chosen(a.cfg.display) else { return }
+    let (w, h) = (r.right - r.left, r.bottom - r.top)
+    if nightrust.window.Win.position(a.overlay, nightrust.window.TOPMOST, r.left, r.top, w, h, nightrust.window.NO_ACTIVATE) == 0 {
+        fail nightrust.gpu.Broken { code: -2147467259 }
+    }
+    a.origin = nightrust.window.Point { x: r.left, y: r.top }
+    a.size = nightrust.painter.Point { x: w.to_f32(), y: h.to_f32() }
+    // The next frame puts it back at the new place.
+    a.back(false)
+    a.interval = nightrust.desktop.refreshes(nightrust.desktop.refresh_rate(r))
+    if a.surface.take() is .Some(s) { s.close() }
+    a.p.flush()
+    a.surface = .Some(a.p.surface(a.overlay, w.to_u32(), h.to_u32(), true)?)
+}

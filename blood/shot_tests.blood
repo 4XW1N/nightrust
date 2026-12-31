@@ -1,0 +1,53 @@
+namespace nightrust.shot
+
+test "the names a picture can be asked for by" {
+    assert style_of("butter") is .Some(.Butter)
+    assert style_of("CODE") is .Some(.Code)
+    assert style_of("other").is_none()
+    assert design_of("liquid glass") is .Some(.Glass)
+    assert edge_of("Waves") is .Some(.Waves)
+    assert edge_of("").is_none()
+}
+
+test "the scroll after a list's file" {
+    let a = scrolled("C:/a#b/list.json#320")
+    assert a.file == "C:/a#b/list.json" && a.scroll == 320.0
+    let b = scrolled("C:/a#b/list.json")
+    assert b.file == "C:/a#b/list.json" && b.scroll == 0.0
+}
+
+test "the bitmap around the pixels" {
+    let b = bitmap(2, 1, [1, 2, 3, 4, 5, 6, 7, 8])
+    assert b.len() == 62 && b[0] == 66 && b[2] == 62 && b[10] == 54 && b[18] == 2
+    assert b[22] == 255 && b[25] == 255 && b[26] == 1 && b[28] == 32 && b[54] == 1 && b[61] == 8
+}
+
+fn why(args: Vec<str>) -> str needs { nightrust.gpu.Gpu, nightrust.segment.Icu, nightrust.scene.Local, nightrust.media.Pictures, nightrust.web.WinHttp, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    try { run(args)?; "" } catch { Wrong { why } => why }
+}
+
+test "every kind of picture is drawn and written" {
+    provide { std.Unsafe, std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, nightrust.gpu.Gpu, nightrust.segment.Icu, nightrust.scene.Local, nightrust.media.Pictures, nightrust.web.WinHttp } {
+        let _ = nightrust.media.com_init()
+        let dir = std.r#test.TempDir.with_prefix("nightrust-shot")?
+        defer dir.close()?
+        let out = "${dir.path()}/a.bmp"
+        std.sys.write_text("${dir.path()}/list.json", "[{\"title\":\"Songs\",\"items\":[{\"id\":\"a\",\"title\":\"One\",\"duration\":100.0}]}]")?
+        std.sys.write_text("${dir.path()}/song.json", "{\"syncedLyrics\":\"[00:01.00] Hello there\\n[00:03.00] Again\"}")?
+        std.sys.write_text("${dir.path()}/empty.json", "{\"id\":4}")?
+        for what in ["Silk", "night", "desktop", "reveal"] {
+            assert why([what.clone(), "3", out.clone(), "${dir.path()}/song.json"]) == ""
+            assert std.sys.Fs.read(out)?.len() == 1920 * 1080 * 4 + 54
+        }
+        assert why(["panel", "3", out.clone()]) == ""
+        assert std.sys.Fs.read(out)?.len() == 558 * 2580 * 4 + 54
+        assert why(["library:${dir.path()}/list.json#40", "3", out.clone()]) == ""
+        assert std.sys.Fs.read(out)?.len() == 1800 * 1140 * 4 + 54
+        // A picture made here serves as the cover.
+        assert why(["player:$out", "3", out.clone(), "${dir.path()}/song.json", "wall"]) == ""
+        assert std.sys.Fs.read(out)?.len() == 1920 * 1080 * 4 + 54
+        assert why(["Other", "3", out.clone()]) == "unknown style"
+        assert why(["night", "3", out.clone(), "${dir.path()}/empty.json"]) == "no lyrics in file"
+        assert why(["night", "3"]).starts_with("usage")
+    }
+}

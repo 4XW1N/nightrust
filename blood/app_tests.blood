@@ -1,0 +1,11 @@
+namespace nightrust.app
+
+test "the cursor hides only in full screen" {
+    assert no_cursor(.Night, 0.1) && no_cursor(.Night, 60.0)
+    assert !no_cursor(.Player, 0.1) && no_cursor(.Player, 60.0)
+    assert !no_cursor(.Desktop, 0.1) && !no_cursor(.Desktop, 60.0)
+}
+
+test "all of Windows can be provided at once" {
+    provide { std.Unsafe, All } { assert Input.ticks() > 0 }
+}

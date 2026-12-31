@@ -1,0 +1,71 @@
+// Objects that Windows calls back: a table of functions, the id they answer to, and a few numbers of our own.
+namespace nightrust.handler
+
+pub shareable extern service Back {
+    fn callback(n: u32) -> u64 = "nr_callback"
+    fn alloc(flags: u32, size: u64) -> u64 = "GlobalAlloc"
+    fn post(window: u64, message: u32, a: u64, b: i64) -> i32 = "PostMessageW"
+}
+
+pub enum Which { MediaKey, View }
+
+fn number(w: Which) -> u32 { match w { .MediaKey => 2, .View => 3 } }
+
+// An object whose one method is `which`. It is never freed: there are a handful, and Windows may keep them to the end.
+pub fn handler(which: Which, id: str, own: [u64]) -> u64 needs { Back, std.Unsafe } {
+    let g = nightrust.gpu.guid(id)
+    let table = std.ffi.MutPtr.from_raw<u64>(Back.alloc(0x40, 32))
+    table.write_at(0, Back.callback(0))
+    table.write_at(1, Back.callback(1))
+    table.write_at(2, Back.callback(1))
+    table.write_at(3, Back.callback(number(which)))
+    let me = std.ffi.MutPtr.from_raw<u64>(Back.alloc(0x40, 24 + own.len() * 8))
+    me.write_at(0, table.raw())
+    me.write_at(1, half(g, 0))
+    me.write_at(2, half(g, 2))
+    for i in 0..own.len() { me.write_at(3 + i, own[i]) }
+    me.raw()
+}
+
+pub fn half(g: [u32], n: u64) -> u64 { g[n].to_u64() | (g[n + 1].to_u64() << 32) }
+
+// The numbers given to `handler`.
+pub fn own(this: u64, n: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(this).read_at(3 + n) }
+
+@c_fn("nightrust_query")
+pub fn query(this: u64, id: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        let asked = std.ffi.Ptr.from_raw<u64>(id)
+        let me = std.ffi.Ptr.from_raw<u64>(this)
+        let (a, b) = (asked.read_at(0), asked.read_at(1))
+        // Its own id, that of any object at all, and the mark of one that any thread may call.
+        let known = (a == me.read_at(1) && b == me.read_at(2))
+            || (a == 0 && b == 0x4600_0000_0000_00C0)
+            || (a == 0x49E0_E9CC_94EA_2B94 && b == 0x905B_8FCA_64EE_FFC0)
+        std.ffi.MutPtr.from_raw<u64>(out).write(if known { this } else { 0 })
+        if known { 0 } else { -2147467262 }
+    }
+}
+
+@c_fn("nightrust_count")
+pub fn count(this: u64) -> u32 { 1 }
+
+// A media key, or a jump within the song from the volume flyout: posted on to the window, which has its own thread.
+@c_fn("nightrust_media_key")
+pub fn media_key(this: u64, sender: u64, args: u64) -> i32 {
+    provide { std.Unsafe, Back, nightrust.gpu.Gpu, nightrust.winrt.Rt } {
+        let window = own(this, 0)
+        let message = own(this, 1).to_u32()
+        try {
+            if own(this, 2) == 1 {
+                let to = nightrust.winrt.long(args, 6)?
+                let ms = if to > 0 { to / 10_000 } else { 0 }
+                let _ = Back.post(window, message, nightrust.keys.seek(), ms)
+            } else {
+                let code: u64 = match nightrust.winrt.whole(args, 6)? { 0 => 1, 1 => 2, 6 => 3, 7 => 4, _ => 0 }
+                if code != 0 { let _ = Back.post(window, message, code, 0) }
+            }
+        } catch { nightrust.gpu.Broken { .. } => {} }
+    }
+    0
+}

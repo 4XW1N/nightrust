@@ -1,0 +1,121 @@
+namespace nightrust.lyrics
+
+test "lyricsfile words and syllables" {
+    provide { std.Unsafe, nightrust.segment.Icu } {
+        let y = "version: '1.0'\nlines:\n- text: Hello sleepin'\n  start_ms: 1000\n  end_ms: 3000\n  words:\n  - text: 'Hel'\n    start_ms: 1000\n  - text: 'lo, '\n    start_ms: 1200\n  - text: 'sleepin'''\n    start_ms: 2000\n"
+        let .Some(s) = from_lyricsfile(y) else { assert false }
+        assert s.word_sync
+        assert s.words.len() == 2
+        assert s.words[0].text == "Hello"
+        assert s.words[0].start == 1.0 && s.words[0].end == 2.0
+        assert s.words[1].end == 3.0
+    }
+}
+
+test "lrc is ordered and skips music notes" {
+    provide { std.Unsafe, nightrust.segment.Icu } {
+        let .Some(s) = from_lrc("[ar:x]\n[00:10.00] two words\n[00:05.50][00:20.00] ♪\n[01:00.00]last") else { assert false }
+        assert s.lines.len() == 2
+        assert s.lines[1].start == 60.0
+        for i in 1..s.words.len() { assert s.words[i - 1].start < s.words[i].start }
+    }
+}
+
+test "artists" {
+    assert main_artist("Calvin Harris & Dua Lipa") == "Calvin Harris"
+    assert main_artist("Drake, 21 Savage") == "Drake"
+    assert main_artist("OneRepublic") == "OneRepublic"
+}
+
+test "files are named as the Rust version named them" {
+    assert cache_name(Track { title: "Counting Stars", artist: "OneRepublic", duration: 257.2 }) != ""
+    assert cache_name(Track { title: "countingstars", artist: "onerepublic", duration: 257.0 }) == cache_name(Track { title: "Counting Stars", artist: "OneRepublic", duration: 257.2 })
+    assert cache_name(Track { title: "First Love", artist: "宇多田ヒカル", duration: 258.0 }) == "08a77cc5fb5a0467-2.json"
+    assert cache_name(Track {}) == "9404e2e53be38806-2.json"
+}
+
+fn net_song(id: u64, name: str, by: str, s: f32) -> NetSong {
+    NetSong { id: id, name: name.clone(), artists: [NetArtist { name: by.clone() }], duration: s * 1000.0 }
+}
+
+fn ids(artist: str) -> Vec<u64> {
+    let found: Vec<NetSong> = [
+        net_song(1, "First Love", "宇多田ヒカル", 262.0),
+        net_song(2, "First Love", "宇多田ヒカル", 257.9),
+        net_song(3, "First Love (Strings Mix)", "宇多田ヒカル", 258.0),
+        net_song(4, "First Love", "Somebody", 258.0),
+        net_song(5, "First Love", "宇多田ヒカル", 290.0),
+    ]
+    let out: Vec<u64> = []
+    for r in same_songs(found, Track { title: "First Love", artist: artist.clone(), duration: 258.0 }) { out.push(r.id) }
+    out
+}
+
+test "netease search keeps only the same song" {
+    assert ids("宇多田ヒカル") == [2, 1]
+    assert ids("Hikaru Utada") == [2]
+}
+
+fn net(s: f32) -> Record {
+    Record { yrc: .Some("[1000,2000](1000,1500,0)Losing (2500,500,0)sleep"), duration: .Some(s) }
+}
+
+fn had(lrc: str, loose: bool) -> Option<Cached> {
+    .Some(Cached { base: Record { synced_lyrics: .Some(lrc.clone()) }, donor: .None, loose: loose, asked: false })
+}
+
+fn first_two(c: Cached) -> Vec<f32> needs { nightrust.segment.Icu } {
+    let .Some(s) = c.song() else { return [] }
+    [if s.word_sync { 1.0 } else { 0.0 }, s.words[0].start, s.words[1].start]
+}
+
+test "netease words join lrclib lines" {
+    provide { std.Unsafe, nightrust.segment.Icu } {
+        // The same words: LRCLIB's line start, NetEase's rhythm.
+        assert first_two(with_words(had("[00:20.00]Losing sleep", false), net(200.0), 200.0)) == [1.0, 20.0, 21.5]
+        // Other words: NetEase alone, but only for a recording of the same length.
+        assert first_two(with_words(had("[00:20.00]Something else here", false), net(200.0), 200.0)) == [1.0, 1.0, 2.5]
+        assert first_two(with_words(had("[00:20.00]Something else here", false), net(205.0), 200.0))[0] == 0.0
+        assert first_two(with_words(had("[00:20.00]Losing sleep", true), net(200.0), 200.0)) == [1.0, 1.0, 2.5]
+        assert first_two(with_words(.None, net(200.0), 200.0)) == [1.0, 1.0, 2.5]
+    }
+}
+
+// LRCLIB knows the song by line, NetEase has its words.
+layer Pretend: nightrust.web.Web {
+    fn get(host: str, path: str, ms: u32) -> Option<str> fails { nightrust.web.Unreachable } {
+        if path.starts_with("/api/get?") {
+            return .Some("{\"id\":7,\"trackName\":\"Losing Sleep\",\"artistName\":\"A\",\"duration\":200.0,\"plainLyrics\":null,\"syncedLyrics\":\"[00:20.00]Losing sleep\"}")
+        }
+        if path.starts_with("/api/search/get") {
+            return .Some("{\"result\":{\"songs\":[{\"id\":9,\"name\":\"Losing Sleep\",\"artists\":[{\"name\":\"A\"}],\"duration\":200000}]},\"code\":200}")
+        }
+        if path.starts_with("/api/song/lyric") {
+            return .Some("{\"yrc\":{\"version\":1,\"lyric\":\"[1000,2000](1000,1500,0)Losing (2500,500,0)sleep\"}}")
+        }
+        .Some("[]")
+    }
+}
+
+layer Down: nightrust.web.Web {
+    fn get(host: str, path: str, ms: u32) -> Option<str> fails { nightrust.web.Unreachable } {
+        fail nightrust.web.Unreachable { why: "no network" }
+    }
+}
+
+test "a song is looked up, joined and kept" {
+    let t = Track { title: "Losing Sleep", artist: "A", duration: 200.0 }
+    provide { std.Unsafe, nightrust.segment.Icu, std.sys.MemFs } {
+        provide { Pretend } {
+            let .Some(s) = fetch(t, "/lyrics")? else { assert false }
+            assert s.word_sync && s.words[0].start == 20.0 && s.words[1].start == 21.5
+        }
+        provide { Down } {
+            // From the disk, without a network.
+            let .Some(s) = fetch(t, "/lyrics")? else { assert false }
+            assert s.word_sync && s.words[1].start == 21.5
+            let lost = try { let _ = fetch(Track { title: "Other", artist: "B" }, "/lyrics")?; false } catch { nightrust.web.Unreachable { .. } => true }
+            assert lost
+        }
+    }
+}

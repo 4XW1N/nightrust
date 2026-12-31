@@ -1,0 +1,442 @@
+// The settings column on the right of the window: music service, live style previews and controls.
+// It scrolls when the window is too short to show it all.
+namespace nightrust.panel
+
+pub fn width() -> f32 { 372.0 }
+
+// Where everything starts, and how wide it is.
+fn left() -> f32 { 20.0 }
+fn wide() -> f32 { 332.0 }
+
+// Below the switch for direct.blood.
+fn disclaimer() -> Vec<str> {
+    [
+        "Uses your Spotify sign-in the way its web player",
+        "does. Spotify hasn't approved this: it may break its",
+        "terms, put your account at risk or stop working.",
+        "Use it at your own risk. Songs play as before.",
+    ]
+}
+
+pub struct Panel {
+    pub input: nightrust.ui.Input = nightrust.ui.Input {}
+    pub motion: nightrust.motion.Motion = nightrust.motion.Motion {}
+    // Why the version written in Rust could not be opened, if it was tried.
+    pub no_rust: str = ""
+    drag: Option<str> = .None
+    scroll: f32 = 0.0
+    // Where the pointer was last, for the light on the glass.
+    lamp: nightrust.painter.Point = nightrust.painter.point(0.0, 0.0)
+    shift: nightrust.ui.Shift = nightrust.ui.Shift {}
+    // Height of everything, measured by the previous frame.
+    full: f32 = 0.0
+}
+
+// One frame on its way down the column.
+struct Page {
+    y: f32
+    // The visible height.
+    h: f32
+    changed: bool = false
+    out: Vec<nightrust.ui.Action> = []
+}
+
+fn percent(v: f32) -> str { "${std.f32.round(v * 100.0).to_i32()}%" }
+fn seconds(v: f32) -> str {
+    let n = std.f32.round(v * 10.0).to_i32()
+    let whole = if n < 0 { -n } else { n }
+    "${if n < 0 { "-" } else { "+" }}${whole / 10}.${whole % 10} s"
+}
+
+// `k` is device pixels per logical pixel, `h` the visible height in logical pixels and `dt` the
+// seconds since the last frame.
+pub fn Panel.draw(mut it: Panel, mut p: nightrust.painter.Painter, k: f32, h: f32, dt: f32, mut cfg: nightrust.config.Config, pal: nightrust.colour.Palette, info: nightrust.ui.Info) -> Vec<nightrust.ui.Action> needs { nightrust.gpu.Gpu } {
+    if !it.input.down { it.drag = .None }
+    let hidden = std.f32.max(it.full - h, 0.0)
+    it.scroll -= it.input.wheel
+    it.input.wheel = 0.0
+    let bar = std.f32.max(h * h / std.f32.max(it.full, 1.0), 36.0)
+    if hidden > 0.0 && it.input.press && it.input.x > width() - 14.0 { it.drag = .Some("scroll") }
+    let scrolling = nightrust.ui.holds(it.drag, "scroll")
+    if scrolling { it.scroll = (it.input.y - bar / 2.0) / std.f32.max(h - bar, 1.0) * hidden }
+    it.scroll = std.f32.clamp(it.scroll, 0.0, hidden)
+    it.motion.begin(dt)
+    let look = it.shift.look(mut it.motion, cfg.design, pal)
+    p.fill(nightrust.painter.rect(0.0, 0.0, width() * k, h * k), 0.0, look.bg, 1.0)
+    let scroll = it.motion.to(nightrust.ui.key("scroll"), it.scroll, .Glide)
+    nightrust.ui.lamp(mut p, mut it.motion, mut it.lamp, it.input, width(), h, k)
+
+    let ui = nightrust.ui.Ui { p: move p, k: k, pal: pal, look: look, input: it.input, drag: move it.drag, mo: move it.motion }
+    let g = Page { y: 20.0 - scroll, h: h }
+    news(mut ui, mut g, info)
+    service(mut ui, mut g, mut cfg)
+    playing(mut ui, mut g, info)
+    design(mut ui, mut g, mut cfg)
+    styles(mut ui, mut g, mut cfg, info)
+    switches(mut ui, mut g, mut cfg, info)
+    sliders(mut ui, mut g, mut cfg)
+    edges(mut ui, mut g, mut cfg)
+    colours(mut ui, mut g, mut cfg)
+    fonts(mut ui, mut g, mut cfg)
+    shortcuts(mut ui, mut g, cfg, info)
+    built_with(mut ui, mut g, it.no_rust)
+    version(mut ui, mut g, mut cfg, info)
+    if hidden > 0.0 {
+        let top = scroll / hidden * (h - bar)
+        let near = scrolling || ui.over(width() - 14.0, 0.0, 14.0, h)
+        let lit = ui.hover(nightrust.ui.key("scrollbar"), near)
+        ui.fill(width() - 9.0, top + 3.0, 5.0, bar - 6.0, 2.5, look.line.mix(look.muted, lit))
+    }
+    it.full = g.y + scroll
+    p = move ui.p
+    it.motion = move ui.mo
+    it.drag = move ui.drag
+    if g.changed { g.out.push(.Changed) }
+    move g.out
+}
+
+// A new version.
+fn news(mut ui: nightrust.ui.Ui, mut g: Page, info: nightrust.ui.Info) needs { nightrust.gpu.Gpu } {
+    let ready = false
+    let news = match info.update {
+        .Available { release } => {
+            ready = true
+            "Nightline ${release.version} is ready"
+        }
+        .Downloading { share } => "Downloading the update… ${percent(share)}"
+        .Installing => "Installing, Nightline will reopen…"
+        _ => { return }
+    }
+    ui.text(news, left(), g.y + 8.0, 13.5, 600, .Left, ui.look.accent)
+    if ready && ui.button(left() + wide() - 96.0, g.y, 96.0, "Update", true) { g.out.push(.InstallUpdate) }
+    g.y += 48.0
+}
+
+// The switch to the NightRust written in Rust.
+fn built_with(mut ui: nightrust.ui.Ui, mut g: Page, problem: str) needs { nightrust.gpu.Gpu } {
+    ui.heading("Edition", left(), g.y)
+    g.y += 24.0
+    if ui.choices("built", ["NightRust", "NightBlood"], 1, left(), g.y, wide()) is .Some(_) { g.out.push(.SwitchVersion) }
+    g.y += 56.0
+    if problem.is_empty() { return }
+    ui.text(problem, left(), g.y - 12.0, 12.0, 400, .Left, ui.look.muted)
+    g.y += 16.0
+}
+
+fn service(mut ui: nightrust.ui.Ui, mut g: Page, mut cfg: nightrust.config.Config) needs { nightrust.gpu.Gpu } {
+    ui.heading("Music player", left(), g.y)
+    g.y += 24.0
+    let all = nightrust.config.Service.all()
+    let names: Vec<str> = []
+    let chosen: u64 = 0
+    for n in 0..all.len() {
+        names.push(all[n].name())
+        if all[n] == cfg.service { chosen = n }
+    }
+    if ui.choices("service", names, chosen, left(), g.y, wide()) is .Some(n) {
+        cfg.service = all[n]
+        g.changed = true
+        g.out.push(.Service)
+    }
+    g.y += 56.0
+    if cfg.service != .Spotify { return }
+    // Without it Spotify's own page is shown.
+    if ui.toggle(left(), g.y - 8.0, wide(), "NightBlood screens for Spotify (beta)", mut cfg.spotify_built_in) {
+        g.out.push(.Service)
+        g.changed = true
+    }
+    g.y += nightrust.ui.toggle_height()
+    if !cfg.spotify_built_in { return }
+    if ui.toggle(left(), g.y - 8.0, wide(), "Allow Spotify's bot check (if it glitches)", mut cfg.spotify_check) {
+        g.out.push(.SpotifyCheck)
+        g.changed = true
+    }
+    g.y += nightrust.ui.toggle_height()
+    if ui.toggle(left(), g.y - 8.0, wide(), "Load Spotify lists directly (unofficial)", mut cfg.spotify_direct) {
+        g.out.push(.Service)
+        g.changed = true
+    }
+    g.y += nightrust.ui.toggle_height()
+    for line in disclaimer() {
+        ui.text(line, left(), g.y - 8.0, 12.0, 400, .Left, ui.look.muted)
+        g.y += 16.0
+    }
+    g.y += 8.0
+}
+
+fn status_text(s: nightrust.lyrics.Status) -> str {
+    match s {
+        .Idle => "Play a song on the left to see its lyrics"
+        .Searching => "Looking for lyrics…"
+        .Found { word_sync, loose } => if loose {
+            "Lyrics from another version, may drift"
+        } else if word_sync {
+            "Lyrics found, timed word by word"
+        } else {
+            "Lyrics found, word timing estimated"
+        }
+        .Missing => "No synced lyrics for this one"
+        .Offline => "Can't reach LRCLIB, retrying"
+    }
+}
+
+fn playing(mut ui: nightrust.ui.Ui, mut g: Page, info: nightrust.ui.Info) needs { nightrust.gpu.Gpu } {
+    let look = ui.look
+    let y = g.y
+    let on = !info.title.is_empty()
+    let id = nightrust.ui.part(nightrust.ui.part(nightrust.ui.key("now"), info.title), info.artist)
+    let new = nightrust.motion.ease_out(ui.mo.age(id) / 0.28)
+    let sy = y + 6.0 * (1.0 - new)
+    let title = if on { info.title.clone() } else { "Nothing playing" }
+    let artist = if on { info.artist.clone() } else { "Previews use built-in lines" }
+    ui.faded(new) { ui =>
+        ui.short(title, left(), sy, wide(), 17.0, 600, look.text)
+        ui.short(artist, left(), sy + 24.0, wide(), 13.0, 400, look.muted)
+    }
+    let status = status_text(info.status)
+    let new = nightrust.motion.ease_out(ui.mo.age(nightrust.ui.part(nightrust.ui.key("status"), status)) / 0.28)
+    ui.faded(new, { ui => ui.short(status, left(), y + 44.0, wide(), 12.5, 400, if on { look.accent } else { look.muted }) })
+    g.y += 76.0
+    if ui.button(left(), g.y, 162.0, "Night screen", true) { g.out.push(.Night) }
+    if ui.button(left() + 170.0, g.y, 162.0, "Full-screen player", false) { g.out.push(.Player) }
+    g.y += 58.0
+}
+
+fn design(mut ui: nightrust.ui.Ui, mut g: Page, mut cfg: nightrust.config.Config) needs { nightrust.gpu.Gpu } {
+    ui.heading("Design", left(), g.y)
+    g.y += 24.0
+    let all = nightrust.config.Design.all()
+    let names: Vec<str> = []
+    let chosen: u64 = 0
+    for n in 0..all.len() {
+        names.push(all[n].name())
+        if all[n] == cfg.design { chosen = n }
+    }
+    if ui.choices("design", names, chosen, left(), g.y, wide()) is .Some(n) {
+        cfg.design = all[n]
+        g.changed = true
+    }
+    g.y += 56.0
+}
+
+fn styles(mut ui: nightrust.ui.Ui, mut g: Page, mut cfg: nightrust.config.Config, info: nightrust.ui.Info) needs { nightrust.gpu.Gpu } {
+    let look = ui.look
+    let k = ui.k
+    let black = nightrust.colour.black()
+    ui.heading("Lyrics style", left(), g.y)
+    g.y += 24.0
+    let cw: f32 = 162.0
+    let ch: f32 = 92.0
+    let gap: f32 = 8.0
+    let all = nightrust.config.Style.all()
+    for n in 0..all.len() {
+        let x = left() + (n % 2).to_f32() * (cw + gap)
+        let y = g.y + (n / 2).to_f32() * (ch + gap)
+        if y > g.h || y + ch < 0.0 { continue }
+        let style = all[n]
+        let id = nightrust.ui.nth("style", n)
+        let over = ui.over(x, y, cw, ch)
+        let hover = ui.hover(id, over)
+        let lit = ui.mo.to(nightrust.ui.part(id, "on"), nightrust.ui.one(cfg.style == style), .Fade)
+        ui.fill(x, y, cw, ch, 10.0, black)
+        ui.p.clip(ui.area(x, y, cw, ch))
+        let view = nightrust.styles.View {
+            cx: (x + cw / 2.0) * k
+            cy: (y + ch / 2.0 - 8.0) * k
+            w: cw * k
+            h: ch * k
+            size: 15.0 * k
+            alpha: 1.0
+            icons: cfg.icons
+            shadow: false
+        }
+        nightrust.styles.draw(style, mut ui.p, info.song, info.t, view, ui.pal)
+        ui.p.unclip()
+        ui.p.fill_gradient(
+            ui.area(x + 2.0, y + ch - 34.0, cw - 4.0, 31.0),
+            nightrust.painter.point(0.0, (y + ch - 34.0) * k),
+            nightrust.painter.point(0.0, (y + ch - 18.0) * k),
+            [nightrust.painter.stop(0.0, black, 0.0), nightrust.painter.stop(1.0, black, 1.0)],
+        )
+        ui.text(style.name(), x + 12.0, y + ch - 24.0, 12.0, 600, .Left, look.muted.mix(look.text, std.f32.max(lit, hover)))
+        ui.stroke(x, y, cw, ch, 10.0, 1.0 + lit, look.line.mix(look.muted, hover).mix(look.accent, lit))
+        if ui.clicked(x, y, cw, ch) {
+            cfg.style = style
+            g.changed = true
+        }
+    }
+    g.y += ((all.len() + 1) / 2).to_f32() * (ch + gap) + 16.0
+}
+
+// A switch on a row of its own.
+fn row(mut ui: nightrust.ui.Ui, mut g: Page, label: str, mut on: bool) -> bool needs { nightrust.gpu.Gpu } {
+    let hit = ui.toggle(left(), g.y, wide(), label, mut on)
+    g.y += nightrust.ui.toggle_height()
+    g.changed = g.changed || hit
+    hit
+}
+
+fn switches(mut ui: nightrust.ui.Ui, mut g: Page, mut cfg: nightrust.config.Config, info: nightrust.ui.Info) needs { nightrust.gpu.Gpu } {
+    let _ = row(mut ui, mut g, "Lyrics on desktop", mut cfg.show_lyrics)
+    let _ = row(mut ui, mut g, "Edge glow", mut cfg.show_glow)
+    let _ = row(mut ui, mut g, "Edge light follows the music", mut cfg.pulse)
+    let _ = row(mut ui, mut g, "Icons in lyrics", mut cfg.icons)
+    let _ = row(mut ui, mut g, "Keep display awake while playing", mut cfg.keep_awake)
+    let _ = row(mut ui, mut g, "Follow music outside NightBlood", mut cfg.follow_others)
+    if row(mut ui, mut g, "Block ads in the player", mut cfg.block_ads) { g.out.push(.BlockAds) }
+    let _ = row(mut ui, mut g, "Full-screen player when idle", mut cfg.auto_player)
+    let open = ui.mo.to(nightrust.ui.key("idle"), nightrust.ui.one(cfg.auto_player), .Open)
+    if open > 0.0 {
+        let shown = "${cfg.idle_minutes} min"
+        let minutes = cfg.idle_minutes.to_f32()
+        ui.p.clip(ui.area(0.0, g.y, width(), 48.0 * open))
+        let before = ui.a
+        ui.a *= open
+        if ui.a > 0.003 { let _ = ui.slider(left(), g.y + 4.0, wide(), "Idle time before it opens", shown, mut minutes, 1.0, 60.0) }
+        ui.a = before
+        ui.p.unclip()
+        let minutes = std.f32.round(minutes).to_u32()
+        g.changed = g.changed || minutes != cfg.idle_minutes
+        cfg.idle_minutes = minutes
+        g.y += 48.0 * open
+    }
+    let _ = row(mut ui, mut g, "Interface animations", mut cfg.animations)
+    let auto = info.autostart
+    // Kept by Windows, so it is no change to the config.
+    if ui.toggle(left(), g.y, wide(), "Start with Windows", mut auto) { g.out.push(.Autostart { on: auto }) }
+    g.y += nightrust.ui.toggle_height() + 16.0
+}
+
+fn sliders(mut ui: nightrust.ui.Ui, mut g: Page, mut cfg: nightrust.config.Config) needs { nightrust.gpu.Gpu } {
+    // Two columns.
+    let half: f32 = 154.0
+    let x = left()
+    let right = x + wide() - half
+    if ui.slider(x, g.y, half, "Text size", percent(cfg.size), mut cfg.size, 0.5, 1.8) { g.changed = true }
+    if ui.slider(right, g.y, half, "Height", percent(1.0 - cfg.position), mut cfg.position, 0.9, 0.1) { g.changed = true }
+    g.y += 48.0
+    if ui.slider(x, g.y, half, "Edge thickness", percent(cfg.thickness), mut cfg.thickness, 0.0, 1.0) { g.changed = true }
+    if ui.slider(right, g.y, half, "Glow spread", percent(cfg.glow), mut cfg.glow, 0.0, 1.0) { g.changed = true }
+    g.y += 48.0
+    if ui.slider(x, g.y, wide(), "Lyrics timing", seconds(cfg.offset), mut cfg.offset, -2.0, 2.0) {
+        cfg.offset = std.f32.round(cfg.offset * 10.0) / 10.0
+        g.changed = true
+    }
+    g.y += 56.0
+}
+
+fn edges(mut ui: nightrust.ui.Ui, mut g: Page, mut cfg: nightrust.config.Config) needs { nightrust.gpu.Gpu } {
+    let look = ui.look
+    let k = ui.k
+    let cw: f32 = 108.0
+    let ch: f32 = 62.0
+    ui.heading("Edge light", left(), g.y)
+    g.y += 24.0
+    let all = nightrust.config.Edge.all()
+    for n in 0..all.len() {
+        // A small screen with its light at work, and the name below.
+        let x = left() + (n % 3).to_f32() * 112.0
+        let y = g.y + (n / 3).to_f32() * 92.0
+        if y > g.h || y + 84.0 < 0.0 { continue }
+        let edge = all[n]
+        let id = nightrust.ui.nth("edge", n)
+        let over = ui.over(x, y, cw, 84.0)
+        let hover = ui.hover(id, over)
+        let lit = ui.mo.to(nightrust.ui.part(id, "on"), nightrust.ui.one(cfg.edge == edge), .Fade)
+        ui.fill(x + 4.0, y + 4.0, cw - 8.0, ch - 8.0, 0.0, nightrust.colour.black())
+        // Quicker than the real one, to show the movement at a glance.
+        let t = ui.mo.flow() * 2.0 + 1.3
+        let screen = ui.area(x + 4.0, y + 4.0, cw - 8.0, ch - 8.0)
+        nightrust.scene.glow_in(mut ui.p, screen, t, 0.5, (1.0 + cfg.thickness * 2.0) * k, (6.0 + cfg.glow * 14.0) * k, edge, ui.pal, 1.0)
+        ui.stroke(x, y, cw, ch, 6.0, 1.0 + lit, look.line.mix(look.muted, hover).mix(look.accent, lit))
+        ui.text(edge.name(), x + cw / 2.0, y + ch + 4.0, 12.0, 600, .Center, look.muted.mix(look.text, std.f32.max(lit, hover)))
+        if ui.clicked(x, y, cw, 84.0) {
+            // Choosing one is asking to see it.
+            cfg.edge = edge
+            cfg.show_glow = true
+            g.changed = true
+        }
+    }
+    g.y += ((all.len() + 2) / 3).to_f32() * 92.0 + 16.0
+}
+
+fn colours(mut ui: nightrust.ui.Ui, mut g: Page, mut cfg: nightrust.config.Config) needs { nightrust.gpu.Gpu } {
+    let look = ui.look
+    ui.heading("Colour", left(), g.y)
+    g.y += 28.0
+    let y = g.y
+    let all = nightrust.config.presets()
+    // Blood red comes first, then the presets.
+    for n in 0..all.len() + 1 {
+        let x = left() + n.to_f32() * 48.0
+        let p = nightrust.config.Config { tint: n }.tinted()
+        let on = !cfg.blood_match && cfg.tint == n
+        ui.fill(x, y, 21.0, 26.0, 6.0, p.lyric)
+        ui.fill(x + 15.0, y, 25.0, 26.0, 6.0, p.accent)
+        ui.fill(x + 11.0, y, 9.0, 26.0, 0.0, p.lyric)
+        let lit = ui.mo.to(nightrust.ui.nth("preset", n), nightrust.ui.one(on), .Snappy)
+        // The ring closes in around the chosen one.
+        let out = 3.0 + 3.0 * (1.0 - lit)
+        ui.faded(std.f32.clamp(lit, 0.0, 1.0), { ui => ui.stroke(x - out, y - out, 40.0 + out * 2.0, 26.0 + out * 2.0, 6.0 + out, 1.5, look.text) })
+        if ui.clicked(x, y, 40.0, 26.0) {
+            cfg.tint = n
+            cfg.blood_match = false
+            g.changed = true
+        }
+        if ui.over(x, y, 40.0, 26.0) {
+            let name = if n == 0 { "Blood" } else { all[n - 1].name.clone() }
+            ui.text(name, left() + wide(), y - 28.0, 12.5, 400, .Right, look.muted)
+        }
+    }
+    g.y += 36.0
+    let _ = row(mut ui, mut g, "Match the album cover", mut cfg.blood_match)
+    g.y += 16.0
+}
+
+fn fonts(mut ui: nightrust.ui.Ui, mut g: Page, mut cfg: nightrust.config.Config) needs { nightrust.gpu.Gpu } {
+    ui.heading("Font", left(), g.y)
+    g.y += 24.0
+    let all = nightrust.config.fonts()
+    for n in 0..all.len() {
+        let f = all[n]
+        if ui.chip(f.name, f.family, cfg.font == f.family, left() + (n % 3).to_f32() * 112.0, g.y + (n / 3).to_f32() * 36.0) {
+            cfg.font = f.family.clone()
+            g.changed = true
+        }
+    }
+    g.y += ((all.len() + 2) / 3).to_f32() * 36.0 + 20.0
+}
+
+fn shortcuts(mut ui: nightrust.ui.Ui, mut g: Page, cfg: nightrust.config.Config, info: nightrust.ui.Info) needs { nightrust.gpu.Gpu } {
+    let muted = ui.look.muted
+    if info.displays > 1 {
+        let shown = std.num.min(cfg.display.to_u64(), info.displays - 1) + 1
+        if ui.clicked(left(), g.y, wide(), 20.0) { g.out.push(.NextDisplay) }
+        ui.text("Display $shown of ${info.displays}, click to switch", left(), g.y, 12.5, 400, .Left, muted)
+        g.y += 28.0
+    }
+    ui.heading("Shortcuts", left(), g.y)
+    g.y += 28.0
+    for (last, what) in [("L", "Lyrics on desktop"), ("N", "Night screen"), ("P", "Full-screen player"), ("S", "Next style")] {
+        ui.text(what, left(), g.y + 1.5, 12.5, 400, .Left, muted)
+        ui.keys(["Ctrl", "Alt", last.clone()], left() + wide(), g.y)
+        g.y += 28.0
+    }
+    g.y += 12.0
+}
+
+fn version(mut ui: nightrust.ui.Ui, mut g: Page, mut cfg: nightrust.config.Config, info: nightrust.ui.Info) needs { nightrust.gpu.Gpu } {
+    let look = ui.look
+    let _ = row(mut ui, mut g, "Look for updates every day", mut cfg.check_updates)
+    g.y += 8.0
+    let state = match info.update {
+        .Checking => "Checking…"
+        .Current => "Up to date"
+        .Failed { why } => why.clone()
+        _ => ""
+    }
+    ui.text("Version ${nightrust.update.version()}", left(), g.y, 12.5, 400, .Left, look.text)
+    ui.text(state, left(), g.y + 18.0, 12.0, 400, .Left, look.muted)
+    if ui.button(left() + wide() - 96.0, g.y, 96.0, "Check now", false) { g.out.push(.CheckUpdate) }
+    g.y += 52.0
+}

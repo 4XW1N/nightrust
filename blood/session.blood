@@ -1,0 +1,64 @@
+// Keeps the Spotify sign-in between starts, so Spotify's page can stay closed.
+// Windows encrypts it for this user on this PC; it is only kept while direct lists are switched on.
+namespace nightrust.session
+
+// How Windows wants a run of bytes.
+@repr(C)
+struct Blob { len: u32, at: u64 }
+
+pub shareable extern service Crypt {
+    fn protect(from: Blob, about: u64, extra: u64, reserved: u64, prompt: u64, flags: u32, mut to: Blob) -> i32 = "CryptProtectData"
+    fn unprotect(from: Blob, about: u64, extra: u64, reserved: u64, prompt: u64, flags: u32, mut to: Blob) -> i32 = "CryptUnprotectData"
+    fn alloc(flags: u32, size: u64) -> u64 = "LocalAlloc"
+    fn free(at: u64) -> u64 = "LocalFree"
+    fn copy_out(to: u64, @ptr from: [u8], size: u64) = "RtlMoveMemory"
+    fn copy_in(@ptr mut to: [u8], from: u64, size: u64) = "RtlMoveMemory"
+}
+
+@derive(std.Json, Eq)
+pub struct Session { pub cookie: str, pub zone: str = "" }
+
+fn crypt(data: Vec<u8>, lock: bool) -> Option<Vec<u8>> needs { Crypt } {
+    if data.len() == 0 { return .None }
+    let at = Crypt.alloc(0, data.len())
+    if at == 0 { return .None }
+    Crypt.copy_out(at, data, data.len())
+    let from = Blob { len: data.len().to_u32(), at: at }
+    let to = Blob { len: 0, at: 0 }
+    // 1: never ask the user anything.
+    let ok = if lock { Crypt.protect(from, 0, 0, 0, 0, 1, mut to) } else { Crypt.unprotect(from, 0, 0, 0, 0, 1, mut to) }
+    let _ = Crypt.free(at)
+    if ok == 0 || to.at == 0 { return .None }
+    let out = std.Vec.zeroed_u8(to.len.to_u64())
+    Crypt.copy_in(mut out, to.at, to.len.to_u64())
+    let _ = Crypt.free(to.at)
+    .Some(out)
+}
+
+// Where the sign-in lies. It belongs to this PC only, so it stays out of the folder Windows takes along to others.
+pub fn place() -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(nightrust.config.base_dir("LOCALAPPDATA"), "nightrust"), "spotify-session")
+}
+
+pub fn forget(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) ?? () }
+
+// Without a saved sign-in Spotify's page opens once at the next start, so a failure here does no harm.
+pub fn save(path: str, s: Session) needs { Crypt, std.sys.Fs } {
+    let plain: Vec<u8> = []
+    plain.push_str(std.json.encode(s))
+    let .Some(data) = crypt(plain, true) else { return }
+    if std.path.parent_view(path) is .Some(dir) {
+        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir.to_owned()) ?? () }
+    }
+    std.sys.Fs.write_atomic(path, data) ?? ()
+}
+
+pub fn load(path: str) -> Option<Session> needs { Crypt, std.sys.Fs } {
+    let raw: Vec<u8> = std.sys.Fs.read(path) ?? []
+    let .Some(plain) = crypt(raw, false) else { return .None }
+    let s: Option<Session> = try { .Some(std.json.decode_bytes<Session>(plain)?) } catch { std.json.Bad { .. } => .None }
+    if s is .Some(x) {
+        if x.cookie.is_empty() { return .None }
+    }
+    s
+}

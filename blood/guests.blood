@@ -1,0 +1,429 @@
+// The guests in the window: the web page, the player, updates and the library.
+namespace nightrust.app
+
+// The library changes little by itself; clicks and arriving songs redraw it at once.
+const LIBRARY_FRAME: f64 = 0.25
+// The least time between redraws of the library while the mouse moves.
+const LIBRARY_MOUSE: f64 = 0.015
+const DAY: f64 = 86400.0
+// A page that stops again within this time is left alone.
+const TWICE: f64 = 30.0
+
+const LEFT: u32 = 0x25
+const UP: u32 = 0x26
+const RIGHT: u32 = 0x27
+const DOWN: u32 = 0x28
+
+// The engine's loader and the ad blocker lie beside the program; `local` holds the profile.
+fn page_files(local: str) -> nightrust.view.Places needs { nightrust.desktop.Screens } {
+    let own = nightrust.desktop.our_path()
+    let beside = if std.path.parent_view(own) is .Some(dir) { dir.to_owned() } else { "" }
+    nightrust.view.Places { loader: std.path.join(beside, "WebView2Loader.dll"), data: std.path.join(local, "music-profile"), adblock: std.path.join(beside, "adblock") }
+}
+
+fn App.session_file(a: App) -> str { std.path.join(a.local, "spotify-session") }
+
+/// Whether the page shows a sign-in.
+pub fn App.signing_in(a: App) -> bool needs { std.Unsafe, All } {
+    if a.window is .Some(w) { return w.view.signing_in() }
+    false
+}
+
+// Puts the page and our own parts in their places.
+fn App.layout(a: App) needs { std.Unsafe, All } {
+    if a.window is .None { return }
+    a.note_page()
+    a.desk.layout()
+}
+
+// Tells the window which page it holds.
+fn App.note_page(a: App) needs { std.Unsafe, All } {
+    if a.window is .Some(w) { a.desk.set_page(page_kind(w.view.service, w.view.built_in, w.view.signing_in()), w.view.browser()) }
+}
+
+fn page_kind(service: nightrust.config.Service, built_in: bool, signing: bool) -> nightrust.window.Page {
+    if signing { return .SignIn }
+    if !built_in { return .Shown }
+    if service == .Spotify { .Behind } else { .Tiny }
+}
+
+fn App.close_page(mut a: App) needs { std.Unsafe, All } {
+    let .Some(w) = a.window.take() else { return }
+    w.view.close()
+    a.window = .Some(move w)
+    // The window must not go on moving a page that is gone.
+    a.note_page()
+}
+
+fn App.load_page(mut a: App) needs { std.Unsafe, All } {
+    let .Some(w) = a.window.take() else { return }
+    w.view.load_page()
+    a.window = .Some(move w)
+}
+
+// The library is drawn again with the next picture.
+fn App.renew_library(mut a: App) {
+    let .Some(w) = a.window.take() else { return }
+    w.library_drawn = .None
+    a.window = .Some(move w)
+}
+
+/// Opens Spotify's page only when lists can't be answered without it.
+pub fn App.start_page(mut a: App, side: Side) needs { std.Unsafe, All } {
+    if !(a.cfg.spotify_built_in && a.cfg.spotify_direct) { nightrust.session.forget(a.session_file()) }
+    let open = false
+    if a.window is .Some(w) { open = w.view.is_open() }
+    if a.cfg.direct() && !open {
+        if a.direct is .None {
+            if nightrust.session.load(a.session_file()) is .Some(s) {
+                a.player.zone = s.zone.clone()
+                a.set_direct(side, s.cookie, s.zone)
+            }
+        }
+        if a.direct is .Some(_) {
+            // A song that should be playing opens the page right after this.
+            a.player.rest()
+            if a.window.take() is .Some(w) {
+                let w = w
+                w.view.choose(a.cfg.service, true)
+                a.window = .Some(move w)
+            }
+            a.layout()
+            return
+        }
+    }
+    a.open_web(side)
+}
+
+pub fn App.open_web(mut a: App, side: Side) needs { std.Unsafe, All } {
+    a.player.asleep = false
+    let .Some(w) = a.window.take() else { return }
+    let said = w.view.open(a.cfg.service, a.cfg.built_in(), a.cfg.blocks())
+    a.window = .Some(move w)
+    // Acted on with the next pass, as if it had arrived as a message: whoever opens the page is not done yet.
+    if said is .Some(n) { a.told.push(n.clone()) }
+    a.layout()
+}
+
+/// Starts the engine over, which changes of service and ad blocking need.
+pub fn App.reopen_web(mut a: App, side: Side) needs { std.Unsafe, All } {
+    a.end_direct()
+    if a.cfg.built_in() && a.cfg.service == a.player.service { a.player.stopped() } else { a.player.clear(a.cfg.service) }
+    a.close_page()
+    a.start_page(side)
+}
+
+/// To whatever is playing.
+pub fn App.media_command(mut a: App, side: Side, c: nightrust.music.Command) needs { std.Unsafe, All } {
+    if std.sync.Mutex.with(side.media.state, { mut s => s.own }) { a.player.command(c) } else { let _ = std.sync.Channel.try_send(side.media.commands, c.clone()) }
+}
+
+/// Jumps in the song, whoever plays it.
+pub fn App.seek_to(mut a: App, side: Side, to: f32) needs { std.Unsafe, All } {
+    let now = nightrust.media.seconds()
+    let can = std.sync.Mutex.with(side.media.state, { mut s =>
+        // On show at once, before the player says so itself.
+        if s.seeks {
+            s.position = to
+            s.at = now
+        }
+        s.seeks
+    })
+    if can { a.media_command(side, .Seek { to: to }) }
+}
+
+/// A key over the full-screen scenes.
+pub fn App.shortcut(mut a: App, side: Side, key: u32) needs { std.Unsafe, All } {
+    let now = nightrust.media.seconds()
+    let (own, at, length) = std.sync.Mutex.with(side.media.state, { mut s =>
+        let run = if s.playing { (now - s.at).to_f32() } else { 0.0 }
+        let length: f32 = if s.track is .Some(t) { t.duration } else { 0.0 }
+        (s.own, s.position + run, length)
+    })
+    if key == LEFT { a.seek_to(side, std.f32.max(at - 5.0, 0.0)) }
+    if key == RIGHT && at + 5.0 < length { a.seek_to(side, at + 5.0) }
+    if !own { return }
+    if key == UP || key == DOWN {
+        a.player.set_volume(a.player.volume + if key == UP { 0.05 } else { -0.05 })
+        a.cfg.volume = a.player.volume
+        a.save()
+    }
+    // S, R and M
+    if key == 0x53 { a.player.set_shuffle(!a.player.shuffle) }
+    if key == 0x52 { a.player.next_repeat() }
+    if key == 0x4D { a.player.mute() }
+}
+
+pub fn App.end_direct(mut a: App) {
+    a.drop_direct()
+    a.player.end_direct()
+}
+
+pub fn App.ask(mut a: App, side: Side, what: nightrust.library.Ask) needs { std.Unsafe, All } {
+    if a.player.asleep {
+        // The page has to be open for that.
+        a.asking = .Some(what)
+        a.player.rouse = true
+        return
+    }
+    if what is .SignOut { nightrust.session.forget(a.session_file()) }
+    a.end_direct()
+    a.player.stopped()
+    if a.window.take() is .Some(w) {
+        let w = w
+        match what {
+            .SignIn => w.view.sign_in()
+            .SignOut => w.view.sign_out()
+            .CancelSignIn => w.view.load_page()
+        }
+        a.window = .Some(move w)
+    }
+    a.arrange()
+}
+
+/// After the page or its size changed.
+pub fn App.arrange(mut a: App) needs { std.Unsafe, All } {
+    if a.window is .None { return }
+    a.layout()
+    a.renew_library()
+    a.update_player()
+    if a.window is .Some(w) {
+        if w.view.signing_in() { w.view.focus() }
+    }
+}
+
+/// What the page has to say.
+pub fn App.web(mut a: App, side: Side, n: nightrust.view.Notice) needs { std.Unsafe, All } {
+    if n is .Ready | .Stopped | .Failed { .. } { std.sync.Atomic.store(side.media.still, false, .Relaxed) }
+    if a.window is .Some(w) {
+        if n is .Ready && (w.view.service != a.cfg.service || w.view.built_in != a.cfg.built_in()) {
+            // The service was changed while this one was starting.
+            a.reopen_web(side)
+            return
+        }
+    }
+    if a.window is .None { return }
+    if n is .Ready { a.update_player() }
+    a.renew_library()
+    match n {
+        .Message { text } => a.message(side, text)
+        .Session { cookie } => {
+            let same = false
+            if a.direct is .Some(d) { same = std.sync.Shared.with(d, { d => d.cookie == cookie }) }
+            if a.cfg.direct() && a.player.ready && a.player.signed_in && !same {
+                a.end_direct()
+                let zone = a.player.zone.clone()
+                nightrust.session.save(a.session_file(), nightrust.session.Session { cookie: cookie.clone(), zone: zone.clone() })
+                a.set_direct(side, cookie, zone)
+            }
+        }
+        .Still { on } => std.sync.Atomic.store(side.media.still, on, .Relaxed)
+        .SignedIn => {
+            if a.signing_in() {
+                a.load_page()
+                a.player.open(.Home)
+                a.arrange()
+            }
+        }
+        .Crashed => {
+            a.player.stopped()
+            a.load_page()
+            a.arrange()
+        }
+        .Ready => {
+            a.layout()
+            let .Some(w) = a.window.take() else { return }
+            w.view.set_visible(w.drawing)
+            let (main, shown) = (w.main, w.shown)
+            a.window = .Some(move w)
+            // WM_SETFOCUS, for the page that is there now.
+            if shown && nightrust.window.Win.front() == main { let _ = nightrust.window.Win.send(main, 7, 0, 0) }
+        }
+        // The switch shows what is really the case.
+        .NoBlocker => { a.cfg.block_ads = false }
+        .FullScreen { on } => a.desk.set_full(on)
+        .Stopped => a.page_stopped(side)
+        .Failed { why } => {
+            let text = "The music player could not start. It needs the Microsoft Edge WebView2 Runtime, a free download from Microsoft.\n\nLyrics still work for music playing in other apps.\n\n$why"
+            if a.window is .Some(w) { let _ = nightrust.start.Single.say(w.main, nightrust.web.wide(text), nightrust.web.wide("NightBlood"), 0x30) }
+        }
+    }
+}
+
+fn App.message(mut a: App, side: Side, text: str) needs { std.Unsafe, All } {
+    let was = a.player.ready
+    a.player.receive(text)
+    if a.player.heard {
+        a.player.heard = false
+        if a.window.take() is .Some(w) {
+            let w = w
+            w.view.heard()
+            a.window = .Some(move w)
+        }
+    }
+    if was || !a.player.ready { return }
+    // Asked for while the page was closed, unless it turns out to be done already.
+    let asked = a.asking.take()
+    if asked is .Some(what) {
+        if (what is .SignOut) == a.player.signed_in {
+            a.ask(side, what)
+            return
+        }
+    }
+    if !a.cfg.direct() { return }
+    if a.player.signed_in {
+        if a.window is .Some(w) { w.view.session() }
+    } else {
+        a.end_direct()
+        nightrust.session.forget(a.session_file())
+    }
+}
+
+fn App.page_stopped(mut a: App, side: Side) needs { std.Unsafe, All } {
+    // Closed on purpose.
+    if a.player.asleep { return }
+    a.close_page()
+    a.player.stopped()
+    a.desk.set_full(false)
+    // Once is bad luck; twice in a row is left until the window is opened again.
+    let now = nightrust.media.seconds()
+    let again = if a.web_stopped is .Some(t) { now - t > TWICE } else { true }
+    a.web_stopped = .Some(now)
+    if again { a.start_page(side) }
+}
+
+/// Keeps the hidden page, the media watcher and Windows in step with our own player.
+pub fn App.run_player(mut a: App, side: Side) needs { std.Unsafe, All } {
+    for n in std.mem.take(mut a.told) { a.web(side, n) }
+    let now = nightrust.media.seconds()
+    a.player.now = now
+    a.player.tick()
+    a.keep_modes()
+    a.pass_direct()
+    let page = a.cfg.built_in() && !a.signing_in()
+    if a.player.wakes() { a.open_web(side) }
+    else if page && a.cfg.service == .Spotify && !a.player.asleep && a.player.idle_for(a.rest) {
+        // Spotify's page takes most of the memory, also while it is silent.
+        a.player.sleep()
+        a.close_page()
+    }
+    // A sign-in on show must not be loaded away.
+    if a.cfg.built_in() && !a.player.asleep && !a.signing_in() {
+        let before = a.player.refresh
+        a.player.retry()
+        if a.player.refresh != before { a.renew_library() }
+    }
+    if a.player.refresh {
+        a.player.refresh = false
+        a.load_page()
+    }
+    let out = a.player.take_messages()
+    if a.window is .Some(w) { for m in out { w.view.send(m.text()) } }
+    let ours = a.cfg.built_in()
+    std.sync.Atomic.store(side.media.site, !ours, .Relaxed)
+    let song: Option<nightrust.music.Item> = if ours { a.player.song() } else { .None }
+    let own: Option<nightrust.media.Own> = .None
+    if ours && a.player.track() is .Some(track) {
+        let art = if song is .Some(s) { s.art.clone() } else { "" }
+        own = .Some(nightrust.media.Own { track: track.clone(), playing: a.player.playing, position: a.player.position(), at: now, art: art })
+    }
+    std.sync.Mutex.with(side.media.own, { mut o => o = own.clone() })
+    let .Some(k) = a.keys.take() else { return }
+    let told: Option<nightrust.keys.Playing> = if song is .Some(s) { .Some(nightrust.keys.Playing { title: s.title.clone(), artist: s.artist.clone(), art: s.art.clone() }) } else { .None }
+    k.tell(told, a.player.playing) ?? ()
+    k.tell_place(a.player.position(), a.player.length(), a.player.playing) ?? ()
+    a.keys = .Some(move k)
+}
+
+// Remembers shuffle, repeat and the sleep timer, though not at every step of a slider that is being dragged.
+fn App.keep_modes(mut a: App) needs { std.Unsafe, All } {
+    if a.window is .Some(w) { if w.library_ui.input.down { return } }
+    if a.player.shuffle == a.cfg.shuffle && a.player.repeat == a.cfg.repeat && a.player.minutes == a.cfg.sleep_minutes { return }
+    a.cfg.shuffle = a.player.shuffle
+    a.cfg.repeat = a.player.repeat
+    a.cfg.sleep_minutes = a.player.minutes
+    a.save()
+    a.renew_library()
+}
+
+// Requests that need no page go to `direct`, and its answers to the player.
+fn App.pass_direct(mut a: App) {
+    if a.direct is .None { return }
+    let asks = a.player.take_direct({ r => nightrust.direct.answers(r) })
+    let done: Vec<nightrust.direct.Done> = []
+    if a.direct is .Some(d) {
+        done = std.sync.Shared.with(d, { d =>
+            for r in asks { d.ask(r) }
+            d.done()
+        })
+    }
+    for x in done {
+        match x {
+            .Page { text } => a.player.answered(text)
+            .Failed { ask } => a.player.refused(ask)
+        }
+    }
+    if done.len() > 0 { a.renew_library() }
+}
+
+pub fn App.run_updates(mut a: App, side: Side) needs { std.Unsafe, All } {
+    let now = nightrust.media.seconds()
+    let due = if a.update_checked is .Some(t) { now - t > DAY } else { true }
+    if a.cfg.check_updates && due {
+        a.update_checked = .Some(now)
+        let _ = std.sync.Channel.try_send(side.chores, .Check)
+    }
+    // The setup is waiting to replace this program.
+    if side.update.now() is .Installing { a.quit = true }
+}
+
+pub fn App.draw_library(mut a: App, side: Side) needs { std.Unsafe, All } fails { nightrust.gpu.Broken } {
+    let new = a.thumbs.arrive(a.p, side.covers)
+    let hovered = false
+    if a.window is .Some(w) { hovered = a.over(w.library) }
+    let .Some(w) = a.window.take() else { return }
+    let drawn = try a.library_picture(side, mut w, hovered, new)
+    a.window = .Some(move w)
+    match drawn {
+        .Ok(what) => { if what is .Some(x) { a.ask(side, x) } }
+        .Err(e) => { fail e }
+    }
+}
+
+fn App.library_picture(mut a: App, side: Side, mut w: Window, hovered: bool, new: bool) -> Option<nightrust.library.Ask> needs { std.Unsafe, All } fails { nightrust.gpu.Broken } {
+    let .Some(s) = w.library_surface else { return .None }
+    let target = s.target
+    // One more frame once the pointer has left, so no highlight stays behind.
+    let left = !hovered && w.library_ui.input.x >= 0.0
+    let every = if w.library_dirty || left || w.library_ui.motion.busy { LIBRARY_MOUSE } else { LIBRARY_FRAME }
+    let now = nightrust.media.seconds()
+    if w.library_drawn is .Some(t) { if !new && now - t < every { return .None } }
+    w.library_dirty = false
+    w.library_drawn = .Some(now)
+    let input = w.library_ui.input
+    if !hovered && !input.down && !input.press { w.library_ui.input.x = -1.0 }
+    w.library_ui.motion.on = a.cfg.animations
+    w.library_ui.design = a.cfg.design
+    let own = a.player.track()
+    w.library_ui.sung = std.sync.Mutex.with(side.media.state, { mut m =>
+        match (m.song, m.track, own) {
+            (.Some(song), .Some(t), .Some(o)) if t.title == o.title && t.artist == o.artist => nightrust.library.sung(song.lines)
+            _ => []
+        }
+    })
+    let dt = (now - w.library_at).to_f32()
+    w.library_at = now
+    let size = nightrust.painter.size_of(target)
+    let signing = w.view.signing_in()
+    a.p.begin(target)
+    let ask = w.library_ui.draw(mut a.p, w.scale, size.w.to_f32() / w.scale, size.h.to_f32() / w.scale, dt, a.palette, mut a.player, mut a.thumbs, signing)
+    a.thumbs.order(side.covers)
+    if w.library_ui.input.press {
+        w.library_ui.input.press = false
+        // Show at once what the click did.
+        w.library_drawn = .None
+    }
+    a.p.end()?
+    if w.library_surface is .Some(s) { if !s.present(0) { fail refused() } }
+    ask
+}

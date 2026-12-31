@@ -1,0 +1,143 @@
+namespace nightrust.painter
+
+fn diff(a: u8, b: u8) -> u8 { if a > b { a - b } else { b - a } }
+
+test "a pane bends only its edge and inwards" {
+    let l = lens(120, 40, 20.0, 16.0)
+    let mid = pixel_at(120, 60, 20)
+    assert diff(l.map[mid + 2], 128) <= 1 && diff(l.map[mid + 1], 128) <= 3
+    assert l.map[pixel_at(120, 0, 20) + 2] > 200
+    assert l.map[pixel_at(120, 119, 20) + 2] < 55
+    assert l.map[pixel_at(120, 60, 0) + 1] > 200 && l.map[pixel_at(120, 60, 39) + 1] < 55
+    assert l.mask[pixel_at(120, 0, 0) + 3] == 0 && l.mask[mid + 3] == 255
+}
+
+test "glass blurs what is behind it" {
+    provide { std.Unsafe, nightrust.gpu.Gpu } {
+        let p = painter()?
+        let target = p.offscreen(200, 100)?
+        let black = nightrust.colour.black()
+        p.begin(target)
+        p.fill(rect(0.0, 0.0, 200.0, 100.0), 0.0, black, 1.0)
+        p.fill(rect(100.0, 0.0, 100.0, 100.0), 0.0, nightrust.colour.white(), 1.0)
+        p.light(point(0.0, 0.0), 200.0, 100.0, 1.0)
+        p.behind(rect(0.0, 10.0, 200.0, 90.0))
+        assert p.glass.at is .Some(_)
+        p.pane(rect(40.0, 20.0, 120.0, 60.0), 20.0, black, 0.0, 1.0)
+        p.end()?
+        let px = p.read(target)?
+        let soft = px[pixel_at(200, 98, 50)]
+        assert soft >= 60 && soft < 220
+        assert px[pixel_at(200, 98, 5)] == 0 && px[pixel_at(200, 102, 5)] == 255
+        assert px[pixel_at(200, 150, 50)] > 235 && px[pixel_at(200, 60, 50)] < 40
+        // The next frame starts without it.
+        p.begin(target)
+        assert p.glass.at is .None
+        p.end()?
+        nightrust.gpu.release(target)
+        p.close()
+    }
+}
+
+test "shapes, clips and layers land where they should" {
+    provide { std.Unsafe, nightrust.gpu.Gpu } {
+        let p = painter()?
+        let target = p.offscreen(100, 100)?
+        let white = nightrust.colour.white()
+        p.begin(target)
+        p.fill(rect(0.0, 0.0, 20.0, 20.0), 0.0, nightrust.colour.rgb(1.0, 0.0, 0.0), 1.0)
+        p.circle(50.0, 50.0, 10.0, white, 0.5)
+        p.line(point(0.0, 90.0), point(100.0, 90.0), 4.0, white, 1.0)
+        p.clip(rect(80.0, 0.0, 10.0, 10.0))
+        p.fill(rect(60.0, 0.0, 40.0, 40.0), 0.0, white, 1.0)
+        p.unclip()
+        p.fade(0.5)
+        p.fill(rect(0.0, 40.0, 10.0, 10.0), 0.0, white, 1.0)
+        p.unfade()
+        p.grow(100.0, 60.0, 2.0)
+        p.fill(rect(95.0, 60.0, 5.0, 5.0), 0.0, white, 1.0)
+        p.reset()
+        p.fill_gradient(rect(0.0, 60.0, 40.0, 10.0), point(0.0, 0.0), point(40.0, 0.0), [stop(0.0, white, 0.0), stop(1.0, white, 1.0)])
+        p.end()?
+        let px = p.read(target)?
+        // Blue, green, red, alpha.
+        assert px[pixel_at(100, 10, 10)] == 0 && px[pixel_at(100, 10, 10) + 2] == 255 && px[pixel_at(100, 10, 10) + 3] == 255
+        assert diff(px[pixel_at(100, 50, 50) + 3], 128) <= 1 && px[pixel_at(100, 65, 50) + 3] == 0
+        assert px[pixel_at(100, 50, 90) + 3] == 255 && px[pixel_at(100, 50, 95) + 3] == 0
+        assert px[pixel_at(100, 85, 5) + 3] == 255 && px[pixel_at(100, 75, 5) + 3] == 0 && px[pixel_at(100, 85, 15) + 3] == 0
+        assert diff(px[pixel_at(100, 5, 45) + 3], 128) <= 1
+        assert px[pixel_at(100, 91, 68) + 3] == 255 && px[pixel_at(100, 88, 68) + 3] == 0
+        assert px[pixel_at(100, 4, 65) + 3] < 40 && px[pixel_at(100, 36, 65) + 3] > 215
+        nightrust.gpu.release(target)
+        p.close()
+    }
+}
+
+test "text is measured, split and drawn" {
+    provide { std.Unsafe, nightrust.gpu.Gpu } {
+        let p = painter()?
+        let short = p.text_width("Night", "Segoe UI", 20.0, 400)
+        let long = p.text_width("NightNight", "Segoe UI", 20.0, 400)
+        assert short > 30.0 && short < 70.0 && std.f32.abs(long - 2.0 * short) < 2.0
+        let r = p.run("Ab 😀c")
+        assert r.glyphs.len() == 5 && r.glyphs[3].text == "😀" && r.glyphs[4].text == "c"
+        assert r.glyphs[0].x == 0.0 && r.glyphs[4].x > r.glyphs[3].x && r.w > r.glyphs[4].x
+        // Arabic letters hang together.
+        assert p.run("سلام").glyphs.len() == 1
+        assert p.run("").glyphs.len() == 0
+
+        let target = p.offscreen(300, 100)?
+        p.begin(target)
+        p.glyph("M", false, 10.0, 10.0, 48.0, 1.0, 0.0, nightrust.colour.white(), 1.0)
+        p.glyph("🌙", true, 110.0, 10.0, 48.0, 1.0, 0.0, nightrust.colour.white(), 1.0)
+        p.text("Night", "Segoe UI", 290.0, 10.0, 30.0, 700, .Right, nightrust.colour.white(), 1.0)
+        p.end()?
+        let px = p.read(target)?
+        assert count(px, 0, 100) > 200 && count(px, 100, 200) > 200 && count(px, 200, 290) > 200
+        assert count(px, 292, 300) == 0
+        nightrust.gpu.release(target)
+        p.close()
+    }
+}
+
+test "pictures, blur and edge light" {
+    provide { std.Unsafe, nightrust.gpu.Gpu } {
+        let p = painter()?
+        let raw: Vec<u8> = []
+        for i in 0..64 * 64 { for _n in 0..3 { raw.push(if i % 64 < 32 { 0 } else { 255 }) }
+            raw.push(255) }
+        let b = p.image(64, 64, raw)?
+        let back = p.read(b)?
+        assert back.len() == raw.len() && back[31 * 4] == 0 && back[32 * 4] == 255
+        let soft = p.blurred(b, 6.0)?
+        let s = p.read(soft)?
+        let mid = (32 * 64 + 31) * 4
+        assert s[mid] > 80 && s[mid] < 160 && s[mid + 3] == 255 && s[3] == 255
+        let target = p.offscreen(100, 100)?
+        p.begin(target)
+        p.draw_rounded(b, rect(0.0, 0.0, 50.0, 50.0), 20.0, 1.0)
+        p.transform(nightrust.gpu.Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, x: 0.0, y: 60.0 })
+        p.glow_edge(100.0, 4.0, 30.0, [stop(0.0, nightrust.colour.white(), 1.0), stop(1.0, nightrust.colour.white(), 1.0)])
+        p.reset()
+        p.end()?
+        let px = p.read(target)?
+        assert px[alpha_at(100, 0, 0)] == 0 && px[alpha_at(100, 25, 25)] == 255
+        assert px[alpha_at(100, 50, 61)] == 255 && px[alpha_at(100, 50, 70)] < 200 && px[alpha_at(100, 50, 70)] > px[alpha_at(100, 50, 80)]
+        for o in [b, soft, target] { nightrust.gpu.release(o) }
+        p.trim()
+        p.close()
+    }
+}
+
+/// Where a pixel starts in a picture `w` wide.
+fn pixel_at(w: u64, x: u64, y: u64) -> u64 { (y * w + x) * 4 }
+
+/// Where its alpha is.
+fn alpha_at(w: u64, x: u64, y: u64) -> u64 { pixel_at(w, x, y) + 3 }
+
+/// Solid pixels between two columns of a picture 300 by 100.
+fn count(px: [u8], from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for y in 0..100 { for x in from..to { if px[(y * 300 + x) * 4 + 3] > 100 { n += 1 } } }
+    n
+}

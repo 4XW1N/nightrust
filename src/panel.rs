@@ -29,6 +29,8 @@ pub enum Action {
     Autostart(bool),
     CheckUpdate,
     InstallUpdate,
+    /// The version written in Blood was chosen.
+    Blood,
 }
 
 #[derive(Default)]
@@ -66,6 +68,8 @@ pub struct Panel {
     shift: Shift,
     /// Height of everything, measured by the previous frame.
     full: f32,
+    /// Why the version written in Blood can't be chosen, if it can't.
+    pub no_blood: Option<&'static str>,
 }
 
 /// The colours in use, gliding over when another design is chosen.
@@ -466,9 +470,9 @@ impl Panel {
 
         // ---- a new version ----
         let news = match &info.update {
-            update::State::Available(r) => Some(format!("NightRust {} is ready", r.version)),
+            update::State::Available(r) => Some(format!("Nightline {} is ready", r.version)),
             update::State::Downloading(k) => Some(format!("Downloading the update… {:.0}%", k * 100.0)),
-            update::State::Installing => Some("Installing, NightRust will reopen…".into()),
+            update::State::Installing => Some("Installing, Nightline will reopen…".into()),
             _ => None,
         };
         if let Some(news) = news {
@@ -750,6 +754,19 @@ impl Panel {
         }
         y += 4.0 * 28.0 + 12.0;
 
+        // ---- edition ----
+        ui.heading("Edition", y);
+        y += 24.0;
+        // The program that runs is the choice shown.
+        if ui.choices("built with", &["NightRust", "NightBlood"], 0, x, y, w) == Some(1) && self.no_blood.is_none() {
+            out.push(Action::Blood);
+        }
+        y += 56.0;
+        if let Some(why) = self.no_blood {
+            ui.text(why, x, y - 12.0, 12.0, 400, Align::Left, look.muted);
+            y += 16.0;
+        }
+
         // ---- version ----
         changed |= ui.toggle(x, y, w, "Look for updates every day", &mut cfg.check_updates);
         y += 40.0;
@@ -878,6 +895,34 @@ mod tests {
             }
             assert_eq!(cfg.design, design);
         }
+    }
+
+    #[test]
+    fn blood_is_chosen_above_the_updates() {
+        let mut p = crate::painter::Painter::new().unwrap();
+        let target = p.offscreen(W as u32, 1900).unwrap();
+        let song = Song::demo();
+        let mut press = |x: f32, no_blood: Option<&'static str>| {
+            let info =
+                Info { title: "", artist: "", status: Status::Idle, song: &song, t: 6.0, displays: 1, autostart: false, update: update::State::Unknown };
+            let mut cfg = Config::default();
+            let mut ui = Panel { no_blood, ..Default::default() };
+            let mut out = Vec::new();
+            for press in [false, true] {
+                // The first picture tells how long the settings are. The updates below are 92 high, and a reason 16.
+                let above = 92.0 + 40.0 + if no_blood.is_some() { 16.0 } else { 0.0 };
+                (ui.input.x, ui.input.y, ui.input.press) = (x, ui.full - above, press);
+                p.begin(&target);
+                let pal = cfg.palette();
+                out = ui.draw(&mut p, 1.0, 1900.0, &mut cfg, pal, &info);
+                p.end().unwrap();
+            }
+            out
+        };
+        assert!(press(W - 60.0, None) == [Action::Blood]);
+        // Rust already runs.
+        assert!(press(60.0, None).is_empty());
+        assert!(press(W - 60.0, Some("Not here")).is_empty());
     }
 
     #[test]

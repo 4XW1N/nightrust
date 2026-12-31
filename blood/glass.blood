@@ -1,0 +1,243 @@
+// Liquid glass: what lies behind a pane is blurred and bent at its edge, and a light that follows
+// the pointer runs along the rim. Without a snapshot of the scene a pane is only tinted.
+namespace nightrust.painter
+
+// Blur (std. dev.) and how far in from the edge a pane bends, both in logical pixels.
+const SOFT: f32 = 9.0
+const DEPTH: f32 = 16.0
+// How far the edge reaches for what it shows, relative to the depth.
+const REACH: f32 = 1.6
+
+@derive(Eq, Hash)
+struct PaneKey { w: u32, h: u32, radius: u32 }
+// The effects of one pane. Each holds on to the one before it.
+@derive(Copy)
+struct Pane { shift: u64, fade: u64 }
+@derive(Copy)
+struct Behind { scene: u64, soft: u64, blur: u64, size: nightrust.gpu.Size, format: nightrust.gpu.Format, sigma: f32 }
+
+struct Glass {
+    behind: Option<Behind>
+    // Where the snapshot lies on the target, once there is one for this frame.
+    at: Option<Point>
+    panes: Map<PaneKey, Pane>
+    // Where the light is, -1..1 each way, and device pixels per logical pixel.
+    lamp: Point
+    k: f32
+}
+fn no_glass() -> Glass { Glass { behind: .None, at: .None, panes: Map.new(), lamp: point(0.0, 0.0), k: 1.0 } }
+
+fn Painter.clear_panes(mut p: Painter) needs { nightrust.gpu.Gpu } {
+    for e in p.glass.panes.values() {
+        nightrust.gpu.release(e.fade)
+        nightrust.gpu.release(e.shift)
+    }
+    p.glass.panes.clear()
+}
+fn Painter.clear_glass(mut p: Painter) needs { nightrust.gpu.Gpu } {
+    // The panes still point at the old picture.
+    p.clear_panes()
+    if p.glass.behind is .Some(b) { drop_all([b.blur, b.soft, b.scene]) }
+    p.glass.behind = .None
+    p.glass.at = .None
+}
+
+struct Lens { map: Vec<u8>, mask: Vec<u8> }
+
+fn bent(n: f32, p: f32, bend: f32) -> u8 {
+    std.f32.round((0.5 - 0.5 * n * std.f32.signum(p) * bend) * 255.0).to_u8()
+}
+
+// How a pane bends what is behind it (red: x, green: y, one half: not at all), and its shape in alpha.
+fn lens(w: u32, h: u32, radius: f32, depth: f32) -> Lens {
+    let bx = w.to_f32() / 2.0
+    let by = h.to_f32() / 2.0
+    let radius = std.f32.min(std.f32.min(radius, bx), by)
+    let depth = std.f32.max(std.f32.min(depth, std.f32.min(bx, by)), 1.0)
+    let map: Vec<u8> = []
+    let mask: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            let px = x.to_f32() + 0.5 - bx
+            let py = y.to_f32() + 0.5 - by
+            let qx = std.f32.abs(px) - bx + radius
+            let qy = std.f32.abs(py) - by + radius
+            let far = std.f32.hypot(std.f32.max(qx, 0.0), std.f32.max(qy, 0.0)) + std.f32.min(std.f32.max(qx, qy), 0.0) - radius
+            let nx: f32 = 0.0
+            let ny: f32 = 1.0
+            if qx > 0.0 && qy > 0.0 {
+                let l = std.f32.max(std.f32.hypot(qx, qy), 0.001)
+                nx = qx / l
+                ny = qy / l
+            } else if qx > qy {
+                nx = 1.0
+                ny = 0.0
+            }
+            let e = std.f32.clamp(1.0 + far / depth, 0.0, 1.0)
+            let bend = 1.0 - std.f32.sqrt(std.f32.max(1.0 - e * e, 0.0))
+            map.push(0)
+            map.push(bent(ny, py, bend))
+            map.push(bent(nx, px, bend))
+            map.push(255)
+            let inside = (std.f32.clamp(0.5 - far, 0.0, 1.0) * 255.0).to_u8()
+            for _i in 0..4 { mask.push(inside) }
+        }
+    }
+    Lens { map: map, mask: mask }
+}
+
+// Puts the light at a place on a surface of this size, all in device pixels.
+pub fn Painter.light(mut p: Painter, at: Point, w: f32, h: f32, k: f32) {
+    p.glass.lamp = point(lamp(at.x, w), lamp(at.y, h))
+    p.glass.k = k
+}
+fn lamp(at: f32, size: f32) -> f32 { std.f32.clamp(at / std.f32.max(size, 1.0) * 2.0 - 1.0, -1.0, 1.0) }
+
+// Keeps what has been drawn in `area` so far, for the panes that follow. Not while clipping.
+pub fn Painter.behind(mut p: Painter, area: nightrust.gpu.Rect) needs { nightrust.gpu.Gpu } {
+    p.glass.at = try { .Some(p.snapshot(area)?) } catch { nightrust.gpu.Broken { .. } => .None }
+}
+
+fn Painter.snapshot(mut p: Painter, area: nightrust.gpu.Rect) -> Point needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let full = nightrust.gpu.Size { w: 0, h: 0 }
+    nightrust.gpu.Gpu.size(nightrust.gpu.at(p.dc, 54), p.dc, mut full)
+    let left = std.f32.max(area.left, 0.0).to_u32()
+    let top = std.f32.max(area.top, 0.0).to_u32()
+    let right = std.num.min(std.f32.ceil(std.f32.max(area.right, 0.0)).to_u32(), full.w)
+    let bottom = std.num.min(std.f32.ceil(std.f32.max(area.bottom, 0.0)).to_u32(), full.h)
+    if right <= left || bottom <= top { fail nightrust.gpu.Broken { code: -1 } }
+    let b = p.behind_of(nightrust.gpu.Size { w: right - left, h: bottom - top })?
+    let from: Vec<u32> = [left, top, right, bottom]
+    nightrust.gpu.ok(nightrust.gpu.Gpu.copy_area(nightrust.gpu.at(b.scene, 9), b.scene, 0, p.dc, from))?
+    start(p.aux, b.soft)
+    draw_effect(p.aux, b.blur)
+    finish(p.aux)?
+    point(left.to_f32(), top.to_f32())
+}
+
+// The pictures for a snapshot of this size, made anew when something about it changed.
+fn Painter.behind_of(mut p: Painter, size: nightrust.gpu.Size) -> Behind needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let format = nightrust.gpu.Format { format: 0, alpha: 0 }
+    nightrust.gpu.Gpu.format(nightrust.gpu.at(p.dc, 50), p.dc, mut format)
+    let sigma = SOFT * p.glass.k
+    if p.glass.behind is .Some(b) {
+        if b.size == size && b.format == format && b.sigma == sigma { return b }
+    }
+    p.clear_glass()
+    let scene: u64 = 0
+    let as_drawn = props(format.alpha, 0)
+    as_drawn.format = format.format
+    nightrust.gpu.ok(nightrust.gpu.Gpu.bitmap(nightrust.gpu.at(p.dc, 57), p.dc, pair(size.w, size.h), .None, 0, as_drawn, mut scene))?
+    let blur = effect(p.aux, BLUR, scene)?
+    set_floats(blur, 0, [sigma])?
+    set_number(blur, 2, 1)?
+    let soft = p.offscreen(size.w, size.h)?
+    let b = Behind { scene: scene, soft: soft, blur: blur, size: size, format: format, sigma: sigma }
+    p.glass.behind = .Some(b)
+    b
+}
+
+fn Painter.make_pane(p: Painter, soft: u64, w: u32, h: u32, radius: f32) -> Pane needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let depth = std.f32.max(std.f32.min(DEPTH * p.glass.k, std.num.min(w, h).to_f32() / 2.0), 1.0)
+    let l = lens(w, h, radius, depth)
+    let map = p.image(w, h, l.map)?
+    defer nightrust.gpu.release(map)
+    let mask = p.image(w, h, l.mask)?
+    defer nightrust.gpu.release(mask)
+    // Moves the picture under the pane, bends it, cuts it to shape and fades it.
+    let shift = effect(p.dc, "6aa97485-6354-4cfc-908c-e4a74f62c96c", soft)?
+    set_number(shift, 1, 1)?
+    let bend = p.after(shift, "edc48364-0417-4111-9450-43845fa9f890")?
+    defer nightrust.gpu.release(bend)
+    set_input(bend, 1, map)
+    set_floats(bend, 0, [2.0 * REACH * depth])?
+    set_number(bend, 1, 0)?
+    set_number(bend, 2, 1)?
+    let cut = p.after(bend, "c80ecff0-3fd5-4f05-8328-c5d1724b4f0a")?
+    defer nightrust.gpu.release(cut)
+    set_input(cut, 1, mask)
+    let fade = p.after(cut, "811d79a4-de28-4454-8094-c64685f8bd4c")?
+    Pane { shift: shift, fade: fade }
+}
+fn Painter.after(p: Painter, fx: u64, id: str) -> u64 needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let o = output(fx)
+    defer nightrust.gpu.release(o)
+    effect(p.dc, id, o)?
+}
+
+// Draws the bent picture. False when there is none.
+fn Painter.refract(mut p: Painter, r: nightrust.gpu.Rect, radius: f32, a: f32) -> bool needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let .Some(at) = p.glass.at else { return false }
+    let .Some(b) = p.glass.behind else { return false }
+    let w = std.f32.max(std.f32.round(r.right - r.left), 2.0).to_u32()
+    let h = std.f32.max(std.f32.round(r.bottom - r.top), 2.0).to_u32()
+    let id = PaneKey { w: w, h: h, radius: std.f32.round(radius).to_u32() }
+    if !p.glass.panes.contains(id) {
+        let made = p.make_pane(b.soft, w, h, radius)?
+        // Panes that stretch or a window being resized leave many sizes behind.
+        if p.glass.panes.len() > 40 { p.clear_panes() }
+        p.glass.panes.insert(id.clone(), made)
+    }
+    let .Some(pane) = p.glass.panes.get_cloned(id) else { return false }
+    set_floats(pane.shift, 2, [1.0, 0.0, 0.0, 1.0, at.x - r.left, at.y - r.top])?
+    set_floats(pane.fade, 0, [std.f32.clamp(a, 0.0, 1.0)])?
+    let o = output(pane.fade)
+    let to: Vec<f32> = [r.left, r.top]
+    let area: Vec<f32> = [0.0, 0.0, w.to_f32(), h.to_f32()]
+    nightrust.gpu.Gpu.image(nightrust.gpu.at(p.dc, 83), p.dc, o, .Some(to), .Some(area), 1, 0)
+    nightrust.gpu.release(o)
+    true
+}
+
+// A pane of glass, with `strength` (0..1) of its tint over what is behind it.
+pub fn Painter.pane(mut p: Painter, r: nightrust.gpu.Rect, radius: f32, tint: nightrust.colour.Rgb, strength: f32, a: f32) needs { nightrust.gpu.Gpu } {
+    if a <= 0.003 { return }
+    let seen = try { p.refract(r, radius, a)? } catch { nightrust.gpu.Broken { .. } => false }
+    // Nothing to look through: a little more colour keeps the text on it readable.
+    let strength = if seen { strength } else { std.f32.max(strength, 0.8) }
+    p.fill(r, radius, tint, strength * a)
+    p.shine(r, radius, 0.05, a)
+    p.rim(r, radius, 0.0, a)
+}
+
+// A small drop of clear glass, for knobs.
+pub fn Painter.bead(mut p: Painter, r: nightrust.gpu.Rect, a: f32) needs { nightrust.gpu.Gpu } {
+    if a <= 0.003 { return }
+    let radius = std.f32.min(r.bottom - r.top, r.right - r.left) / 2.0
+    let x = (r.left + r.right) / 2.0
+    let w = nightrust.colour.white()
+    p.round_gradient(r, radius, point(x, r.top), point(x, r.bottom), [stop(0.0, w, 0.42 * a), stop(0.4, w, 0.10 * a), stop(0.7, w, 0.08 * a), stop(1.0, w, 0.30 * a)])
+    p.shine(r, radius, 0.16, a)
+    p.rim(r, radius, 0.25, a)
+}
+
+// A soft band of light across the pane, where the lamp is.
+fn Painter.shine(p: Painter, r: nightrust.gpu.Rect, radius: f32, strength: f32, a: f32) needs { nightrust.gpu.Gpu } {
+    let w = r.right - r.left
+    let at = r.left + w * (0.5 + 0.5 * p.glass.lamp.x)
+    let far = std.f32.max(w * 0.35, 1.0)
+    let c = nightrust.colour.white()
+    p.round_gradient(r, radius, point(at - far, r.top), point(at + far, r.top + (r.bottom - r.top) * 0.3), [stop(0.0, c, 0.0), stop(0.5, c, strength * a), stop(1.0, c, 0.0)])
+}
+
+// The edge catches the light on the side of the lamp, and a little on the far side.
+fn Painter.rim(p: Painter, r: nightrust.gpu.Rect, radius: f32, more: f32, a: f32) needs { nightrust.gpu.Gpu } {
+    let turn = (-120.0 + 110.0 * std.f32.max(p.glass.lamp.x, -0.5) + 50.0 * p.glass.lamp.y) * 0.017453292
+    let sin = std.f32.sin(turn)
+    let cos = std.f32.cos(turn)
+    let w = r.right - r.left
+    let h = r.bottom - r.top
+    let cx = r.left + w / 2.0
+    let cy = r.top + h / 2.0
+    let long = (std.f32.abs(cos) * w + std.f32.abs(sin) * h) / 2.0
+    let c = nightrust.colour.white()
+    let g = p.gradient(point(cx - cos * long, cy - sin * long), point(cx + cos * long, cy + sin * long), [
+        stop(0.0, c, (0.30 + more) * a), stop(0.35, c, (0.10 + more * 0.6) * a)
+        stop(0.65, c, (0.12 + more * 0.6) * a), stop(1.0, c, (0.62 + more) * a)
+    ])
+    if g == 0 { return }
+    let k = p.glass.k
+    let inner = nightrust.gpu.Rect { left: r.left + k / 2.0, top: r.top + k / 2.0, right: r.right - k / 2.0, bottom: r.bottom - k / 2.0 }
+    nightrust.gpu.Gpu.draw_round(nightrust.gpu.at(p.dc, 18), p.dc, round(inner, std.f32.max(radius - k / 2.0, 0.0)), g, k, 0)
+    nightrust.gpu.release(g)
+}

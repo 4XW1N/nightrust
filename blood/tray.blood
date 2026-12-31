@@ -1,0 +1,113 @@
+// The icon beside the clock with its menu, and the keys that work everywhere.
+namespace nightrust.tray
+
+pub extern service Shell {
+    fn notify(what: u32, @ptr data: [u32]) -> i32 = "Shell_NotifyIconW"
+    fn menu() -> u64 = "CreatePopupMenu"
+    fn append(menu: u64, flags: u32, id: u64, @ptr text: [u16]) -> i32 = "AppendMenuW"
+    fn track(menu: u64, flags: u32, x: i32, y: i32, none: i32, w: u64, r: u64) -> i32 = "TrackPopupMenu"
+    fn drop_menu(menu: u64) -> i32 = "DestroyMenu"
+    fn items(menu: u64) -> i32 = "GetMenuItemCount"
+    fn state(menu: u64, id: u32, how: u32) -> u32 = "GetMenuState"
+    fn hotkey(w: u64, id: i32, mods: u32, key: u32) -> i32 = "RegisterHotKey"
+    fn no_hotkey(w: u64, id: i32) -> i32 = "UnregisterHotKey"
+}
+
+pub const LYRICS: u64 = 1
+pub const NIGHT: u64 = 2
+pub const PLAYER: u64 = 3
+pub const STYLE: u64 = 4
+pub const OPEN: u64 = 10
+pub const GLOW: u64 = 11
+pub const QUIT: u64 = 12
+/// The first style; the others follow.
+pub const STYLES: u64 = 100
+
+// NOTIFYICONDATAW.
+fn icon_data(window: u64, icon: u64) -> Vec<u32> {
+    let d: Vec<u32> = []
+    for _ in 0..244 { d.push(0) }
+    d[0] = 976
+    d[2] = (window & 0xffff_ffff).to_u32()
+    d[3] = (window >> 32).to_u32()
+    d[4] = 1
+    // It has a message, an icon and a hint.
+    d[5] = 7
+    d[6] = nightrust.window.TRAY
+    d[8] = (icon & 0xffff_ffff).to_u32()
+    d[9] = (icon >> 32).to_u32()
+    let tip = nightrust.web.wide("NightBlood")
+    for i in 0..tip.len() { d[10 + i / 2] = d[10 + i / 2] | (tip[i].to_u32() << (i % 2 * 16).to_u32()) }
+    d
+}
+
+pub fn add(window: u64, icon: u64) -> bool needs { Shell } { Shell.notify(0, icon_data(window, icon)) != 0 }
+pub fn remove(window: u64) needs { Shell } { let _ = Shell.notify(2, icon_data(window, 0)) }
+
+/// Another program may own a combination; the tray menu still works.
+pub fn hotkeys(window: u64) needs { Shell } {
+    // Ctrl, Alt, and once per press.
+    for (id, key) in [(LYRICS, 0x4Cu32), (NIGHT, 0x4Eu32), (PLAYER, 0x50u32), (STYLE, 0x53u32)] {
+        let _ = Shell.hotkey(window, id.to_i32(), 0x4003, key)
+    }
+}
+
+@derive(Eq, Show)
+struct Item { text: str, id: u64 = 0, on: bool = false }
+
+fn styles(cfg: nightrust.config.Config) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let i: u64 = 0
+    for s in nightrust.config.Style.all() {
+        out.push(Item { text: s.name(), id: STYLES + i, on: s == cfg.style })
+        i += 1
+    }
+    out
+}
+
+// An empty text is a line. The styles go before the last line.
+fn items(cfg: nightrust.config.Config) -> Vec<Item> {
+    [
+        Item { text: "Open NightBlood", id: OPEN }
+        Item { text: "" }
+        Item { text: "Night screen\tCtrl+Alt+N", id: NIGHT }
+        Item { text: "Full-screen player\tCtrl+Alt+P", id: PLAYER }
+        Item { text: "" }
+        Item { text: "Lyrics on desktop\tCtrl+Alt+L", id: LYRICS, on: cfg.show_lyrics }
+        Item { text: "Edge glow", id: GLOW, on: cfg.show_glow }
+        Item { text: "Style" }
+        Item { text: "" }
+        Item { text: "Quit", id: QUIT }
+    ]
+}
+
+// 0 when Windows refuses. The menu for the styles goes with it.
+fn build(cfg: nightrust.config.Config) -> u64 needs { Shell } {
+    let menu = Shell.menu()
+    if menu == 0 { return 0 }
+    let sub = Shell.menu()
+    if sub == 0 {
+        let _ = Shell.drop_menu(menu)
+        return 0
+    }
+    for s in styles(cfg) { let _ = Shell.append(sub, if s.on { 8 } else { 0 }, s.id, nightrust.web.wide(s.text)) }
+    for i in items(cfg) {
+        let _ = if i.text.is_empty() { Shell.append(menu, 0x800, 0, nightrust.web.wide("")) }
+        else if i.id == 0 { Shell.append(menu, 0x10, sub, nightrust.web.wide(i.text)) }
+        else { Shell.append(menu, if i.on { 8 } else { 0 }, i.id, nightrust.web.wide(i.text)) }
+    }
+    menu
+}
+
+/// Shows the menu at the mouse until something is chosen. 0 for nothing.
+pub fn choose(window: u64, cfg: nightrust.config.Config) -> u64 needs { Shell, nightrust.window.Win } {
+    let menu = build(cfg)
+    if menu == 0 { return 0 }
+    let at = nightrust.window.Point {}
+    let _ = nightrust.window.Win.mouse(mut at)
+    // Without focus the menu would not close when clicking elsewhere.
+    let _ = nightrust.window.Win.to_front(window)
+    let id = Shell.track(menu, 0x180, at.x, at.y, 0, window, 0)
+    let _ = Shell.drop_menu(menu)
+    if id > 0 { id.to_u64() } else { 0 }
+}

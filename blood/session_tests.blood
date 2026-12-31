@@ -1,0 +1,35 @@
+namespace nightrust.session
+
+test "a sign-in is kept encrypted" {
+    provide { std.Unsafe, Crypt, std.sys.MemFs } {
+        let path = "/session"
+        assert load(path) == .None
+        let s = Session { cookie: "made-up-cookie", zone: "Europe/Paris" }
+        save(path, s)
+        let raw: Vec<u8> = std.sys.Fs.read(path)?
+        assert raw.len() > 40
+        assert !raw.clone().into_str_lossy().contains("made-up")
+        assert load(path) == .Some(s)
+        std.sys.Fs.write_atomic(path, "damaged")?
+        assert load(path) == .None
+    }
+}
+
+test "a sign-in is forgotten" {
+    provide { std.Unsafe, Crypt, std.sys.MemFs } {
+        let path = "/new/folder/session"
+        // Nothing there yet does no harm.
+        forget(path)
+        save(path, Session { cookie: "made-up-cookie" })
+        assert load(path) is .Some(_)
+        forget(path)
+        assert load(path) == .None
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "the sign-in stays on this PC" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("LOCALAPPDATA", "C:\\local"), ("APPDATA", "C:\\roaming")])?) } {
+        assert std.text.replace(place(), "\\", "/") == "C:/local/nightrust/spotify-session"
+    }
+}

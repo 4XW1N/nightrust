@@ -1,0 +1,796 @@
+namespace nightrust.music
+
+fn yt() -> Player { player(.YouTubeMusic, 1.0, 7, 100.0) }
+fn spotify() -> Player { player(.Spotify, 1.0, 7, 100.0) }
+
+fn song(id: str) -> Item {
+    Item { id: id.clone(), title: "Song $id", artist: "Someone", duration: 200.0 }
+}
+
+fn signed(mut p: Player, on: bool) { p.receive("{\"type\":\"ready\",\"signed_in\":$on}") }
+
+fn ready() -> Player {
+    let p = yt()
+    signed(mut p, false)
+    let _ = p.take_messages()
+    p
+}
+
+fn ready_spotify() -> Player {
+    let p = spotify()
+    signed(mut p, true)
+    p
+}
+
+fn say(mut p: Player, state: i64, id: str, at: f32) {
+    p.receive("{\"type\":\"state\",\"state\":$state,\"id\":\"$id\",\"at\":${std.json.encode(at)},\"length\":180.0}")
+}
+
+fn error(mut p: Player, code: i64, id: str) {
+    p.receive("{\"type\":\"error\",\"code\":$code,\"id\":\"$id\"}")
+}
+
+fn offline(mut p: Player) { p.receive("{\"type\":\"offline\"}") }
+
+// A page with one shelf of the songs named by single letters.
+fn page_text(n: u32, letters: str) -> str {
+    let items = ""
+    for i in 0..letters.len() {
+        if i > 0 { items = "$items," }
+        items = "$items{\"id\":\"${letters[i..i + 1]}\"}"
+    }
+    "{\"type\":\"page\",\"n\":$n,\"page\":{\"shelves\":[{\"items\":[$items]}]}}"
+}
+
+fn empty_page(n: u32) -> str { "{\"type\":\"page\",\"n\":$n,\"page\":{\"shelves\":[]}}" }
+
+fn loads_of(asks: Vec<Ask>) -> str {
+    let out = ""
+    for a in asks {
+        if a is .Load { id, .. } { out = "$out$id;" }
+    }
+    out
+}
+
+fn loaded(mut p: Player) -> str { loads_of(p.take_messages()) }
+
+fn ids(p: Player) -> str {
+    let out = ""
+    for i in p.queue { out = "$out${i.id}" }
+    out
+}
+
+fn list(letters: str) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for i in 0..letters.len() {
+        let one = letters[i..i + 1].clone()
+        out.push(song(one))
+    }
+    out
+}
+
+fn numbered(n: u64) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for i in 0..n { out.push(song("$i")) }
+    out
+}
+
+fn sorted(s: str) -> str {
+    let all: Vec<str> = []
+    for i in 0..s.len() { all.push(s[i..i + 1].clone()) }
+    all.sort_by_key(|x| x.clone())
+    let out = ""
+    for x in all { out = "$out$x" }
+    out
+}
+
+fn asks_for(a: Ask, name: str) -> bool { if a is .Get { what, .. } { what == name } else { false } }
+fn argument(a: Ask) -> str { if a is .Get { arg, .. } { arg.clone() } else { "" } }
+fn for_page(a: Ask) -> bool { if a is .Get { page, .. } { page } else { false } }
+
+fn any_get(asks: Vec<Ask>) -> bool {
+    for a in asks { if a.is_get() { return true } }
+    false
+}
+fn any_named(asks: Vec<Ask>, name: str) -> bool {
+    for a in asks { if asks_for(a, name) { return true } }
+    false
+}
+fn any_pause(asks: Vec<Ask>) -> bool {
+    for a in asks { if a is .Pause { return true } }
+    false
+}
+fn any_play(asks: Vec<Ask>) -> bool {
+    for a in asks { if a is .Play { return true } }
+    false
+}
+fn number_named(asks: Vec<Ask>, name: str) -> u32 {
+    for a in asks { if asks_for(a, name) { return a.number() } }
+    0
+}
+
+fn radio_n(p: Player) -> u32 { if p.radio is .Some(r) { r.n } else { 0 } }
+fn top_n(p: Player) -> u32 { p.pages[p.top()].n }
+fn done(p: Player) -> bool { p.pages[p.top()].load is .Done }
+fn failed(p: Player) -> bool { p.pages[p.top()].load is .Failed { .. } }
+fn now_id(p: Player) -> str { if p.song() is .Some(s) { s.id.clone() } else { "" } }
+fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.5 }
+fn abc() -> str { "abcdefghijklmnopqrstuvwxyz" }
+
+// The only direct request, which has to be there.
+fn one(asks: Vec<Ask>) -> Ask {
+    assert asks.len() == 1
+    asks[0].clone()
+}
+
+test "starts and changes over as the chosen service" {
+    let m = player(.Spotify, 0.4, 7, 100.0)
+    assert m.service == .Spotify && m.volume == 0.4
+    m.clear(.YouTubeMusic)
+    assert m.service == .YouTubeMusic && m.volume == 0.4
+}
+
+test "added songs play next in order and before the radio" {
+    let m = yt()
+    m.play_song(song("a"))
+    m.add(song("b"))
+    m.add(song("c"))
+    m.receive(page_text(radio_n(m), "adb"))
+    assert ids(m) == "abcd"
+    m.command(.Next)
+    m.add(song("e"))
+    assert ids(m) == "abced"
+    assert m.at == 1
+    assert m.note.contains("queue") && m.settle()
+}
+
+test "shuffle mixes what is to come and can be undone" {
+    let p = ready()
+    p.play_list(list(abc()), 3)
+    p.add(song("1"))
+    p.add(song("2"))
+    p.set_shuffle(true)
+    let all = ids(p)
+    assert all.starts_with("abcd12") && p.at == 3
+    assert all[6..] != abc()[4..]
+    assert sorted(all[6..]) == abc()[4..]
+    assert loaded(mut p) == "d;"
+    p.set_shuffle(false)
+    assert ids(p) == "abcd12${abc()[4..]}"
+    assert p.at == 3
+    // A list played with it on starts with the song pressed, and all others follow.
+    p.set_shuffle(true)
+    p.play_list(list(abc()), 5)
+    let mixed = ids(p)
+    assert p.at == 0 && mixed.starts_with("f")
+    assert sorted(mixed) == abc()
+    assert mixed[1..] != sorted(mixed[1..])
+    p.command(.Next)
+    let now = now_id(p)
+    p.add_next(song("1"))
+    p.set_shuffle(false)
+    assert now_id(p) == now
+    assert ids(p) == abc().replace(now, "${now}1")
+    // Nothing to shuffle is no trouble.
+    let q = yt()
+    q.set_shuffle(true)
+    q.set_shuffle(false)
+    q.play_all([])
+    assert q.song() is .None
+}
+
+test "a shuffled list starts anywhere" {
+    let p = ready()
+    p.play_all(list(abc()))
+    assert ids(p) == abc()
+    p.set_shuffle(true)
+    let firsts: Vec<str> = []
+    for _ in 0..40 {
+        p.play_all(list(abc()))
+        let f = now_id(p)
+        if !firsts.contains(f) { firsts.push(f.clone()) }
+    }
+    assert firsts.len() > 5
+}
+
+test "a shuffled radio keeps its first song" {
+    let p = ready()
+    p.set_shuffle(true)
+    p.play_song(song("0"))
+    p.add(song("1"))
+    p.receive(page_text(radio_n(p), abc()))
+    let all = ids(p)
+    assert all.starts_with("01")
+    assert all[2..] != abc()
+    assert sorted(all[2..]) == abc()
+    p.set_shuffle(false)
+    assert ids(p) == "01${abc()}"
+}
+
+test "repeat starts the queue or the song over" {
+    let p = ready()
+    p.play_list(list("ab"), 1)
+    assert loaded(mut p) == "b;"
+    p.next_repeat()
+    say(mut p, 1, "b", 1.0)
+    say(mut p, 0, "b", 180.0)
+    assert loaded(mut p) == "a;"
+    assert p.at == 0
+    p.next_repeat()
+    assert p.repeat == .One
+    for _ in 0..3 {
+        say(mut p, 1, "a", 1.0)
+        say(mut p, 0, "a", 180.0)
+        assert loaded(mut p) == "a;"
+        assert p.at == 0 && p.position() < 1.0
+    }
+    // The button still moves on, and at the end of the queue the music stops.
+    p.command(.Next)
+    assert loaded(mut p) == "b;"
+    p.command(.Next)
+    assert !p.wants && p.at == 1
+    p.next_repeat()
+    assert p.repeat == .Off
+}
+
+test "repeat gives up when nothing plays" {
+    let p = ready()
+    p.repeat = .All
+    p.play_list(list("a"), 0)
+    for _ in 0..10 {
+        let _ = p.take_messages()
+        error(mut p, 150, "a")
+    }
+    assert !p.wants
+    assert loaded(mut p) == ""
+}
+
+test "songs play next and leave the queue" {
+    let p = ready()
+    p.play_list(list("abcd"), 1)
+    p.add(song("1"))
+    p.add_next(song("2"))
+    p.add(song("3"))
+    assert ids(p) == "ab213cd"
+    assert p.at == 1
+    p.remove(1)
+    p.remove(99)
+    assert p.queue.len() == 7
+    p.remove(3)
+    p.add(song("4"))
+    assert ids(p) == "ab234cd"
+    p.remove(0)
+    assert ids(p) == "b234cd"
+    assert p.at == 0 && now_id(p) == "b"
+    p.remove(5)
+    assert ids(p) == "b234c"
+}
+
+test "the sleep timer stops the music" {
+    let p = ready()
+    p.play_list(list("ab"), 0)
+    p.next_stop()
+    assert p.stop_name() == "30 min"
+    p.next_stop()
+    assert p.stop_name() == "End of song"
+    p.next_stop()
+    assert p.stop_name() == "Off"
+    p.stop = .Some(Stop.At { time: p.now + 60.0 })
+    p.tick()
+    assert p.wants
+    p.now += 60.0
+    p.tick()
+    assert !p.wants && p.stop is .None && p.at == 0
+    p.set_playing(true)
+    let _ = p.take_messages()
+    // At the end of the song the next one is ready, but silent.
+    p.stop = .Some(.SongEnd)
+    say(mut p, 1, "a", 1.0)
+    say(mut p, 0, "a", 180.0)
+    assert !p.wants && p.at == 1 && p.stop is .None
+    assert loaded(mut p) == ""
+    p.command(.Toggle)
+    assert loaded(mut p) == "b;"
+}
+
+fn timer(minutes: u32, name: str, hours: u32, rest: u32) -> bool {
+    let p = ready()
+    p.stop_after(minutes)
+    let .Some(t) = p.stop_time() else { return false }
+    p.stop_name() == name && t.hours == hours && t.minutes == rest
+}
+
+test "the sleep timer takes any time up to a day" {
+    let p = ready()
+    assert p.stop_time() is .None
+    assert timer(0, "1 min", 0, 1)
+    assert timer(59, "59 min", 0, 59)
+    assert timer(60, "1 h", 1, 0)
+    assert timer(437, "7 h 17 min", 7, 17)
+    assert timer(1439, "23 h 59 min", 23, 59)
+    assert timer(9999, "24 h", 24, 0)
+    // It is remembered for the next time.
+    p.stop_after(95)
+    p.next_stop()
+    assert p.stop is .Some(.SongEnd)
+    assert p.stop_time() is .None
+    p.next_stop()
+    p.next_stop()
+    assert p.stop_name() == "1 h 35 min"
+}
+
+test "seeking in steps stays in the song" {
+    let p = ready()
+    p.play_list(list("a"), 0)
+    let _ = p.take_messages()
+    p.seek_by(-10.0)
+    assert p.position() == 0.0
+    p.seek_by(30.0)
+    assert near(p.position(), 30.0)
+    p.seek_by(1000.0)
+    assert near(p.position(), 199.0)
+    p.seek(199.8)
+    p.seek_by(5.0)
+    assert p.position() >= 199.8
+}
+
+test "muting brings the volume back" {
+    let p = player(.YouTubeMusic, 0.4, 7, 100.0)
+    p.mute()
+    assert p.volume == 0.0
+    p.mute()
+    assert p.volume == 0.4
+    let q = player(.YouTubeMusic, 0.0, 7, 100.0)
+    q.mute()
+    assert q.volume == 0.5
+}
+
+test "the modes outlive a change of service" {
+    let p = yt()
+    p.set_shuffle(true)
+    p.next_repeat()
+    p.stop_after(95)
+    p.clear(.Spotify)
+    assert p.shuffle && p.repeat == .All && p.stop is .Some(_) && p.minutes == 95
+}
+
+test "saving and artists" {
+    let m = yt()
+    signed(mut m, true)
+    m.save(song("a"), Item { title: "Liked Songs" })
+    let sent = m.take_messages()
+    assert any_named(sent, "save")
+    for a in sent { if asks_for(a, "save") { assert argument(a) == "a" } }
+    m.receive("{\"type\":\"page\",\"n\":${m.saves[0].n},\"page\":{}}")
+    assert m.note == "Added “Song a” to Liked Songs"
+    m.save(song("b"), Item {})
+    m.receive("{\"type\":\"failed\",\"n\":${m.saves[0].n},\"why\":\"No\"}")
+    assert m.note == "No"
+    assert m.saves.len() == 0
+    m.open_artist(song("a"))
+    assert m.pages[m.top()].kind == Kind.Artist { song: "a" }
+    let other = song("a")
+    other.by = "UC1"
+    m.open_artist(other)
+    assert m.pages[m.top()].kind == Kind.List { id: "UC1" }
+}
+
+test "a slow page is used when it comes" {
+    let p = spotify()
+    offline(mut p)
+    assert failed(p) && p.note != ""
+    signed(mut p, false)
+    assert !p.refresh && p.note == ""
+    assert any_get(p.take_messages())
+}
+
+fn wait(p: Player) -> f64 { if p.again is .Some(t) { t - p.now } else { -1.0 } }
+
+test "a page out of reach is tried again by itself" {
+    let p = yt()
+    let waits: Vec<f64> = [3.0, 6.0, 12.0, 24.0, 48.0, 60.0, 60.0]
+    for secs in waits {
+        offline(mut p)
+        assert std.f64.abs(wait(p) - secs) < 0.01
+        p.now += secs - 0.5
+        p.retry()
+        assert !p.refresh && p.note != ""
+        p.now += 1.0
+        p.retry()
+        assert p.refresh && p.note == "" && p.waiting()
+        p.refresh = false
+        p.retry()
+        assert !p.refresh
+    }
+    // The page is back: its lists are asked for, and the next drop starts from a short wait.
+    signed(mut p, false)
+    assert any_get(p.take_messages())
+    offline(mut p)
+    assert std.f64.abs(wait(p) - 3.0) < 0.01
+    // Try again does not leave a second load behind.
+    p.fetch()
+    assert p.refresh && p.again is .None
+    // On the queue there is nothing to ask for, but the player is still needed.
+    let q = yt()
+    q.pages = [Page { kind: .Queue, load: .Done }]
+    offline(mut q)
+    q.now += 4.0
+    q.retry()
+    assert q.refresh && q.note == ""
+    // Spotify's page may only be slow.
+    let s = spotify()
+    offline(mut s)
+    assert std.f64.abs(wait(s) - 180.0) < 0.01
+}
+
+test "a late error of the song before does not skip the new one" {
+    let p = ready()
+    p.play_list(list("abc"), 0)
+    let _ = p.take_messages()
+    // Chosen in the same moment, so the page has not heard of it yet.
+    p.play_queued(1)
+    error(mut p, 150, "a")
+    p.receive("{\"type\":\"error\",\"code\":150}")
+    assert loaded(mut p) == "b;"
+    assert p.at == 1
+    error(mut p, 150, "a")
+    assert p.at == 1 && p.note == ""
+    error(mut p, 150, "b")
+    assert p.at == 2
+}
+
+test "a song twice in a list plays from the one pressed" {
+    let p = ready()
+    let all: Vec<Item> = [Item { list: "x" }, song("a"), song("b"), song("a"), song("c")]
+    p.play_list(all, 3)
+    assert p.at == 2 && p.queue.len() == 4
+    p.skip()
+    assert now_id(p) == "c"
+}
+
+test "the queue plays on by itself" {
+    let p = ready()
+    p.play_list(list("ab"), 0)
+    assert loaded(mut p) == "a;"
+    say(mut p, 1, "a", 0.0)
+    assert p.playing && p.length() == 180.0
+    say(mut p, 0, "a", 180.0)
+    assert loaded(mut p) == "b;"
+    // A late report about the first song changes nothing.
+    say(mut p, 0, "a", 180.0)
+    assert now_id(p) == "b"
+    say(mut p, 1, "b", 0.0)
+    say(mut p, 0, "b", 180.0)
+    assert !p.playing && now_id(p) == "b"
+}
+
+test "a single song is followed by similar ones" {
+    let p = ready()
+    p.play_song(song("a"))
+    let n = number_named(p.take_messages(), "radio")
+    p.receive("{\"type\":\"page\",\"n\":$n,\"page\":{\"shelves\":[{\"items\":[{\"id\":\"a\",\"title\":\"A\"},{\"id\":\"b\",\"title\":\"B\"},{\"list\":\"VLx\",\"title\":\"Not a song\"}]}]}}")
+    assert ids(p) == "ab"
+}
+
+test "songs that cannot play are skipped but not forever" {
+    let p = ready()
+    p.play_list(numbered(9), 0)
+    for _ in 0..6 {
+        let _ = p.take_messages()
+        p.receive("{\"type\":\"error\",\"code\":150}")
+    }
+    assert p.at == 3
+    assert !p.playing && p.note.contains("can't be played")
+}
+
+test "signing in takes the request to sign in away" {
+    let p = spotify()
+    signed(mut p, false)
+    p.note = "Sign in to Spotify to play songs"
+    signed(mut p, false)
+    assert p.note != ""
+    signed(mut p, true)
+    assert p.note == ""
+}
+
+test "the length of the song before is not shown" {
+    let p = ready_spotify()
+    p.play_list(list("ab"), 0)
+    let _ = p.take_messages()
+    p.receive("{\"type\":\"state\",\"state\":3,\"id\":\"a\",\"at\":0,\"length\":140}")
+    assert p.length() == 200.0
+    p.receive("{\"type\":\"state\",\"state\":1,\"id\":\"a\",\"at\":0,\"length\":162}")
+    assert p.length() == 162.0
+}
+
+test "a song that is still loading can be paused" {
+    let p = ready_spotify()
+    p.play_list(list("ab"), 0)
+    assert loaded(mut p) == "a;"
+    p.set_playing(false)
+    assert !p.playing
+    assert any_pause(p.take_messages())
+    p.set_playing(false)
+    assert p.take_messages().len() == 0
+    p.set_playing(true)
+    assert loaded(mut p) == "a;"
+}
+
+test "spotify without an account stops at once" {
+    let p = ready()
+    p.clear(.Spotify)
+    signed(mut p, false)
+    p.play_list(list("ab"), 0)
+    let _ = p.take_messages()
+    p.receive("{\"type\":\"error\",\"code\":1000}")
+    assert p.at == 0 && !p.playing && p.note.contains("Sign in")
+    // Its page is not renewed: that would cut into the music.
+    for _ in 0..20 { p.play_queued(0) }
+    assert !p.refresh
+}
+
+test "a new page picks the song up again" {
+    let p = ready()
+    p.play_list(list("a"), 0)
+    assert loaded(mut p) == "a;"
+    say(mut p, 1, "a", 42.0)
+    p.now += 2.0
+    p.stopped()
+    p.set_playing(true)
+    assert p.take_messages().len() == 0
+    signed(mut p, false)
+    let found = false
+    for a in p.take_messages() {
+        if a is .Load { at, play, .. } {
+            found = true
+            assert near(at, 44.0) && play
+        }
+    }
+    assert found
+}
+
+test "an idle page is closed and comes back" {
+    let p = ready_spotify()
+    p.receive(empty_page(top_n(p)))
+    let _ = p.take_messages()
+    // While a list is on its way the page stays, however short the wait is.
+    p.open(Kind.Search { words: "y" })
+    let _ = p.take_messages()
+    p.now += 10.0
+    assert !p.idle_for(5.0)
+    p.receive(empty_page(top_n(p)))
+    assert !p.idle_for(5.0)
+    p.now += 10.0
+    assert p.idle_for(5.0)
+    p.play_list(list("ab"), 0)
+    let _ = p.take_messages()
+    say(mut p, 1, "a", 42.0)
+    assert !p.idle_for(60.0) && !p.wakes()
+    p.set_playing(false)
+    let _ = p.take_messages()
+    assert !p.idle_for(60.0) && p.idle_for(0.0)
+    p.sleep()
+    assert !p.wakes() && p.queue.len() == 2 && p.position() >= 42.0
+    // Moving about in the paused song needs no page.
+    p.seek(50.0)
+    p.set_volume(0.5)
+    assert !p.wakes()
+    // A list does, and leaves the song paused.
+    p.open(Kind.Search { words: "x" })
+    assert p.wakes()
+    assert !p.wakes()
+    signed(mut p, true)
+    let sent = p.take_messages()
+    assert any_named(sent, "search")
+    for a in sent { assert a is .Get { .. } || a is .Volume { .. } }
+    // Play then starts our song where it was, not whatever Spotify has open.
+    p.set_playing(true)
+    let one_load = one(p.take_messages())
+    assert one_load == Ask.Load { id: "a", at: 50.0, play: true }
+    assert p.length() == 180.0
+    // Play also wakes it by itself.
+    p.set_playing(false)
+    p.sleep()
+    p.set_playing(true)
+    assert p.wakes()
+    signed(mut p, true)
+    let again = p.take_messages()
+    assert loads_of(again) == "a;"
+    for a in again { if a is .Load { play, .. } { assert play } }
+    assert !any_play(again)
+}
+
+test "after the last song play starts ours again" {
+    let p = ready_spotify()
+    p.play_list(list("a"), 0)
+    assert loaded(mut p) == "a;"
+    say(mut p, 1, "a", 170.0)
+    say(mut p, 0, "a", 0.0)
+    assert !p.wants && !p.playing && p.position() == 0.0
+    assert any_pause(p.take_messages())
+    p.set_playing(true)
+    let sent = p.take_messages()
+    assert loads_of(sent) == "a;"
+    for a in sent { if a is .Load { at, .. } { assert at == 0.0 } }
+    assert !any_play(sent)
+}
+
+test "pausing a song that is still loading starts nothing else" {
+    let p = ready_spotify()
+    p.play_list(list("ab"), 0)
+    assert loaded(mut p) == "a;"
+    p.set_playing(false)
+    assert any_pause(p.take_messages())
+    p.receive("{\"type\":\"error\",\"code\":1001}")
+    assert now_id(p) == "a" && !p.wants
+    assert loaded(mut p) == ""
+    // Play loads it again; once it has begun, pausing keeps it loaded.
+    p.set_playing(true)
+    assert loaded(mut p) == "a;"
+    say(mut p, 1, "a", 3.0)
+    p.set_playing(false)
+    let _ = p.take_messages()
+    p.set_playing(true)
+    assert loaded(mut p) == ""
+    // A song that fails while it should play is still passed over.
+    p.receive("{\"type\":\"error\",\"code\":1001}")
+    assert now_id(p) == "b"
+}
+
+test "the hidden page is renewed now and then" {
+    let p = ready()
+    p.play_list(numbered(30), 0)
+    for _ in 0..songs_per_page() {
+        assert !p.refresh
+        p.command(.Next)
+    }
+    assert p.refresh && !p.ready
+    p.refresh = false
+    signed(mut p, false)
+    assert loaded(mut p) == "${songs_per_page()};"
+}
+
+test "lists can come without the page" {
+    let p = spotify()
+    p.receive("{\"type\":\"ready\",\"signed_in\":true,\"zone\":\"Europe/Paris\"}")
+    assert p.zone == "Europe/Paris"
+    let _ = p.take_messages()
+    p.sleep()
+    p.open(Kind.List { id: "/album/a" })
+    let r = one(p.take_direct(|m| asks_for(m, "list")))
+    // The closed page stays closed.
+    assert !p.wakes() && p.waiting()
+    p.answered("{\"type\":\"page\",\"n\":${r.number()},\"page\":{\"title\":\"A\"}}")
+    assert done(p) && p.pages[p.top()].title == "A" && !p.wakes()
+    // What fails is asked of the page, unless it was left.
+    p.open(Kind.List { id: "/album/b" })
+    let b = one(p.take_direct(|m| asks_for(m, "list")))
+    p.refused(b)
+    assert p.wakes()
+    p.open(Kind.List { id: "/album/c" })
+    let c = p.take_direct(|m| asks_for(m, "list"))
+    let last = c[c.len() - 1].clone()
+    p.back()
+    p.out.clear()
+    p.refused(last)
+    assert p.out.len() == 0
+    // Switched off while waiting.
+    p.open(Kind.List { id: "/album/d" })
+    let _ = p.take_direct(|m| asks_for(m, "list"))
+    p.end_direct()
+    let found = false
+    for a in p.out { if argument(a) == "/album/d" { found = true } }
+    assert found && p.direct.len() == 0
+}
+
+test "pages answer their own request" {
+    let p = ready()
+    p.open(Kind.Search { words: "one" })
+    let old = top_n(p)
+    p.open(Kind.Search { words: "two" })
+    p.receive("{\"type\":\"page\",\"n\":$old,\"page\":{\"shelves\":[{\"title\":\"Old\",\"items\":[]}]}}")
+    assert p.waiting()
+    p.receive("{\"type\":\"failed\",\"n\":${top_n(p)},\"why\":\"no\"}")
+    assert p.pages[p.top()].load == Load.Failed { why: "no" }
+    p.back()
+    assert p.pages[p.top()].kind == .Home
+}
+
+test "next waits for the suggestions" {
+    let p = ready_spotify()
+    p.play_song(song("a"))
+    let n = number_named(p.take_messages(), "radio")
+    say(mut p, 1, "a", 3.0)
+    p.command(.Next)
+    let _ = p.take_messages()
+    p.receive(page_text(n, "b"))
+    assert loaded(mut p) == "b;"
+}
+
+test "a radio mix keeps the song that plays" {
+    let m = yt()
+    m.play_list(list("abc"), 1)
+    signed(mut m, true)
+    let _ = m.take_messages()
+    m.start_radio(song("b"))
+    assert m.queue.len() == 1 && m.at == 0
+    assert m.note.contains("Radio mix")
+    assert loads_of(m.out) == ""
+    m.receive(page_text(radio_n(m), "bx"))
+    assert ids(m) == "bx"
+    // Another song starts at once.
+    m.start_radio(song("d"))
+    assert loads_of(m.out) == "d;"
+}
+
+test "a radio mix comes directly or from the page" {
+    let p = spotify()
+    p.start_radio(song("a"))
+    let first = one(p.take_direct(|r| !for_page(r) && asks_for(r, "radio")))
+    // The page getting ready meanwhile asks nothing twice.
+    signed(mut p, true)
+    assert p.take_direct(|r| !for_page(r) && asks_for(r, "radio")).len() == 0
+    assert radio_n(p) == first.number()
+    // Refused: the page is asked.
+    p.refused(first)
+    assert p.take_direct(|r| !for_page(r) && asks_for(r, "radio")).len() == 0
+    let found = false
+    for a in p.out { if asks_for(a, "radio") && for_page(a) { found = true } }
+    assert found
+    // Lost on the way: asked again.
+    p.start_radio(song("b"))
+    let lost = one(p.take_direct(|r| !for_page(r) && asks_for(r, "radio")))
+    p.end_direct()
+    assert one(p.take_direct(|r| !for_page(r) && asks_for(r, "radio"))).number() != lost.number()
+    // The mix of an earlier song is of no use.
+    p.start_radio(song("c"))
+    p.refused(lost)
+    for a in p.out { assert !(asks_for(a, "radio") && argument(a) == "b" && for_page(a)) }
+}
+
+// With lists that come directly, the page stays closed until a song is played or a request fails.
+test "the page stays closed while lists come directly" {
+    let p = spotify()
+    p.rest()
+    assert p.asleep && p.signed_in
+    let home = one(p.take_direct(|r| !for_page(r)))
+    assert asks_for(home, "home")
+    assert !p.wakes()
+    // Showing the window again asks nothing twice.
+    p.rest()
+    assert p.take_direct(|r| !for_page(r)).len() == 0
+    assert !p.wakes()
+    p.answered(empty_page(home.number()))
+    assert done(p)
+    assert !p.wakes()
+
+    p.open(Kind.Search { words: "laufey" })
+    let search = one(p.take_direct(|r| !for_page(r)))
+    assert !p.wakes()
+    p.refused(search)
+    assert p.take_direct(|r| !for_page(r)).len() == 0
+    assert p.wakes()
+
+    let q = spotify()
+    q.rest()
+    let _ = q.take_direct(|r| !for_page(r))
+    q.play_song(Item { id: "a" })
+    assert q.wakes()
+}
+
+test "damaged messages change nothing" {
+    let p = ready()
+    p.play_list(list("ab"), 0)
+    let _ = p.take_messages()
+    let bad: Vec<str> = ["", "{", "[]", "null", "{\"type\":5}", "{\"type\":\"new\"}", "{\"type\":\"page\",\"n\":-1,\"page\":{}}", "{\"type\":\"state\"}"]
+    for b in bad { p.receive(b) }
+    assert now_id(p) == "a" && p.wants && p.take_messages().len() == 0
+}
+
+test "the page on show is the last one opened" {
+    let p = player(.Spotify, 1.0, 1, 0.0)
+    p.open(.Search("laufey"))
+    assert p.page().kind == Kind.Search("laufey")
+    p.pages[p.top()].scroll = 40.0
+    assert p.page().scroll == 40.0
+}

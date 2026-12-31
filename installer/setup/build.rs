@@ -21,7 +21,7 @@ fn main() {
     let rc = format!(
         "1 ICON \"app.ico\"\n1 VERSIONINFO\nFILEVERSION {commas},0\nPRODUCTVERSION {commas},0\nBEGIN\n\
          BLOCK \"StringFileInfo\"\nBEGIN\nBLOCK \"040904B0\"\nBEGIN\nVALUE \"CompanyName\", \"4XW1N\"\n\
-         VALUE \"FileDescription\", \"NightRust setup\"\nVALUE \"ProductName\", \"NightRust\"\nVALUE \"ProductVersion\", \"{v}\"\n\
+         VALUE \"FileDescription\", \"Nightline setup\"\nVALUE \"ProductName\", \"Nightline\"\nVALUE \"ProductVersion\", \"{v}\"\n\
          VALUE \"FileVersion\", \"{v}\"\nEND\nEND\nBLOCK \"VarFileInfo\"\nBEGIN\nVALUE \"Translation\", 0x409, 1200\nEND\nEND\n"
     );
     std::fs::write(out.join("app.rc"), rc).unwrap();

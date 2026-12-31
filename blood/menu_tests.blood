@@ -1,0 +1,66 @@
+namespace nightrust.menu
+
+fn item(id: str) -> nightrust.music.Item { nightrust.music.Item { id: id.clone(), title: id.clone() } }
+fn on(service: nightrust.config.Service) -> nightrust.music.Player { nightrust.music.player(service, 1.0, 7, 100.0) }
+fn chosen(r: Row) -> Act { if r.act is .Some(a) { a.clone() } else { assert false } }
+
+test "libraries are offered once they are known" {
+    let p = on(.YouTubeMusic)
+    let m = menu(item("a"), 0.0, 0.0)
+    assert m.rows(p).len() == 5
+    assert m.act(.Choose, mut p)
+    assert m.rows(p)[1].act is .None
+    p.receive("{\"type\":\"ready\",\"signed_in\":true}")
+    let n: u32 = 0
+    for a in p.take_messages() {
+        if a is .Get { n: k, what, .. } { if what == "libraries" { n = k } }
+    }
+    assert n > 0
+    p.receive("{\"type\":\"page\",\"n\":$n,\"page\":{\"shelves\":[{\"items\":[{\"list\":\"PL1\",\"title\":\"Night\"}]}]}}")
+    let rows = m.rows(p)
+    assert rows[1].name == "Night"
+    assert !m.act(chosen(rows[1]), mut p)
+    let saved = false
+    for a in p.take_messages() {
+        if a is .Get { what, arg, .. } { if what == "save" && arg == "a PL1" { saved = true } }
+    }
+    assert saved
+}
+
+test "a queued song can be taken out" {
+    let p = on(.YouTubeMusic)
+    p.play_list([item("a"), item("b"), item("c")], 0)
+    let m = menu(item("b"), 0.0, 0.0)
+    m.queued = .Some(1)
+    let rows = m.rows(p)
+    let last = rows[rows.len() - 1].clone()
+    assert last.name == "Remove from queue"
+    let _ = m.act(chosen(last), mut p)
+    assert p.queue.len() == 2
+    // Another song is there by now.
+    let _ = m.act(chosen(last), mut p)
+    assert p.queue.len() == 2
+    let first = menu(item("a"), 0.0, 0.0)
+    first.queued = .Some(0)
+    assert first.rows(p).len() == 5
+}
+
+fn mixes(service: nightrust.config.Service) -> bool {
+    let p = on(service)
+    let m = menu(item("a"), 0.0, 0.0)
+    let r = m.rows(p)[3].clone()
+    let stays = m.act(chosen(r), mut p)
+    let .Some(s) = p.song() else { return false }
+    r.name == "Start radio mix" && !stays && s.id == "a"
+}
+
+test "a radio mix starts from the menu" {
+    assert mixes(.Spotify)
+    assert mixes(.YouTubeMusic)
+}
+
+test "spotify saves to liked songs directly" {
+    let r = menu(item("a"), 0.0, 0.0).rows(on(.Spotify))[2].clone()
+    assert r.name == "Add to Liked Songs"
+    if chosen(r) is .Save { to } { assert to.list == "" } else { assert false }
+}

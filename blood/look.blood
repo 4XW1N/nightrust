@@ -1,0 +1,321 @@
+// The colours of each design, shared by every screen. The version written in Blood starts blood red.
+namespace nightrust.look
+
+fn tau() -> f32 { 6.2831855 }
+
+/// Lyrics, glow and small marks, whatever plays.
+pub fn blood() -> nightrust.colour.Palette {
+    nightrust.colour.Palette {
+        lyric: nightrust.colour.rgb(0.94, 0.17, 0.19),
+        accent: nightrust.colour.rgb(0.60, 0.03, 0.06),
+        glow_a: nightrust.colour.rgb(1.0, 0.07, 0.09),
+        glow_b: nightrust.colour.rgb(0.55, 0.0, 0.03),
+    }
+}
+
+/// What is chosen, dark enough for white words.
+fn deep() -> nightrust.colour.Rgb { nightrust.colour.rgb(0.70, 0.05, 0.09) }
+
+pub fn background() -> nightrust.colour.Rgb { nightrust.colour.rgb(0.066, 0.016, 0.020) }
+
+/// A step above the background, for bars and quiet surfaces.
+pub fn raised() -> nightrust.colour.Rgb { nightrust.colour.rgb(0.115, 0.028, 0.034) }
+
+/// Text on red buttons.
+pub fn ink() -> nightrust.colour.Rgb { nightrust.colour.rgb(1.0, 0.95, 0.94) }
+
+pub fn card() -> nightrust.colour.Rgb { nightrust.colour.rgb(0.0, 0.0, 0.0) }
+
+pub fn line() -> nightrust.colour.Rgb { nightrust.colour.rgb(0.25, 0.075, 0.085) }
+
+pub fn text() -> nightrust.colour.Rgb { nightrust.colour.rgb(0.95, 0.87, 0.86) }
+
+pub fn muted() -> nightrust.colour.Rgb { nightrust.colour.rgb(0.70, 0.52, 0.52) }
+
+/// The moon of the logo.
+pub fn moon() -> nightrust.colour.Rgb { nightrust.colour.rgb(0.85, 0.08, 0.12) }
+
+/// Steps of light along each side of the screen, enough for the narrowest one.
+pub fn edge_steps() -> u64 { 48 }
+
+@derive(Copy, Eq)
+pub struct Light {
+    /// Where the colour lies between the two of the glow.
+    pub mix: f32,
+    /// How bright it is.
+    pub on: f32,
+}
+
+fn sine(x: f32) -> f32 { 0.5 + 0.5 * std.f32.sin(x * tau()) }
+
+fn square(x: f32) -> f32 { x * x }
+
+/// A soft stretch of light that goes around `speed` times a second.
+fn run(u: f32, t: f32, speed: f32, phase: f32, width: f32) -> f32 {
+    let x = std.f32.rem_euclid(u - t * speed + phase, 1.0) - 0.5
+    std.f32.exp(-square(square(x / width)))
+}
+
+fn comet(u: f32, t: f32, phase: f32) -> f32 {
+    let behind = std.f32.rem_euclid(t * 0.12 + phase - u, 1.0)
+    std.f32.max(std.f32.exp(-behind * 9.0), std.f32.exp(-square((1.0 - behind) / 0.012)))
+}
+
+fn odd(n: f32, k: f32) -> f32 { std.f32.rem_euclid(std.f32.sin(n * 12.9898 + k * 78.233) * 43758.547, 1.0) }
+
+/// The light at `u` (0..1, clockwise around the screen) after `t` seconds. `level` is the loudness, 0..1.
+pub fn edge_light(edge: nightrust.config.Edge, u: f32, t: f32, level: f32) -> Light {
+    let raw = match edge {
+        .Chase => Light {
+            mix: sine(u * 2.0 - t * 0.07),
+            on: std.f32.max(run(u, t, 0.055, 0.0, 0.24), run(u, t, 0.085, 0.45, 0.15) * 0.8),
+        },
+        .Breathe => Light {
+            mix: sine(u - t * 0.05),
+            on: 0.12 + 0.88 * std.f32.pow(sine(t * 0.2), 1.5),
+        },
+        .Comet => {
+            let a = comet(u, t, 0.0)
+            let b = comet(u, t, 0.5)
+            Light { mix: b / (a + b), on: std.f32.max(a, b) }
+        },
+        .Waves => Light {
+            mix: sine(u * 2.0 + t * 0.05),
+            on: 0.06 + 0.94 * square(sine(u * 6.0 - t * 0.3)),
+        },
+        .Sparkle => {
+            let points: f32 = 44.0
+            let n = std.f32.rem_euclid(std.f32.floor(u * points), points)
+            let x = std.f32.rem_euclid(u * points, 1.0)
+            let twinkle = square(square(sine(t * (0.18 + 0.3 * odd(n, 1.0)) + odd(n, 2.0))))
+            Light { mix: odd(n, 3.0), on: 0.08 + 0.92 * twinkle * square(std.f32.sin(x * tau() / 2.0)) }
+        },
+        .Cross => {
+            let a = run(u, t, 0.07, 0.0, 0.13)
+            let b = run(u, t, -0.07, 0.0, 0.13)
+            Light { mix: (b + 0.001) / (a + b + 0.002), on: (a + b) * 0.7 }
+        },
+    }
+    Light {
+        mix: std.f32.clamp(raw.mix, 0.0, 1.0),
+        on: std.f32.clamp(raw.on * (0.35 + level), 0.0, 1.0),
+    }
+}
+
+/// Moves the edge light with the music: brighter and quicker on every beat.
+pub struct Pulse {
+    time: f32 = 0.0,
+    kick: f32 = 0.0,
+    /// Eased loudness, away from the usual half.
+    swing: f32 = 0.0,
+}
+
+/// The time and level for `edge_light`.
+@derive(Copy, Eq)
+pub struct Beat {
+    pub time: f32,
+    pub level: f32,
+}
+
+/// `loud` is the loudness, 0..1, if it is known, and `beat` the strength of a beat that came since the last call.
+pub fn Pulse.step(mut p: Pulse, seconds: f32, loud: Option<f32>, beat: f32) -> Beat {
+    let dt = std.f32.clamp(seconds, 0.0, 0.1)
+    p.kick = std.f32.max(p.kick * std.f32.exp(-dt * 5.0), std.f32.clamp(beat, 0.0, 1.0))
+    let goal: f32 = 0.0
+    if loud is .Some(l) {
+        goal = std.f32.clamp(l, 0.0, 1.0) * 0.5 - 0.35
+    }
+    p.swing += (goal - p.swing) * std.f32.min(dt * 10.0, 1.0)
+    p.time += dt * (1.0 + 2.5 * p.kick)
+    Beat { time: p.time, level: std.f32.clamp(0.5 + p.swing + 0.5 * p.kick, 0.0, 1.0) }
+}
+
+@derive(Copy, Eq)
+pub struct Look {
+    /// Material 3 Expressive.
+    pub you: bool,
+    /// Legacy: neither glass nor colours from the cover.
+    pub flat: bool,
+    pub bg: nightrust.colour.Rgb,
+    pub raised: nightrust.colour.Rgb,
+    pub high: nightrust.colour.Rgb,
+    pub card: nightrust.colour.Rgb,
+    pub line: nightrust.colour.Rgb,
+    pub text: nightrust.colour.Rgb,
+    pub muted: nightrust.colour.Rgb,
+    /// Small marks and words in the colour of the cover.
+    pub accent: nightrust.colour.Rgb,
+    /// The most important button, and what is written on it.
+    pub main: nightrust.colour.Rgb,
+    pub on_main: nightrust.colour.Rgb,
+    /// What is chosen, and what is written on it.
+    pub pick: nightrust.colour.Rgb,
+    pub on_pick: nightrust.colour.Rgb,
+    pub moon: nightrust.colour.Rgb,
+    pub clock: nightrust.colour.Rgb,
+}
+
+pub fn of(design: nightrust.config.Design, p: nightrust.colour.Palette) -> Look {
+    match design {
+        .Glass => glass(p),
+        .Expressive => material(p),
+        .Legacy => Look { flat: true, pick: turn_to(p).of(nightrust.colour.rgb(0.42, 0.04, 0.065)), ..glass(p) },
+    }
+}
+
+pub fn glass(p: nightrust.colour.Palette) -> Look {
+    let t = turn_to(p)
+    Look {
+        you: false,
+        flat: false,
+        bg: t.of(background()),
+        raised: t.of(raised()),
+        high: t.of(nightrust.colour.rgb(0.29, 0.085, 0.095)),
+        card: nightrust.colour.black(),
+        line: t.of(line()),
+        text: t.of(text()),
+        muted: t.of(muted()),
+        accent: p.lyric,
+        main: t.of(deep()),
+        on_main: t.of(ink()),
+        pick: t.of(deep()),
+        on_pick: t.of(ink()),
+        moon: moon(),
+        clock: t.of(nightrust.colour.rgb(0.78, 0.30, 0.31)),
+    }
+}
+
+/// How far the reds are turned to stand beside another colour.
+@derive(Copy, Eq)
+struct Turn { by: f32, k: f32 }
+
+fn hue_of(c: nightrust.colour.Rgb) -> f32 {
+    let l = lab(c)
+    std.f32.atan2(l.b, l.a)
+}
+
+fn turn_to(p: nightrust.colour.Palette) -> Turn {
+    let c = lab(p.accent)
+    // A grey cover takes the colour out.
+    Turn { by: hue_of(p.accent) - hue_of(blood().accent), k: std.f32.min(std.f32.hypot(c.a, c.b) / 24.0, 1.0) }
+}
+
+/// The same lightness in the other hue, so words stay as readable as in red.
+fn Turn.of(t: Turn, c: nightrust.colour.Rgb) -> nightrust.colour.Rgb {
+    if std.f32.abs(t.by) < 0.001 && t.k == 1.0 { return c }
+    let l = lab(c)
+    tone(std.f32.atan2(l.b, l.a) + t.by, std.f32.hypot(l.a, l.b) * t.k, l.light)
+}
+
+/// Material's dark scheme: each role has a fixed lightness, so text stays readable on any cover.
+pub fn material(p: nightrust.colour.Palette) -> Look {
+    let c = lab(p.accent)
+    let strong = std.f32.hypot(c.a, c.b)
+    // Dark reds of the same hue look brown, so these lean towards crimson. Other hues stay as they are.
+    let own = std.f32.atan2(c.b, c.a)
+    let red = square(square(std.f32.max(std.f32.cos(own - hue_of(blood().accent)), 0.0)))
+    let hue = own - 0.12 * red
+    let dark = hue - 0.16 * red
+    // A grey cover gives a grey scheme.
+    let k = std.f32.min(strong / 24.0, 1.0)
+    let main = std.f32.min(strong, 70.0)
+    Look {
+        you: true,
+        flat: false,
+        bg: tone(dark, 15.0 * k, 6.0),
+        raised: tone(dark, 20.0 * k, 12.0),
+        high: tone(dark, 26.0 * k, 22.0),
+        card: tone(dark, 23.0 * k, 17.0),
+        line: tone(dark, 26.0 * k, 30.0),
+        text: tone(hue, 5.0 * k, 91.0),
+        muted: tone(hue, 10.0 * k, 78.0),
+        accent: tone(hue, main, 58.0),
+        main: tone(hue, main, 38.0),
+        on_main: tone(hue, 3.0 * k, 97.0),
+        pick: tone(dark, std.f32.min(main, 46.0), 30.0),
+        on_pick: tone(hue, std.f32.min(main, 18.0), 90.0),
+        moon: tone(hue, main, 48.0),
+        clock: tone(hue, std.f32.min(main, 50.0), 60.0),
+    }
+}
+
+pub fn Look.mix(l: Look, o: Look, k: f32) -> Look {
+    Look {
+        you: o.you,
+        flat: o.flat,
+        bg: l.bg.mix(o.bg, k),
+        raised: l.raised.mix(o.raised, k),
+        high: l.high.mix(o.high, k),
+        card: l.card.mix(o.card, k),
+        line: l.line.mix(o.line, k),
+        text: l.text.mix(o.text, k),
+        muted: l.muted.mix(o.muted, k),
+        accent: l.accent.mix(o.accent, k),
+        main: l.main.mix(o.main, k),
+        on_main: l.on_main.mix(o.on_main, k),
+        pick: l.pick.mix(o.pick, k),
+        on_pick: l.on_pick.mix(o.on_pick, k),
+        moon: l.moon.mix(o.moon, k),
+        clock: l.clock.mix(o.clock, k),
+    }
+}
+
+/// Lightness 0..100 and the two colour axes of CIE Lab.
+@derive(Copy, Eq)
+pub struct Lab {
+    light: f32,
+    a: f32,
+    b: f32,
+}
+
+fn linear(v: f32) -> f32 {
+    if v <= 0.04045 { v / 12.92 } else { std.f32.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+fn bend(v: f32) -> f32 {
+    if v > 0.008856 { std.f32.pow(v, 1.0 / 3.0) } else { 7.787 * v + 16.0 / 116.0 }
+}
+
+fn unbend(v: f32) -> f32 {
+    if v > 0.20689 { v * v * v } else { (v - 16.0 / 116.0) / 7.787 }
+}
+
+fn screen(v: f32) -> f32 {
+    if v <= 0.0031308 { 12.92 * std.f32.max(v, 0.0) } else { std.f32.min(1.055 * std.f32.pow(v, 1.0 / 2.4) - 0.055, 1.0) }
+}
+
+pub fn lab(c: nightrust.colour.Rgb) -> Lab {
+    let r = linear(c.r)
+    let g = linear(c.g)
+    let b = linear(c.b)
+    let x = bend((0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047)
+    let y = bend(0.2126 * r + 0.7152 * g + 0.0722 * b)
+    let z = bend((0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883)
+    Lab { light: 116.0 * y - 16.0, a: 500.0 * (x - y), b: 200.0 * (y - z) }
+}
+
+/// Light of each colour, which a screen may not be able to show.
+fn mixture(hue: f32, chroma: f32, light: f32) -> nightrust.colour.Rgb {
+    let h = (light + 16.0) / 116.0
+    let x = unbend(h + chroma * std.f32.cos(hue) / 500.0) * 0.95047
+    let z = unbend(h - chroma * std.f32.sin(hue) / 200.0) * 1.08883
+    let y = unbend(h)
+    nightrust.colour.rgb(
+        3.2406 * x - 1.5372 * y - 0.4986 * z,
+        -0.9689 * x + 1.8758 * y + 0.0415 * z,
+        0.0557 * x - 0.2040 * y + 1.0570 * z,
+    )
+}
+
+fn shown(v: f32) -> bool { v >= -0.0005 && v <= 1.0005 }
+
+/// The colour of this hue and lightness, as strong as asked or as a screen can show.
+fn tone(hue: f32, chroma: f32, light: f32) -> nightrust.colour.Rgb {
+    let c = chroma
+    let m = mixture(hue, c, light)
+    while c > 0.5 && !(shown(m.r) && shown(m.g) && shown(m.b)) {
+        c -= 0.5
+        m = mixture(hue, c, light)
+    }
+    nightrust.colour.rgb(screen(m.r), screen(m.g), screen(m.b))
+}

@@ -75,7 +75,7 @@ public class PlayService extends Service {
             new NotificationChannel("playing", "Now playing", NotificationManager.IMPORTANCE_LOW));
         awake = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "nightrust:playing");
         awake.setReferenceCounted(false);
-        session = new MediaSession(this, "NightRust");
+        session = new MediaSession(this, "Nightline");
         session.setCallback(new MediaSession.Callback() {
             @Override public void onPlay() { press(4); }
             @Override public void onPause() { press(5); }

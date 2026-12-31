@@ -1,0 +1,462 @@
+namespace nightrust.direct
+
+fn hex(b: [u8]) -> str {
+    let out = ""
+    for x in b {
+        let digits = "0123456789abcdef"
+        let hi = (x / 16).to_u64()
+        let lo = (x % 16).to_u64()
+        out.push(digits[hi..hi + 1])
+        out.push(digits[lo..lo + 1])
+    }
+    out
+}
+fn repeated(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+fn sha(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    hex(std.crypto.sha1(b))
+}
+fn mac(k: [u8], s: str) -> str {
+    let b = std.bytes.of_str(s)
+    hex(std.crypto.hmac_sha1(k, b))
+}
+
+test "the one time code follows the standards" {
+    assert sha("") == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    assert sha("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert sha("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") == "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+    assert mac(std.Vec.filled<u8>(20, 0x0b), "Hi There") == "b617318655057264e28bc0b6fb378c8ef146be00"
+    assert mac(std.Vec.filled<u8>(80, 0xaa), "Test Using Larger Than Block-Size Key - Hash Key First") == "aa4ae5e15272d00e95705637ce8a3b55ed402112"
+    let key = std.bytes.of_str("12345678901234567890")
+    assert hotp(key, 0, 6) == "755224" && hotp(key, 1, 6) == "287082" && hotp(key, 2, 6) == "359152"
+    assert hotp(key, 1_111_111_109 / 30, 8) == "07081804"
+    assert code(0).len() == 6
+}
+
+fn track(id: str) -> str {
+    let out = "{\"__typename\":\"Track\",\"uri\":\"spotify:track:$id\",\"name\":\"Dreamer\",\"duration\":{\"totalMilliseconds\":210500},"
+    out.push(r#""artists":{"items":[{"uri":"spotify:artist:L","profile":{"name":"Laufey"}},{"uri":"spotify:artist:M","profile":{"name":"Moe"}}]},"#)
+    out.push(r#""albumOfTrack":{"name":"Bewitched","uri":"spotify:album:B","coverArt":{"sources":[{"url":"s","width":64},{"url":"l","width":640},{"url":"m","width":300}]}}}"#)
+    out
+}
+fn album() -> str { r#"{"uri":"spotify:album:B","name":"Bewitched","artists":{"items":[{"profile":{"name":"Laufey"}}]}}"# }
+
+// A page as the player takes it: asked for, written as a message and read again.
+fn shown(page: Answer) -> nightrust.music.Player {
+    let p = nightrust.music.player(.Spotify, 1.0, 7, 100.0)
+    p.open(nightrust.music.Kind.Search { words: "laufey" })
+    for r in p.take_direct(answers) {
+        if r is .Get { n, .. } { p.answered(message(n, page)) }
+    }
+    p
+}
+
+test "answers have the form the player reads" {
+    let data = "{\"tracksV2\":{\"items\":[{\"item\":{\"__typename\":\"TrackResponseWrapper\",\"data\":${track("a")}}},{\"item\":{\"data\":{\"__typename\":\"Episode\",\"uri\":\"spotify:episode:x\",\"name\":\"Talk\"}}}]},\"albumsV2\":{\"items\":[{\"data\":${album()}}]},\"artists\":{\"items\":[{\"data\":{\"uri\":\"spotify:artist:L\",\"profile\":{\"name\":\"Laufey\"}}}]},\"playlists\":{\"items\":[]}}"
+    let root = parsed(data)
+    let .Some(page) = found(.Some(root)) else { assert false }
+    assert page.shelves.len() == 2
+    let p = shown(page)
+    let shelves = p.pages[p.pages.len() - 1].shelves.clone()
+    let s = shelves[0].items[0].clone()
+    assert s.id == "a" && s.artist == "Laufey, Moe" && s.by == "/artist/L" && s.album == "Bewitched" && s.duration == 210.5 && s.art == "m"
+    assert shelves[0].items.len() == 1
+    assert shelves[1].items[0].list == "/artist/L" && shelves[1].items[1].list == "/album/B"
+
+    let front = parsed(r#"{"home":{"sectionContainer":{"sections":{"items":[{"data":{"title":{"transformedLabel":"Made for you"}},"sectionItems":{"items":[{"content":{"data":{"uri":"spotify:playlist:P","name":"Mix","ownerV2":{"data":{"name":"Spotify"}}}}},{"content":{}}]}},{"data":{"title":{}},"sectionItems":{"items":[]}}]}}}}"#)
+    assert home(front) == [nightrust.music.Shelf { title: "Made for you", items: [nightrust.music.Item { list: "/playlist/P", title: "Mix", artist: "Spotify" }] }]
+    let who = parsed("{\"profile\":{\"name\":\"Laufey\"},\"discography\":{\"topTracks\":{\"items\":[{\"track\":${track("a")}}]}}}")
+    let .Some(one) = artist(.Some(who)) else { assert false }
+    assert one.shelves[0].items[0].id == "a"
+    let none = std.json.Value.Null
+    assert artist(.Some(none)) is .None && found(.Some(none)) is .None
+}
+
+fn refused(status: u32, body: str) -> bool { try { let _ = read_answer(status, body)?; false } catch { Refused { .. } => true } }
+fn list_of(date: str, hash: str) -> str { "{\"schema_version\":1,\"last_updated\":\"$date\",\"operations\":{\"home\":{\"hash\":\"$hash\"},\"other\":{\"hash\":\"$hash\"}}}" }
+
+test "refusals and new hashes" {
+    assert read_answer(412, "")? is .None
+    assert read_answer(200, r#"{"errors":[{"message":"PersistedQueryNotFound"}]}"#)? is .None
+    assert refused(403, "{}") && refused(200, "<html>") && refused(200, r#"{"data":{"home":null}}"#)
+    let .Some(d) = read_answer(200, r#"{"data":{"a":1}}"#)? else { assert false }
+    assert d.encode() == r#"{"a":1}"#
+    let good = repeated("a", 64)
+    let .Some(new) = published(list_of("2026-12-27T00:00:00Z", good)) else { assert false }
+    assert new.len() == 1
+    let .Some(h) = new.get_view("home") else { assert false }
+    assert h.len() == 1 && h[0] == good
+    assert published(list_of("2026-12-01T00:00:00Z", good)) is .None
+    assert published(list_of("2026-12-27T00:00:00Z", "bad")) is .None
+}
+
+fn songs_from(from: u64, n: u64, total: u64) -> std.json.Value {
+    let out = "{\"totalCount\":$total,\"items\":["
+    for i in 0..n {
+        if i > 0 { out.push(",") }
+        let id = from + i
+        out.push("{\"uri\":\"spotify:track:$id\",\"name\":\"N\"}")
+    }
+    out.push("]}")
+    parsed(out)
+}
+fn read_song(e: std.json.Value) -> Option<nightrust.music.Item> { song(.Some(e), .None) }
+
+test "long lists are read in parts" {
+    let all = Long { limit: 50 }
+    while all.more { all.add(songs_from(all.offset, std.num.min(50, 120 - all.offset), 120), read_song) }
+    assert all.out.len() == 120
+    // The same part again and again must end.
+    let same = Long { limit: 50 }
+    while same.more { same.add(songs_from(0, 50, 900), read_song) }
+    assert same.out.len() == 50
+    let long = Long { limit: 50 }
+    while long.more { long.add(songs_from(long.offset, 50, 900), read_song) }
+    assert long.out.len() == most()
+}
+
+test "cookies are renewed" {
+    provide { std.sys.Random.Live } {
+        let s = spotify([Cookie { name: "sp_dc", value: "old" }], "")
+        s.capture("sp_dc=new; Path=/; Secure")
+        assert s.cookies.len() == 1 && s.cookie("sp_dc") == .Some("new")
+        s.capture("sp_dc=; Max-Age=0")
+        assert s.cookies.len() == 0
+        assert random_id()?.len() == 36
+    }
+}
+
+test "the mix of a song is a playlist" {
+    assert mix(r#"{"total":1,"mediaItems":[{"uri":"spotify:playlist:37i9dQ"}]}"#) == .Some("37i9dQ")
+    for bad in ["", "{}", r#"{"mediaItems":[]}"#, r#"{"mediaItems":[{"uri":"spotify:album:a"}]}"#, r#"{"mediaItems":[{"uri":"spotify:playlist:"}]}"#] {
+        assert mix(bad) is .None
+    }
+}
+
+// ---- strange answers ----
+
+fn places(v: std.json.Value) -> u64 {
+    let n: u64 = 1
+    if v is .Object { values, .. } { for i in 0..values.len() { n += places(values.get(i)) } }
+    if v is .List { items } { for i in 0..items.len() { n += places(items.get(i)) } }
+    n
+}
+// The same answer, written with `new` at one place, counted from the outside in.
+fn swapped(mut out: str, v: std.json.Value, mut left: u64, new: str) {
+    if left == 0 {
+        left = std.u64.MAX
+        out.push(new)
+        return
+    }
+    if left != std.u64.MAX { left -= 1 }
+    match v {
+        .Object { keys, values } => {
+            for i in 0..values.len() {
+                out.push(if i == 0 { "{" } else { "," })
+                out.push(std.json.encode(keys.get(i)))
+                out.push(":")
+                swapped(mut out, values.get(i), mut left, new)
+            }
+            out.push(if values.len() == 0 { "{}" } else { "}" })
+        }
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                swapped(mut out, items.get(i), mut left, new)
+            }
+            out.push("]")
+        }
+        _ => { out.push(v.encode()) }
+    }
+}
+fn random(mut seed: u64, below: u64) -> u64 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    (seed >> 20) % std.num.max(below, 1)
+}
+
+test "strange answers never hang a page" {
+    let good = parsed("{\"tracksV2\":{\"items\":[{\"item\":{\"data\":${track("a")}}}]},\"albumsV2\":{\"items\":[{\"data\":${album()}}]},\"artists\":{\"items\":[{\"data\":{\"uri\":\"spotify:artist:L\",\"profile\":{\"name\":\"L\"}}}]},\"playlists\":{\"items\":[]},\"profile\":{\"name\":\"L\"},\"discography\":{\"topTracks\":{\"items\":[{\"track\":${track("a")}}]},\"albums\":{\"items\":[{\"releases\":{\"items\":[${album()}]}}]}},\"home\":{\"sectionContainer\":{\"sections\":{\"items\":[{\"data\":{\"title\":{\"text\":\"M\"}},\"sectionItems\":{\"items\":[{\"content\":{\"data\":${album()}}}]}}]}}}}")
+    assert good.is_object()
+    let odd: Vec<str> = ["null", "\"\"", "-1", "1e300", "[]", "{}", "\"spotify:\"", "\"spotify:track:\"", "[null]", "true"]
+    let seed: u64 = 0x9E37_79B9_7F4A_7C15
+    let pages: u64 = 0
+    for _ in 0..20_000u64 {
+        let v = good.clone()
+        for _ in 0..1 + random(mut seed, 3) {
+            let at = random(mut seed, places(v))
+            let new = odd[random(mut seed, odd.len())].clone()
+            let changed = ""
+            swapped(mut changed, v, mut at, new)
+            v = std.json.Value.parse(changed)?
+        }
+        let made: Vec<Answer> = [Answer { shelves: home(v) }]
+        if found(.Some(v)) is .Some(a) { made.push(a.clone()) }
+        if artist(.Some(v)) is .Some(a) { made.push(a.clone()) }
+        for page in made {
+            pages += 1
+            let p = shown(page)
+            let top = p.pages.len() - 1
+            assert p.pages[top].load == nightrust.music.Load.Done
+            for s in p.pages[top].shelves {
+                for i in s.items { assert i.duration >= 0.0 && i.duration <= 1e6 && !(i.id.is_empty() && i.list.is_empty()) }
+            }
+        }
+    }
+    assert pages > 40_000
+}
+
+// ---- requests, answered by a made-up Spotify ----
+
+struct Planned { host: str, reply: Option<nightrust.web.Reply> }
+struct Told { planned: Vec<Planned>, sent: Vec<nightrust.web.Request> }
+
+shareable service Stage {
+    // The next answer of a host; None when it can't be reached.
+    fn plan(host: str, reply: Option<nightrust.web.Reply>);
+    fn sent() -> Vec<nightrust.web.Request>;
+}
+
+fn token_host() -> str { "open.spotify.com" }
+fn client_host() -> str { "clienttoken.spotify.com" }
+fn query_host() -> str { "api-partner.spotify.com" }
+fn reply(status: u32, body: str) -> Option<nightrust.web.Reply> { .Some(nightrust.web.Reply { status: status, body: body.clone() }) }
+
+fn staged(mut t: Told, r: nightrust.web.Request) -> Option<nightrust.web.Reply> {
+    t.sent.push(r.clone())
+    for i in 0..t.planned.len() {
+        if t.planned[i].host == r.host {
+            let p = t.planned[i].clone()
+            let rest: Vec<Planned> = []
+            for j in 0..t.planned.len() { if j != i { rest.push(t.planned[j].clone()) } }
+            t.planned = rest
+            return p.reply.clone()
+        }
+    }
+    if r.host == token_host() { return reply(200, r#"{"isAnonymous":false,"accessToken":"made-up","accessTokenExpirationTimestampMs":3600000}"#) }
+    if r.host == client_host() { return reply(200, r#"{"granted_token":{"token":"made-up-too"}}"#) }
+    .None
+}
+
+layer Staged: nightrust.web.Exchange, Stage {
+    let state: std.sync.Shared<std.sync.Mutex<Told>> = std.sync.Shared.new_mutex<Told>(Told { planned: [], sent: [] })
+    fn send(r: nightrust.web.Request) -> nightrust.web.Reply fails { nightrust.web.Unreachable } {
+        let got = std.sync.Shared.with_mutex(state, |mut t| staged(mut t, r))
+        let .Some(x) = got else { fail nightrust.web.Unreachable { why: "no network" } }
+        x
+    }
+    fn plan(host: str, reply: Option<nightrust.web.Reply>) {
+        std.sync.Shared.with_mutex(state, |mut t| t.planned.push(Planned { host: host.clone(), reply: reply.clone() }))
+    }
+    fn sent() -> Vec<nightrust.web.Request> { std.sync.Shared.with_mutex(state, |mut t| t.sent.clone()) }
+}
+
+fn mine() -> Spotify { spotify([Cookie { name: "sp_dc", value: "made-up-cookie" }], "Europe/London") }
+fn why(mut s: Spotify, what: str, arg: str) -> str needs { nightrust.web.Exchange, std.sys.Clock, std.sys.Random } {
+    try { let _ = s.answer(what, arg)?; "" } catch { Refused { why } => why.clone() }
+}
+fn asked_of(host: str) -> u64 needs { Stage } {
+    let n: u64 = 0
+    for r in Stage.sent() { if r.host == host { n += 1 } }
+    n
+}
+fn value_of(r: nightrust.web.Request, name: str) -> str {
+    for h in r.headers { if h.key == name { return h.value.clone() } }
+    ""
+}
+fn search_reply() -> str { "{\"data\":{\"searchV2\":{\"tracksV2\":{\"items\":[{\"item\":{\"data\":${track("a")}}}]}}}}" }
+
+test "a list is asked for as the web player does" {
+    provide { Staged, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = mine()
+        Stage.plan(query_host(), reply(200, search_reply()))
+        let page = s.answer("search", "a \"b\"")?
+        assert page.shelves[0].items[0].id == "a"
+        let sent = Stage.sent()
+        assert sent.len() == 3
+        assert sent[0].host == token_host() && sent[0].body is .None && value_of(sent[0], "cookie") == "sp_dc=made-up-cookie"
+        assert sent[0].path == "/api/token?reason=init&productType=web-player&totp=${code(0)}&totpServer=${code(0)}&totpVer=61"
+        assert sent[1].host == client_host() && value_of(sent[1], "content-type") == "application/json"
+        let device = parsed(sent[1].body ?? "")
+        assert text(find(device, ["client_data", "js_sdk_data", "device_id"])).len() == 36
+        assert text(find(device, ["client_data", "js_sdk_data", "os"])) == "android" && text(find(device, ["client_data", "client_id"])) == web_client_id()
+        assert sent[2].host == query_host() && sent[2].path == "/pathfinder/v2/query"
+        assert value_of(sent[2], "authorization") == "Bearer made-up" && value_of(sent[2], "client-token") == "made-up-too"
+        let q = parsed(sent[2].body ?? "")
+        assert text(find(q, ["variables", "searchTerm"])) == "a \"b\"" && text(find(q, ["operationName"])) == "searchDesktop"
+        assert text(find(q, ["extensions", "persistedQuery", "sha256Hash"])) == known("searchDesktop")[0]
+        // The cookie goes to the token address only.
+        for i in 1..3u64 { assert value_of(sent[i], "cookie") == "" }
+        // Tokens are used again.
+        Stage.plan(query_host(), reply(200, search_reply()))
+        let _ = s.answer("search", "b")?
+        assert asked_of(token_host()) == 1 && asked_of(client_host()) == 1
+    }
+}
+
+test "every list is read" {
+    provide { Staged, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = mine()
+        let t = track("a")
+        let a = album()
+        let list = "{\"data\":{\"playlistV2\":{\"name\":\"Mix\",\"images\":{\"items\":[{\"sources\":[{\"url\":\"c\"}]}]},\"content\":{\"totalCount\":1,\"items\":[{\"itemV2\":{\"data\":$t}}]}}}}"
+        Stage.plan(query_host(), reply(200, list))
+        let p = s.answer("list", "/playlist/P")?
+        assert p.title == "Mix" && p.art == "c" && p.shelves[0].items[0].id == "a"
+
+        Stage.plan(query_host(), reply(200, "{\"data\":{\"albumUnion\":{\"name\":\"Bewitched\",\"artists\":{\"items\":[{\"profile\":{\"name\":\"Laufey\"}}]},\"coverArt\":{\"sources\":[{\"url\":\"c\"}]},\"tracksV2\":{\"totalCount\":1,\"items\":[{\"track\":{\"uri\":\"spotify:track:z\",\"name\":\"Z\"}}]}}}}"))
+        let b = s.answer("list", "/album/B")?
+        assert b.title == "Bewitched" && b.artist == "Laufey" && b.art == "c"
+        assert b.shelves[0].items[0].album == "Bewitched" && b.shelves[0].items[0].art == "c"
+
+        Stage.plan(query_host(), reply(200, "{\"data\":{\"artistUnion\":{\"profile\":{\"name\":\"Laufey\"},\"discography\":{\"albums\":{\"items\":[{\"releases\":{\"items\":[$a,$a]}}]}}}}}"))
+        let c = s.answer("list", "/artist/L")?
+        assert c.title == "Laufey" && c.shelves.len() == 1 && c.shelves[0].title == "Albums" && c.shelves[0].items.len() == 1
+
+        Stage.plan(query_host(), reply(200, "{\"data\":{\"me\":{\"library\":{\"tracks\":{\"totalCount\":1,\"items\":[{\"track\":{\"_uri\":\"spotify:track:q\",\"data\":{\"name\":\"Q\"}}}]}}}}}"))
+        let d = s.answer("list", "/collection/tracks")?
+        assert d.title == "Liked Songs" && d.shelves[0].items[0].id == "q"
+
+        for _ in 0..3 { Stage.plan(query_host(), reply(200, "{\"data\":{\"me\":{\"libraryV3\":{\"totalCount\":1,\"items\":[{\"item\":{\"_uri\":\"spotify:album:B\",\"data\":$a}}]}}}}")) }
+        let e = s.answer("library", "")?
+        assert e.shelves[0].title == "Your library" && e.shelves[0].items.len() == 4 && e.shelves[0].items[0].list == "/collection/tracks"
+
+        Stage.plan(query_host(), reply(200, "{\"data\":{\"home\":{\"sectionContainer\":{\"sections\":{\"items\":[{\"data\":{\"title\":{\"text\":\"M\"}},\"sectionItems\":{\"items\":[{\"content\":{\"data\":$a}}]}}]}}}}}"))
+        assert s.answer("home", "")?.shelves[0].title == "M"
+
+        Stage.plan("spclient.wg.spotify.com", reply(200, r#"{"mediaItems":[{"uri":"spotify:playlist:P"}]}"#))
+        Stage.plan(query_host(), reply(200, list))
+        assert s.answer("radio", "a")?.title == "Mix"
+        // What was sent is JSON, whichever list it was for.
+        for r in Stage.sent() { if r.body is .Some(b) { assert parsed(b).is_object() } }
+        assert why(mut s, "list", "/show/x") == "Unknown list" && why(mut s, "queue", "") == "Unknown request"
+    }
+}
+
+test "refused tokens, waits and failures" {
+    provide { Staged, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        // A refused token is renewed once.
+        let s = mine()
+        Stage.plan(query_host(), reply(401, ""))
+        Stage.plan(query_host(), reply(200, search_reply()))
+        assert why(mut s, "search", "a") == "" && asked_of(token_host()) == 2
+        Stage.plan(query_host(), reply(401, ""))
+        Stage.plan(query_host(), reply(401, ""))
+        assert why(mut s, "search", "a") == "Spotify no longer accepts this sign-in"
+
+        // A short wait is waited, a long one is not, and nothing is sent until it is over.
+        let start = std.sys.Clock.now()
+        Stage.plan(query_host(), .Some(nightrust.web.Reply { status: 429, body: "", rest: .Some(3) }))
+        Stage.plan(query_host(), reply(200, search_reply()))
+        assert why(mut s, "search", "a") == "" && std.sys.Clock.now() - start == seconds(3)
+        Stage.plan(query_host(), .Some(nightrust.web.Reply { status: 429, body: "", rest: .Some(600) }))
+        assert why(mut s, "search", "a") == "Spotify asks to wait a little"
+        let before = Stage.sent().len()
+        assert why(mut s, "search", "a") == "Spotify asks to wait a little" && Stage.sent().len() == before
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        Stage.plan(query_host(), reply(200, search_reply()))
+        assert why(mut s, "search", "a") == ""
+
+        // A failure is tried once more.
+        Stage.plan(query_host(), reply(503, ""))
+        Stage.plan(query_host(), reply(200, search_reply()))
+        assert why(mut s, "search", "a") == ""
+        Stage.plan(query_host(), reply(503, ""))
+        Stage.plan(query_host(), reply(503, ""))
+        assert why(mut s, "search", "a") == "Spotify has a problem"
+        // The made-up network has no plan left.
+        assert why(mut s, "search", "a") == "Can't reach Spotify"
+    }
+}
+
+test "a refused sign-in is left alone for a while" {
+    provide { Staged, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = mine()
+        Stage.plan(token_host(), .Some(nightrust.web.Reply { status: 200, body: r#"{"isAnonymous":true,"accessToken":"x"}"#, cookies: ["sp_dc=next; Path=/"] }))
+        assert why(mut s, "home", "") == "Spotify no longer accepts this sign-in"
+        assert s.cookie("sp_dc") == .Some("next")
+        assert why(mut s, "home", "") == "Spotify no longer accepts this sign-in" && Stage.sent().len() == 1
+        std.sys.Clock.Test.advance(std.time.seconds(31))
+        Stage.plan(token_host(), reply(403, ""))
+        assert why(mut s, "home", "") == "Spotify refused the sign-in (HTTP 403)"
+        std.sys.Clock.Test.advance(std.time.seconds(31))
+        Stage.plan(client_host(), reply(400, ""))
+        assert why(mut s, "home", "") == "Spotify gave no client token (HTTP 400)"
+    }
+}
+
+test "new hashes are looked up once" {
+    provide { Staged, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let s = mine()
+        let new = repeated("a", 64)
+        for _ in 0..2 { Stage.plan(query_host(), reply(412, "")) }
+        Stage.plan("francescograzioso.github.io", reply(200, "{\"schema_version\":1,\"last_updated\":\"2026-12-27T00:00:00Z\",\"operations\":{\"searchDesktop\":{\"hash\":\"$new\"}}}"))
+        Stage.plan(query_host(), reply(200, search_reply()))
+        assert why(mut s, "search", "a") == ""
+        // The one that worked is tried first from then on.
+        Stage.plan(query_host(), reply(200, search_reply()))
+        assert why(mut s, "search", "a") == ""
+        let sent = Stage.sent()
+        let last = parsed(sent[sent.len() - 1].body ?? "")
+        assert text(find(last, ["extensions", "persistedQuery", "sha256Hash"])) == new
+        for _ in 0..3 { Stage.plan(query_host(), reply(412, "")) }
+        assert why(mut s, "search", "a") == "Spotify has changed how lists are asked for"
+        assert asked_of("francescograzioso.github.io") == 1
+    }
+}
+
+test "answers come from a thread of their own" {
+    provide { Staged, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let ask = nightrust.music.Ask.Get { n: 4, what: "search", arg: "a", page: false }
+        assert answers(ask) && !answers(.Get { n: 4, what: "search", arg: "a", page: true }) && !answers(.Get { n: 4, what: "queue", arg: "", page: false })
+        Stage.plan(query_host(), reply(200, search_reply()))
+        // The second one is refused at once.
+        Stage.plan(query_host(), reply(403, ""))
+        let d = Direct.new("made-up-cookie", "Europe/London")
+        let all: Vec<Done> = []
+        scope {
+            let t = fork { d.work() }
+            d.ask(ask)
+            d.ask(nightrust.music.Ask.Get { n: 5, what: "search", arg: "b", page: false })
+            for _ in 0..500 {
+                for x in d.done() { all.push(x.clone()) }
+                if all.len() == 2 { break }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            d.stop()
+            std.tasks.Task.join_ok(move t)
+        }
+        Direct.free(move d)
+        assert all.len() == 2
+        let answered = false
+        if all[0] is .Page { text: m } { answered = m.starts_with("{\"type\":\"page\",\"n\":4,") }
+        let failed = false
+        if all[1] is .Failed { ask: .Get { n, .. } } { failed = n == 5 }
+        assert answered && failed
+    }
+}
+
+// Asks Spotify itself, signed out.
+@skip("asks Spotify itself")
+test "online: Spotify answers" {
+    provide { std.Unsafe, std.sys.Clock.Live, std.sys.Random.Live, nightrust.web.WinHttp } {
+        provide { nightrust.web.Exchange.Windows } {
+            let s = spotify([], "Europe/London")
+            s.signed_out = true
+            let bad: Vec<str> = []
+            for q in [["home", ""], ["search", "laufey"], ["list", "/album/4aawyAB9vmqN3uQ7FjRGTy"], ["list", "/artist/0OdUWJ0sBjDrqHygGUXeCF"], ["list", "/playlist/37i9dQZF1DXcBWIGoYBM5M"], ["radio", "4cOdK2wGLETKBW3PvgPWqT"]] {
+                let n: u64 = 0
+                try { for x in s.answer(q[0], q[1])?.shelves { n += x.items.len() } } catch { Refused { .. } => {} }
+                if n == 0 { bad.push("${q[0]} ${q[1]}") }
+            }
+            assert bad.len() == 0
+        }
+    }
+}

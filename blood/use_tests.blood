@@ -1,0 +1,242 @@
+// Random use of the player. Afterwards nothing may be left hanging.
+namespace nightrust.music
+
+// The song the page was given.
+struct Sounding { id: str, plays: bool, begun: bool }
+
+// Stands in for the hidden page and for the requests answered without it.
+struct Sim {
+    p: Player
+    without_page: bool
+    // Open and ready; otherwise it is starting, unless the player sleeps.
+    up: bool = false
+    asked: Vec<Ask> = []
+    direct: Vec<Ask> = []
+    now: Option<Sounding> = .None
+    wrong: str = ""
+    trace: str = ""
+    seed: u64
+}
+
+fn sim(n: u64) -> Sim {
+    let on_spotify = n % 4 != 0
+    let p = player(if on_spotify { .Spotify } else { .YouTubeMusic }, 1.0, n, 100.0)
+    p.fetch()
+    let seed = (n.wrapping_mul(0x9E3779B97F4A7C15)) | 1
+    Sim { p: p, without_page: (seed >> 40) & 1 == 1 && on_spotify, seed: seed }
+}
+
+fn Sim.random(mut s: Sim, below: u64) -> u64 {
+    s.seed = s.seed ^ (s.seed << 13)
+    s.seed = s.seed ^ (s.seed >> 7)
+    s.seed = s.seed ^ (s.seed << 17)
+    (s.seed >> 20) % below
+}
+
+fn Sim.blame(mut s: Sim, what: str) { s.wrong = "${s.wrong}$what; " }
+fn Sim.spotify(s: Sim) -> bool { s.p.service == .Spotify }
+fn Sim.plays(s: Sim) -> bool { if s.now is .Some(n) { n.plays } else { false } }
+fn Sim.begun(s: Sim) -> bool { if s.now is .Some(n) { n.begun } else { false } }
+fn Sim.sounds(s: Sim) -> str { if s.now is .Some(n) { if n.plays { n.id.clone() } else { "" } } else { "" } }
+
+fn Sim.set_plays(mut s: Sim, on: bool) {
+    let .Some(n) = s.now else { return }
+    s.now = .Some(Sounding { id: n.id.clone(), plays: on, begun: n.begun })
+}
+
+fn Sim.gone(mut s: Sim) {
+    s.up = false
+    s.asked.clear()
+    s.now = .None
+}
+
+fn direct_kind(a: Ask) -> bool {
+    asks_for(a, "home") || asks_for(a, "library") || asks_for(a, "search") || asks_for(a, "list")
+}
+
+// The same steps as the main loop takes.
+fn Sim.pump(mut s: Sim, rest: bool) {
+    if s.without_page {
+        for a in s.p.take_direct(|m| direct_kind(m)) { s.direct.push(a.clone()) }
+    }
+    if rest { s.p.used = s.p.now - 9.0 }
+    if !s.p.wakes() && s.spotify() && !s.p.asleep && rest && s.p.idle_for(5.0) {
+        s.p.sleep()
+        s.gone()
+    }
+    if s.p.refresh {
+        s.p.refresh = false
+        s.gone()
+    }
+    for m in s.p.take_messages() {
+        match m {
+            .Load { id, play, .. } => { s.now = .Some(Sounding { id: id.clone(), plays: play, begun: false }) }
+            .Get { .. } => { s.asked.push(m.clone()) }
+            .Play => {
+                if s.now is .None { s.blame("Play pressed with no song of ours in the page") } else { s.set_plays(true) }
+            }
+            .Pause => {
+                if s.begun() || !s.spotify() { s.set_plays(false) } else { s.now = .None }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn answer(a: Ask) -> str {
+    let n = a.number()
+    "{\"type\":\"page\",\"n\":$n,\"page\":{\"title\":\"T\",\"shelves\":[{\"title\":\"S\",\"items\":[{\"id\":\"r${n}0\",\"title\":\"R\"},{\"id\":\"r${n}1\",\"title\":\"R\"},{\"id\":\"r${n}2\",\"title\":\"R\"}]}]}}"
+}
+
+fn Sim.state(mut s: Sim, state: i64) {
+    let .Some(n) = s.now else { return }
+    let id = n.id.clone()
+    let plays = n.plays
+    // YouTube's player keeps a video that ended and Play starts it again.
+    if state == 0 && s.spotify() {
+        s.now = .None
+    } else {
+        s.now = .Some(Sounding { id: id.clone(), plays: plays && state != 0, begun: true })
+    }
+    say(mut s.p, state, id, 3.0)
+}
+
+fn Sim.first(mut s: Sim) -> Ask {
+    let a = s.asked[0].clone()
+    s.asked = tail(s.asked)
+    a
+}
+fn tail(v: Vec<Ask>) -> Vec<Ask> {
+    let out: Vec<Ask> = []
+    for i in 1..v.len() { out.push(v[i].clone()) }
+    out
+}
+
+fn Sim.step(mut s: Sim) {
+    let k = s.random(26)
+    s.trace = "${s.trace}$k "
+    let d = s.random(5)
+    let id = "s$d"
+    s.p.now += 0.01
+    if k == 0 { s.p.open(.Home) }
+    if k == 1 { s.p.open(.Library) }
+    if k == 2 { s.p.open(Kind.Search { words: id.clone() }) }
+    if k == 3 { s.p.open(Kind.List { id: id.clone() }) }
+    if k == 4 { s.p.open_artist(song(id)) }
+    if k == 5 || k == 6 { s.p.back() }
+    if k == 7 { s.p.play_song(song(id)) }
+    if k == 8 { s.p.play_list([song("s0"), song("s1"), song("s2")], d % 3) }
+    if k == 9 || k == 10 { s.p.command(.Next) }
+    if k == 11 { s.p.command(.Previous) }
+    if k == 12 || k == 13 { s.p.command(.Toggle) }
+    if k == 14 { s.p.seek(20.0) }
+    if k == 15 { s.p.add(song(id)) }
+    if k == 16 { s.p.choose(song(id)) }
+    if k == 17 { s.p.save(song(id), Item {}) }
+    if k == 18 && s.up && s.asked.len() > 0 {
+        let r = s.first()
+        s.p.receive(answer(r))
+    }
+    if k == 19 && s.up && s.asked.len() > 0 {
+        let r = s.first()
+        s.p.receive("{\"type\":\"failed\",\"n\":${r.number()},\"why\":\"no\"}")
+    }
+    if k == 20 && s.direct.len() > 0 {
+        let r = s.direct[0].clone()
+        s.direct = tail(s.direct)
+        if s.random(2) == 0 { s.p.answered(answer(r)) } else { s.p.refused(r) }
+    }
+    if k == 21 && s.without_page {
+        s.direct.clear()
+        s.p.end_direct()
+    }
+    if k == 22 && s.up && s.plays() { s.state(1) }
+    if k == 23 && s.up && s.plays() && s.begun() { s.state(0) }
+    if k == 24 && s.up && s.plays() && !s.begun() {
+        s.now = .None
+        let code: i64 = if s.spotify() { 1001 } else { 150 }
+        s.p.receive("{\"type\":\"error\",\"code\":$code}")
+    }
+    // The engine crashed, or the page was loaded again.
+    if k == 25 && s.up {
+        s.gone()
+        s.p.restart()
+    }
+    // Often several things happen before the page hears of the first.
+    if s.random(3) > 0 {
+        let rest = s.random(4) == 0
+        s.pump(rest)
+    }
+    if !s.up && !s.p.asleep && s.random(3) == 0 { s.ready() }
+}
+
+fn Sim.ready(mut s: Sim) {
+    s.up = true
+    signed(mut s.p, true)
+}
+
+// Everything still on its way arrives.
+fn Sim.settle(mut s: Sim) {
+    for _ in 0..12 {
+        s.pump(false)
+        if !s.up && !s.p.asleep {
+            s.ready()
+            s.pump(false)
+        }
+        let all = std.mem.take(mut s.direct)
+        for a in std.mem.take(mut s.asked) { all.push(a.clone()) }
+        for r in all {
+            if s.p.direct.contains(r.number()) { s.p.answered(answer(r)) } else { s.p.receive(answer(r)) }
+        }
+        if s.plays() { s.state(1) }
+    }
+}
+
+fn Sim.check(mut s: Sim) {
+    s.settle()
+    if s.p.radio is .Some(_) { s.blame("suggestions never arrive") }
+    if s.p.saves.len() > 0 { s.blame("adding a song never ends") }
+    if s.p.direct.len() > 0 { s.blame("a direct request is never answered") }
+    let choosing = false
+    if s.p.choice is .Some(c) { choosing = c.load is .Waiting }
+    if choosing { s.blame("the list of libraries never loads") }
+    if s.p.queue.len() > 0 && s.p.at >= s.p.queue.len() { s.blame("no current song") }
+    let at = s.p.position()
+    if !(at >= 0.0 && at < 100000.0) { s.blame("position") }
+    let sounds = s.sounds()
+    if s.p.wants && sounds != now_id(s.p) { s.blame("shows playing, but another song or none sounds") }
+    if s.p.wants && !s.p.playing { s.blame("should play but does not") }
+    if !s.p.wants && sounds != "" { s.blame("sounds although stopped") }
+    for _ in 0..history() + 1 {
+        if s.p.waiting() { s.blame("a page loads forever") }
+        s.p.back()
+        s.settle()
+    }
+    // Play always gives sound in the end.
+    if s.p.has_song() && !s.p.wants {
+        s.p.set_playing(true)
+        s.settle()
+        if !s.p.playing { s.blame("Play does nothing") }
+    }
+}
+
+// The first thing that went wrong, with the steps that led to it.
+fn sweep(steps: u64) -> str {
+    for n in 1..3000 {
+        let s = sim(n)
+        for _ in 0..steps { s.step() }
+        s.check()
+        if s.wrong != "" { return "seed $n, without page ${s.without_page}: ${s.wrong} after ${s.trace}" }
+    }
+    ""
+}
+
+test "random use, 2 steps" { assert sweep(2) == "" }
+test "random use, 3 steps" { assert sweep(3) == "" }
+test "random use, 4 steps" { assert sweep(4) == "" }
+test "random use, 5 steps" { assert sweep(5) == "" }
+test "random use, 6 steps" { assert sweep(6) == "" }
+test "random use, 8 steps" { assert sweep(8) == "" }
+test "random use, 12 steps" { assert sweep(12) == "" }
+test "random use, 25 steps" { assert sweep(25) == "" }
+test "random use, 60 steps" { assert sweep(60) == "" }

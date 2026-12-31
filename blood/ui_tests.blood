@@ -1,0 +1,127 @@
+namespace nightrust.ui
+
+fn at(w: u64, x: u64, y: u64) -> u64 { (y * w + x) * 4 }
+
+fn fresh(move p: nightrust.painter.Painter, design: nightrust.config.Design, input: Input) -> Ui {
+    let pal = nightrust.config.Config {}.palette()
+    Ui { p: move p, k: 1.0, pal: pal, look: nightrust.look.of(design, pal), input: input, drag: .None, mo: nightrust.motion.Motion {} }
+}
+
+fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.01 }
+
+test "keys tell things and their parts apart" {
+    assert key("a") == key("a") && key("a") != key("b")
+    assert nth("a", 0) != nth("a", 1) && nth("a", 0) != key("a")
+    assert part(key("a"), "on") != part(key("b"), "on") && part(key("a"), "on") != part(key("a"), "hover")
+}
+
+test "colours glide to another design" {
+    let pal = nightrust.config.Config {}.palette()
+    let mo = nightrust.motion.Motion { on: true }
+    let s = Shift {}
+    let glass = nightrust.look.of(.Glass, pal)
+    let to = nightrust.look.of(.Expressive, pal)
+    mo.step(0.016)
+    assert s.look(mut mo, .Glass, pal).bg == glass.bg
+    mo.step(0.016)
+    let first = s.look(mut mo, .Expressive, pal)
+    assert first.bg != to.bg && mo.busy
+    for i in 0..200 {
+        mo.step(0.016)
+        let _ = s.look(mut mo, .Expressive, pal)
+    }
+    mo.step(0.016)
+    assert s.look(mut mo, .Expressive, pal).bg == to.bg
+}
+
+test "controls draw and answer clicks in every design" {
+    provide { std.Unsafe, nightrust.gpu.Gpu } {
+        let p = nightrust.painter.painter()?
+        let target = p.offscreen(300, 300)?
+        for design in [nightrust.config.Design.Glass, .Expressive, .Legacy] {
+            let ui = fresh(move p, design, Input { x: 250.0, y: 20.0, press: true, down: true })
+            let on = false
+            ui.p.begin(target)
+            assert ui.toggle(10.0, 4.0, 280.0, "Switch", mut on) && on
+            assert !ui.button(10.0, 50.0, 100.0, "Go", true) && !ui.button(120.0, 50.0, 100.0, "Stop", false)
+            assert !ui.chip("Arial", "Arial", true, 10.0, 100.0)
+            assert ui.choices("c", ["One", "Two", "Three"], 0, 10.0, 150.0, 280.0) is .None
+            let v: f32 = 0.5
+            assert !ui.slider(10.0, 200.0, 280.0, "Size", "50%", mut v, 0.0, 1.0) && ui.drag is .None
+            ui.keys(["Ctrl", "L"], 290.0, 260.0)
+            assert near(ui.a, 1.0)
+            ui.p.end()?
+            let px = ui.p.read(target)?
+            // The switch, the button, the chip, the marker, the track and a keycap are there.
+            assert px[at(300, 270, 20) + 3] == 255
+            assert px[at(300, 30, 56) + 3] == 255 && px[at(300, 140, 56) + 3] > 0
+            assert px[at(300, 20, 116) + 3] == 255 && px[at(300, 30, 168) + 3] == 255
+            assert px[at(300, 40, if ui.look.you { 229 } else { 228 }) + 3] == 255 && px[at(300, 286, 270) + 3] == 255
+            assert px[at(300, 150, 290) + 3] == 0
+
+            // Each of them, pressed.
+            ui.p.begin(target)
+            ui.input = Input { x: 50.0, y: 60.0, press: true }
+            assert ui.button(10.0, 50.0, 100.0, "Go", true)
+            ui.input.y = 110.0
+            assert ui.chip("Arial", "Arial", true, 10.0, 100.0)
+            ui.input = Input { x: 280.0, y: 160.0, press: true }
+            assert ui.choices("c", ["One", "Two", "Three"], 0, 10.0, 150.0, 280.0) == .Some(2)
+            assert ui.choices("c", ["One", "Two", "Three"], 2, 10.0, 150.0, 280.0) is .None
+            ui.input = Input { x: 80.0, y: 225.0, press: true, down: true }
+            assert ui.slider(10.0, 200.0, 280.0, "Size", "50%", mut v, 0.0, 1.0) && near(v, 0.25)
+            // Held, it follows the pointer anywhere.
+            ui.input = Input { x: 999.0, y: 0.0, down: true }
+            assert ui.slider(10.0, 200.0, 280.0, "Size", "50%", mut v, 0.0, 1.0) && near(v, 1.0)
+            assert !ui.slider(10.0, 250.0, 280.0, "Other", "", mut v, 0.0, 1.0)
+            ui.p.end()?
+            p = move ui.p
+        }
+        nightrust.gpu.release(target)
+        p.close()
+    }
+}
+
+test "the marker says what it covers and the wave stays on its track" {
+    provide { std.Unsafe, nightrust.gpu.Gpu } {
+        let p = nightrust.painter.painter()?
+        let target = p.offscreen(300, 100)?
+        let ui = fresh(move p, .Expressive, Input { x: -1.0 })
+        ui.p.begin(target)
+        let under = ui.drop("d", [Place { x: 0.0, w: 50.0 }, Place { x: 50.0, w: 50.0 }], 1, 0.0, 30.0)
+        assert near(under[0], 0.0) && near(under[1], 1.0)
+        ui.bar(10.0, 70.0, 280.0, 0.5, 4.0, 0.0, 1.0)
+        ui.p.end()?
+        let px = ui.p.read(target)?
+        assert px[at(300, 75, 15) + 3] == 255 && px[at(300, 25, 15) + 3] == 0
+        let lit: u64 = 0
+        for y in 60..80 { if px[at(300, 80, y) + 3] > 128 { lit += 1 } }
+        assert lit >= 3 && lit <= 8 && px[at(300, 80, 55) + 3] == 0
+        nightrust.gpu.release(target)
+        ui.p.close()
+    }
+}
+
+test "long text ends in an ellipsis within its width" {
+    provide { std.Unsafe, nightrust.gpu.Gpu } {
+        let p = nightrust.painter.painter()?
+        let target = p.offscreen(300, 60)?
+        let ui = fresh(move p, .Glass, Input {})
+        ui.p.begin(target)
+        ui.short("Ünbelievably löng títle 😀 of a song nobody can read", 10.0, 10.0, 120.0, 14.0, 600, nightrust.colour.white())
+        ui.short("", 10.0, 40.0, 0.0, 14.0, 600, nightrust.colour.white())
+        ui.short("One", 200.0, 10.0, 90.0, 14.0, 600, nightrust.colour.white())
+        ui.p.end()?
+        let px = ui.p.read(target)?
+        let last: u64 = 0
+        let other = false
+        for y in 0..60 {
+            for x in 0..300 {
+                if px[at(300, x, y) + 3] > 60 { if x < 195 { last = std.num.max(last, x) } else { other = true } }
+            }
+        }
+        assert last > 90 && last <= 131 && other
+        nightrust.gpu.release(target)
+        ui.p.close()
+    }
+}

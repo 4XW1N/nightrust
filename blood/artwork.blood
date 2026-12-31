@@ -1,0 +1,138 @@
+// Finds a large version of the small cover Windows passes along, in Apple's public music catalogue.
+namespace nightrust.artwork
+
+@derive(std.Json)
+struct Reply { results: Vec<Item> = [] }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Item {
+    track_name: str = "",
+    artist_name: str = "",
+    track_time_millis: f32 = 0.0,
+    artwork_url100: str = "",
+}
+
+struct Score { off: f32, url: str }
+
+fn grid() -> u64 { 12 }
+
+// Average difference per channel, out of 255, below which two covers are the same picture.
+fn same() -> f32 { 16.0 }
+
+// A tiny version of the middle square, for comparing pictures of different sizes.
+fn signature(c: nightrust.media.Cover) -> Vec<f32> {
+    let w = c.w.to_u64()
+    let h = c.h.to_u64()
+    let side = if w < h { w } else { h }
+    let x0 = (w - side) / 2
+    let y0 = (h - side) / 2
+    let out: Vec<f32> = []
+    for gy in 0..grid() {
+        for gx in 0..grid() {
+            let blue: f32 = 0.0
+            let green: f32 = 0.0
+            let red: f32 = 0.0
+            let n: f32 = 0.0
+            for y in from(gy, side)..until(gy, side) {
+                for x in from(gx, side)..until(gx, side) {
+                    let i = ((y0 + y) * w + x0 + x) * 4
+                    blue += c.bgra[i].to_f32()
+                    green += c.bgra[i + 1].to_f32()
+                    red += c.bgra[i + 2].to_f32()
+                    n += 1.0
+                }
+            }
+            for v in [blue, green, red] { out.push(v / n) }
+        }
+    }
+    out
+}
+
+// Where a square of the grid starts and ends; it is never empty.
+fn from(g: u64, side: u64) -> u64 { g * side / grid() }
+fn until(g: u64, side: u64) -> u64 {
+    let end = from(g + 1, side)
+    let least = from(g, side) + 1
+    if end > least { end } else { least }
+}
+
+fn difference(a: [f32], b: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..a.len() { sum += std.f32.abs(a[i] - b[i]) }
+    sum / a.len().to_f32()
+}
+
+fn smaller_side(c: nightrust.media.Cover) -> u32 { if c.w < c.h { c.w } else { c.h } }
+
+// Fetches one picture.
+pub fn download(url: str) -> nightrust.media.Cover needs { nightrust.web.WinHttp, std.sys.Clock, nightrust.media.Pictures, nightrust.gpu.Gpu } fails { nightrust.web.Unreachable } {
+    let .Some(at) = nightrust.web.split(url) else { fail nightrust.web.Unreachable { why: "not an address" } }
+    let .Some(bytes) = nightrust.web.bytes(at.host, at.path, 15000, 30_000_000, |n| ())? else { fail nightrust.web.Unreachable { why: "no picture there" } }
+    try { nightrust.media.decode(bytes)? } catch { nightrust.gpu.Broken { .. } => { fail nightrust.web.Unreachable { why: "a picture that can't be read" } } }
+}
+
+// How far the picture at `url` is from `want`, or None when it can't be had.
+fn compare(url: str, want: [f32]) -> Option<Score> needs { nightrust.web.WinHttp, std.sys.Clock, nightrust.media.Pictures, nightrust.gpu.Gpu } {
+    try {
+        let c = download(url)?
+        .Some(Score { off: difference(signature(c), want), url: url.clone() })
+    } catch { nightrust.web.Unreachable { .. } => .None }
+}
+
+// Blocking lookup. Fails when the network does; None means there is nothing better.
+pub fn fetch(raw: nightrust.lyrics.Track, small: Option<nightrust.media.Cover>) -> Option<nightrust.media.Cover> needs { nightrust.web.Web, nightrust.web.WinHttp, std.sys.Clock, nightrust.media.Pictures, nightrust.gpu.Gpu, std.tasks.Tasks } fails { nightrust.web.Unreachable } {
+    let t = nightrust.lyrics.normalize(raw)
+    let singer = nightrust.lyrics.main_artist(t.artist)
+    let title = nightrust.lyrics.simplify(t.title)
+    let artist = nightrust.lyrics.simplify(singer)
+    if title.is_empty() || artist.is_empty() { return .None }
+    let query: Vec<nightrust.web.Pair> = [
+        nightrust.web.Pair { key: "term", value: "${t.title} $singer" },
+        nightrust.web.Pair { key: "media", value: "music" },
+        nightrust.web.Pair { key: "entity", value: "song" },
+        nightrust.web.Pair { key: "limit", value: "15" },
+    ]
+    let .Some(body) = nightrust.web.Web.get("itunes.apple.com", nightrust.web.address("/search", query), 15000)? else { return .None }
+    let reply = try { std.json.decode<Reply>(body)? } catch { std.json.Bad { .. } => { fail nightrust.web.Unreachable { why: "an answer that can't be read" } } }
+
+    let pick: Option<str> = .None
+    let urls: Vec<str> = []
+    for i in reply.results {
+        if i.artwork_url100.is_empty() || !nightrust.lyrics.simplify(i.track_name).contains(title) { continue }
+        urls.push(i.artwork_url100.clone())
+        // The same song and artist at the same length, whatever its cover looks like.
+        let exact = nightrust.lyrics.simplify(nightrust.lyrics.clean_title(i.track_name)) == title
+            && nightrust.lyrics.simplify(i.artist_name).contains(artist)
+            && t.duration > 1.0
+            && std.f32.abs(i.track_time_millis / 1000.0 - t.duration) < nightrust.lyrics.close()
+        if exact && pick is .None { pick = .Some(i.artwork_url100.clone()) }
+    }
+
+    // Singles, albums and reissues differ, so prefer the one that looks like the player's own.
+    if small is .Some(s) {
+        let want = signature(s)
+        urls.sort()
+        urls.dedup()
+        let best = same()
+        for found in std.tasks.par_map(urls, |u| compare(u, want)) {
+            if found is .Some(f) {
+                if f.off < best {
+                    best = f.off
+                    pick = .Some(f.url.clone())
+                }
+            }
+        }
+    }
+    let .Some(url) = pick else { return .None }
+    let big = download(larger(url))?
+    // Never swap in something smaller than what is already there.
+    if small is .Some(s) { if smaller_side(big) <= smaller_side(s) { return .None } }
+    .Some(big)
+}
+
+// The address of the same picture at 1000 pixels.
+fn larger(url: str) -> str {
+    let p = try { std.text.split_once(url, "100x100bb")? } catch { std.NotFound { .. } => { return url.clone() } }
+    "${p.before}1000x1000bb${p.after}"
+}

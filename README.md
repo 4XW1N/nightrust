@@ -1,10 +1,19 @@
-# NightRust
+# Nightline
 
-**Your music, with words that move.** NightRust is a music player for Windows and Android with animated, word-by-word lyrics in the colours of the album cover. It can draw them over your Windows desktop, or over other apps on Android. It is written in Rust.
+**Your music, with words that move.** Nightline is a music player for Windows and Android with animated, word-by-word lyrics in the colours of the album cover. It can draw them over your Windows desktop, or over other apps on Android. It comes in two editions, NightRust and NightBlood.
 
 [Website](https://4xw1n.github.io/nightrust/) · [Download](https://github.com/4XW1N/nightrust/releases/latest) · [Privacy policy](https://4xw1n.github.io/nightrust/privacy.html) · [Terms of service](https://4xw1n.github.io/nightrust/terms.html)
 
 ![The night screen: a clock, lyrics and a glow around the edges](docs/img/night.jpg)
+
+## Two editions
+
+Nightline is one app with two editions, because the line keeps the blood from going rusty.
+
+- **NightRust** is written in Rust. It is the one that opens first, and the one on Android.
+- **NightBlood** is written in [Blood](https://github.com/anomalyco/blood) and always opens in blood red. It is for Windows only and needs Windows 10 version 1903 or later.
+
+The Windows setup installs both. Switch whenever you like with **Edition** in the settings: the app closes and opens again in the other one, with the same settings and sign-ins.
 
 ## Lyrics styles
 
@@ -71,7 +80,7 @@ You need 64-bit Windows 10 (1809 or later) or Windows 11. The player uses Micros
 
 You need Android 8 or later. The edge light over other apps needs Android 9.
 
-To show the edge light and lyrics over other apps, switch on **Show over other apps** in NightRust's settings, then turn on NightRust in Android's accessibility settings. If Android says the setting is restricted, open NightRust's page in Android's app settings, tap the three dots, choose **Allow restricted settings** and try again. NightRust uses the service only to draw.
+To show the edge light and lyrics over other apps, switch on **Show over other apps** in Nightline's settings, then turn on Nightline in Android's accessibility settings. If Android says the setting is restricted, open Nightline's page in Android's app settings, tap the three dots, choose **Allow restricted settings** and try again. Nightline uses the service only to draw.
 
 ## Shortcuts
 
@@ -98,7 +107,7 @@ cargo run --release     # build and start NightRust
 cargo test --release    # run the tests
 ```
 
-To make the setup file, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run:
+To make the setup file with both editions, install [Blood](https://github.com/anomalyco/blood) and [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File installer\build.ps1
@@ -116,8 +125,8 @@ It ends up in `target\installer`.
 
 ## License
 
-NightRust is free software under the [GNU General Public License, version 3](LICENSE). It comes with no warranty.
+Nightline is free software under the [GNU General Public License, version 3](LICENSE). It comes with no warranty.
 
 **Load Spotify lists directly** is off unless you switch it on. Spotify's page then opens only to play a song, to sign in or out, to add a song to a library, or when a direct request fails. It uses your Spotify sign-in the way Spotify's web player does, and keeps it on your PC, encrypted by Windows. Spotify hasn't approved this: it may break Spotify's terms, put your account at risk or stop working. Use it at your own risk.
 
-NightRust is not affiliated with YouTube, Google, Spotify, Apple or NetEase.
+Nightline is not affiliated with YouTube, Google, Spotify, Apple or NetEase.

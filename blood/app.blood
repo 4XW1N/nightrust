@@ -1,0 +1,203 @@
+// What the app holds while it runs. Only the main loop touches it: windows leave events behind, and the workers
+// share nothing with it but `Side`. rooms.blood, guests.blood and frames.blood add the rest of its functions.
+namespace nightrust.app
+
+pub extern service Input {
+    fn last_input(mut info: Idle) -> i32 = "GetLastInputInfo"
+    // Milliseconds since Windows started, as the last input counts them.
+    fn ticks() -> u32 = "GetTickCount"
+    // Keeps the display on.
+    fn awake(how: u32) -> u32 = "SetThreadExecutionState"
+    fn frame(w: u64, what: u32, mut value: u32, size: u32) -> i32 = "DwmSetWindowAttribute"
+    // The window at a point: x, then y above it.
+    fn window_at(p: u64) -> u64 = "WindowFromPoint"
+    @indirect fn peak(f: u64, this: u64, mut level: f32) -> i32
+}
+
+@repr(C) @derive(Copy)
+pub struct Idle { pub size: u32 = 8, pub at: u32 = 0 }
+
+/// Everything the app needs from Windows: `needs { std.Unsafe, All }`. Unsafe may not be in a bundle.
+pub layer All = {
+    std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    std.tasks.PoolTasks
+    Input, nightrust.beat.Sound, nightrust.config.Desktop, nightrust.desktop.Screens, nightrust.gpu.Gpu
+    nightrust.handler.Back, nightrust.keys.Smtc, nightrust.library.Clip, nightrust.limit.Processes
+    nightrust.media.Pictures, nightrust.scene.Local, nightrust.segment.Icu, nightrust.session.Crypt
+    nightrust.start.Single, nightrust.swap.Start, nightrust.tray.Shell, nightrust.update.System, nightrust.view.Engine
+    nightrust.window.Win, nightrust.winrt.Rt
+    nightrust.web.WinHttp, nightrust.web.Web.Windows, nightrust.web.Exchange.Windows
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Desktop, Night, Player }
+
+/// What the workers share with the main loop. It outlives them all, so it stays outside the app and every function
+/// that needs it is handed it: `fn App.frame(mut a: App, side: Side)`.
+pub struct Side {
+    pub media: nightrust.media.Media
+    pub covers: nightrust.library.Covers
+    pub update: nightrust.update.Updates
+    /// Each new Direct, for the worker that answers with it.
+    pub directs: std.sync.Channel<std.sync.Shared<nightrust.direct.Direct>>
+    /// Updates to look for or install, for the worker that does it.
+    pub chores: std.sync.Channel<Chore>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Chore { Check, Install }
+
+/// Peak level of the default output, smoothed for the glow.
+pub struct Meter { pub meter: u64 = 0, pub opened: f64 = 0.0, pub level: f32 = 0.0 }
+
+/// Smooth song time between the player's sparse reports.
+pub struct Clock { pub t: f32 = 0.0, pub at: f64 = 0.0 }
+
+/// The full-screen player's cover, and which of the watcher's covers it is.
+pub struct Cover { pub id: u64, pub art: nightrust.scene.CoverArt }
+
+pub struct Opening { pub reveal: nightrust.reveal.Reveal, pub surface: Option<nightrust.painter.Surface> = .None, pub at: f64 = 0.0 }
+
+/// Closing the window only hides it, so the music plays on.
+pub struct Window {
+    pub main: u64
+    pub panel: u64
+    /// Neither closed to the tray nor minimised.
+    pub shown: bool = false
+    /// Whether the music player is drawing.
+    pub drawing: bool = false
+    /// Colour of the window's border.
+    pub border: u32 = 0
+    pub surface: Option<nightrust.painter.Surface> = .None
+    pub scale: f32 = 1.0
+    pub ui: nightrust.panel.Panel = nightrust.panel.Panel {}
+    pub library: u64
+    pub library_surface: Option<nightrust.painter.Surface> = .None
+    pub library_ui: nightrust.library.Library = nightrust.library.Library {}
+    pub library_drawn: Option<f64> = .None
+    /// Something was pointed at, clicked or typed since.
+    pub library_dirty: bool = false
+    /// When it was drawn last, for its movement.
+    pub library_at: f64 = 0.0
+    /// The page inside the window. It belongs to the window, which has to exist first.
+    pub view: nightrust.view.View
+}
+
+/// Times are `nightrust.media.seconds()`.
+pub struct App {
+    pub cfg: nightrust.config.Config
+    /// The folder with the settings and the window's place.
+    pub folder: str
+    /// The folder with the page's profile and the Spotify sign-in.
+    pub local: str
+    /// What the page answered at once, for the next pass.
+    pub told: Vec<nightrust.view.Notice> = []
+    /// The built-in player.
+    pub player: nightrust.music.Player
+    /// Answers lists without Spotify's page, while chosen and signed in. Changed with `set_direct` alone.
+    pub direct: Option<std.sync.Shared<nightrust.direct.Direct>> = .None
+    pub thumbs: nightrust.library.Thumbs
+    pub keys: Option<nightrust.keys.Keys> = .None
+    pub update_checked: Option<f64> = .None
+    pub p: nightrust.painter.Painter
+    pub desk: nightrust.window.Desk
+    pub overlay: u64
+    /// Solid black right behind the overlay while a full-screen scene hides the desktop.
+    pub backdrop: u64
+    pub backdrop_shown: bool = false
+    /// None only while being replaced: a window can have just one swap chain at a time.
+    pub surface: Option<nightrust.painter.Surface> = .None
+    pub size: nightrust.painter.Point
+    pub origin: nightrust.window.Point
+    pub mouse_at: nightrust.painter.Point
+    pub mouse_moved: f64
+    /// Refreshes of the display per picture of the overlay.
+    pub interval: u32 = 1
+    pub visible: bool = false
+    pub mode: Mode = .Desktop
+    /// 0..1 fade of the full-screen scenes.
+    pub curtain: f32 = 0.0
+    /// How far the player cover is dimmed behind lyrics.
+    pub veil: f32 = 0.0
+    pub mode_since: f64
+    /// Where the progress bar of the full-screen player is being dragged to, in seconds.
+    pub scrub: Option<f32> = .None
+    /// Input tick count when the night screen last closed, so idling does not reopen it at once.
+    pub snooze: u32 = 0
+    /// Seconds of silence before Spotify's page is closed.
+    pub rest: f64
+    pub window: Option<Window> = .None
+    /// This launch plays the logo reveal once the window is there.
+    pub launch: bool = false
+    pub reveal: Option<Opening> = .None
+    /// When the music player last stopped by itself.
+    pub web_stopped: Option<f64> = .None
+    /// Signing in or out, waiting for the closed page to open.
+    pub asking: Option<nightrust.library.Ask> = .None
+    pub tweaked: Option<f64> = .None
+    /// Starts mid-line, so the previews are never blank at first.
+    pub demo_t: f32 = 6.0
+    pub icon: u64
+    pub clock: Clock
+    pub meter: Meter = Meter {}
+    pub ear: nightrust.beat.Ear
+    pub pulse: nightrust.look.Pulse = nightrust.look.Pulse {}
+    pub palette: nightrust.colour.Palette
+    pub cover: Option<Cover> = .None
+    pub demo: Option<nightrust.lyrics.Song>
+    /// The watcher's song, copied only when its count changes.
+    pub song: Option<nightrust.lyrics.Song> = .None
+    pub songs: u64 = 0
+    pub last: f64
+    pub panel_drawn: Option<f64> = .None
+    pub awake: bool = false
+    pub autostart: bool = false
+    pub quit: bool = false
+    /// The group of `nightrust.limit.begin`.
+    pub job: u64 = 0
+}
+
+/// Whether the cursor hides after the mouse rested this many seconds.
+pub fn no_cursor(mode: Mode, rested: f64) -> bool { mode == .Night || (mode == .Player && rested > 2.5) }
+
+/// Marks the library for redrawing when its mouse or keys were used.
+pub fn Window.mark(mut w: Window, kind: nightrust.window.Kind) { if kind == .Library { w.library_dirty = true } }
+
+fn free_direct(move d: std.sync.Shared<nightrust.direct.Direct>) {
+    match std.sync.Shared.try_unwrap(move d) {
+        .Ok(d) => nightrust.direct.Direct.free(move d)
+        .Err(d) => std.sync.Shared.release_with(move d) { move d => nightrust.direct.Direct.free(move d) }
+    }
+}
+
+fn swap_direct(mut a: App, move new: Option<std.sync.Shared<nightrust.direct.Direct>>) {
+    match std.mem.replace(mut a.direct, move new) {
+        .Some(d) => {
+            std.sync.Shared.with(d, { d => d.stop() })
+            free_direct(move d)
+        }
+        .None => {}
+    }
+}
+
+/// Starts answering with this sign-in. Never waits for the one before it to end.
+pub fn App.set_direct(mut a: App, side: Side, cookie: str, zone: str) {
+    let d = std.sync.Shared.new(nightrust.direct.Direct.new(cookie, zone))
+    match std.sync.Channel.try_send(side.directs, d.share()) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => free_direct(move item)
+        .Err(.Closed { item }) => free_direct(move item)
+    }
+    swap_direct(mut a, .Some(move d))
+}
+
+pub fn App.drop_direct(mut a: App) { swap_direct(mut a, .None) }
+
+/// Answers with every Direct it is given, until the channel closes.
+pub fn Side.answer(side: Side) needs { nightrust.web.Exchange, std.sys.Clock, std.sys.Random } {
+    while true {
+        let d = try { std.sync.Channel.recv(side.directs)? } catch { std.sync.ChannelClosed { .. } => { break } }
+        std.sync.Shared.with(d, { d => d.work() })
+        free_direct(move d)
+    }
+}

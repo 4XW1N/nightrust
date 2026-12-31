@@ -1,0 +1,465 @@
+// The controls shared by the settings and the music library.
+// Immediate mode: every frame draws all controls and reports what was clicked.
+namespace nightrust.ui
+
+pub fn font() -> str { "Segoe UI Variable Text" }
+// Height of a row with a switch.
+pub fn toggle_height() -> f32 { 32.0 }
+
+pub enum Action {
+    // Spotify's check for robots was allowed or kept out.
+    SpotifyCheck
+    Night
+    Player
+    // Another music service was chosen.
+    Service
+    // The ad blocker was switched on or off.
+    BlockAds
+    NextDisplay
+    // Something in the config changed.
+    Changed
+    Autostart { on: bool }
+    CheckUpdate
+    InstallUpdate
+    // The version built with the other language is wanted instead of this one.
+    SwitchVersion
+}
+
+@derive(Copy)
+pub struct Input {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub down: bool = false
+    // Pressed since the last frame.
+    pub press: bool = false
+    // Pressed with the right button since the last frame.
+    pub menu: bool = false
+    // Wheel movement since the last frame, in logical pixels.
+    pub wheel: f32 = 0.0
+}
+
+// What the settings show besides the config.
+pub struct Info {
+    pub title: str
+    pub artist: str
+    pub status: nightrust.lyrics.Status
+    pub song: view nightrust.lyrics.Song
+    pub t: f32
+    pub displays: u64
+    pub autostart: bool
+    pub update: nightrust.update.State
+}
+
+// The colours in use, gliding over when another design is chosen.
+pub struct Shift {
+    design: Option<nightrust.config.Design> = .None
+    from: Option<nightrust.look.Look> = .None
+    shown: Option<nightrust.look.Look> = .None
+    // How often the design has changed.
+    count: f32 = 0.0
+}
+
+pub fn Shift.look(mut s: Shift, mut mo: nightrust.motion.Motion, design: nightrust.config.Design, pal: nightrust.colour.Palette) -> nightrust.look.Look {
+    if s.design is .Some(d) {
+        if d != design {
+            s.from = s.shown
+            s.count += 1.0
+        }
+    }
+    s.design = .Some(design)
+    let k = 1.0 - (s.count - mo.to(key("design shift"), s.count, .Open))
+    let now = nightrust.look.of(design, pal)
+    if s.from is .Some(from) {
+        if k < 1.0 { now = from.mix(now, k) }
+    }
+    s.shown = .Some(now)
+    now
+}
+
+// ---- names of moving things ----
+
+pub fn key(of: str) -> u64 { std.hash.xxh64(std.bytes.of_str(of), 0) }
+// One of several with the same name.
+pub fn nth(of: str, n: u64) -> u64 { std.hash.xxh64(std.bytes.of_str(of), n + 1) }
+// A part of something that has a key.
+pub fn part(id: u64, of: str) -> u64 { std.hash.xxh64(std.bytes.of_str(of), id) }
+
+pub fn one(on: bool) -> f32 { if on { 1.0 } else { 0.0 } }
+
+// Where one of several choices lies, from left to right.
+@derive(Copy)
+pub struct Place { pub x: f32, pub w: f32 }
+
+// Drawing and movement of one frame. It holds the painter and the rest while it is in use;
+// take them back with `move` when done.
+pub struct Ui {
+    pub p: nightrust.painter.Painter
+    pub k: f32
+    pub pal: nightrust.colour.Palette
+    pub look: nightrust.look.Look
+    pub input: Input
+    // The slider or scrollbar being dragged.
+    pub drag: Option<str>
+    pub mo: nightrust.motion.Motion
+    // Opacity of what is drawn next.
+    pub a: f32 = 1.0
+}
+
+pub fn holds(drag: Option<str>, name: str) -> bool {
+    if drag is .Some(d) { d == name } else { false }
+}
+
+pub fn Ui.over(ui: Ui, x: f32, y: f32, w: f32, h: f32) -> bool {
+    let i = ui.input
+    i.x >= x && i.x < x + w && i.y >= y && i.y < y + h
+}
+pub fn Ui.clicked(ui: Ui, x: f32, y: f32, w: f32, h: f32) -> bool { ui.input.press && ui.over(x, y, w, h) }
+
+// A box in device pixels.
+pub fn Ui.area(ui: Ui, x: f32, y: f32, w: f32, h: f32) -> nightrust.gpu.Rect {
+    nightrust.painter.rect(x * ui.k, y * ui.k, w * ui.k, h * ui.k)
+}
+fn Ui.seen(ui: Ui, top: f32, bottom: f32) -> bool needs { nightrust.gpu.Gpu } { ui.p.in_view(top * ui.k, bottom * ui.k) }
+
+pub fn Ui.text(mut ui: Ui, s: str, x: f32, y: f32, size: f32, weight: u32, align: nightrust.painter.Align, c: nightrust.colour.Rgb) needs { nightrust.gpu.Gpu } {
+    let k = ui.k
+    if ui.seen(y, y + size * 1.5) { ui.p.text(s, font(), x * k, y * k, size * k, weight, align, c, ui.a) }
+}
+
+// The width of a line of text in logical pixels.
+pub fn Ui.wide(mut ui: Ui, s: str, size: f32, weight: u32) -> f32 needs { nightrust.gpu.Gpu } {
+    ui.p.text_width(s, font(), size * ui.k, weight) / ui.k
+}
+
+// Text that ends in … where it would not fit.
+pub fn Ui.short(mut ui: Ui, s: str, x: f32, y: f32, w: f32, size: f32, weight: u32, c: nightrust.colour.Rgb) needs { nightrust.gpu.Gpu } {
+    if ui.wide(s, size, weight) <= w {
+        ui.text(s, x, y, size, weight, .Left, c)
+        return
+    }
+    // Where each letter starts.
+    let starts: Vec<u64> = []
+    for at in 0..s.len() {
+        if s.is_char_boundary(at) { starts.push(at) }
+    }
+    let lo: u64 = 0
+    let hi = starts.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if ui.wide(cut(s, starts[mid]), size, weight) <= w { lo = mid } else { hi = mid }
+    }
+    ui.text(cut(s, if lo < starts.len() { starts[lo] } else { 0 }), x, y, size, weight, .Left, c)
+}
+fn cut(s: str, end: u64) -> str {
+    let kept = s[0..end].trim_end()
+    "$kept…"
+}
+
+pub fn Ui.fill(mut ui: Ui, x: f32, y: f32, w: f32, h: f32, r: f32, c: nightrust.colour.Rgb) needs { nightrust.gpu.Gpu } {
+    if ui.seen(y, y + h) { ui.p.fill(ui.area(x, y, w, h), r * ui.k, c, ui.a) }
+}
+pub fn Ui.stroke(mut ui: Ui, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, c: nightrust.colour.Rgb) needs { nightrust.gpu.Gpu } {
+    if ui.seen(y, y + h) { ui.p.stroke(ui.area(x, y, w, h), r * ui.k, width * ui.k, c, ui.a) }
+}
+pub fn Ui.circle(mut ui: Ui, x: f32, y: f32, r: f32, c: nightrust.colour.Rgb) needs { nightrust.gpu.Gpu } {
+    let k = ui.k
+    if ui.seen(y - r, y + r) { ui.p.circle(x * k, y * k, r * k, c, ui.a) }
+}
+
+// The ground of a floating bar or button: glass, a tinted surface, or a plain one.
+// `tint` is how much of the dark colour lies over what is behind the glass.
+pub fn Ui.glass(mut ui: Ui, x: f32, y: f32, w: f32, h: f32, r: f32, tint: f32) needs { nightrust.gpu.Gpu } {
+    let look = ui.look
+    if look.you {
+        ui.fill(x, y, w, h, r, look.card)
+    } else if look.flat {
+        ui.fill(x, y, w, h, std.f32.min(r, 10.0), look.raised)
+    } else if ui.seen(y, y + h) {
+        ui.p.pane(ui.area(x, y, w, h), r * ui.k, look.raised, tint, ui.a)
+    }
+}
+pub fn Ui.bead(mut ui: Ui, x: f32, y: f32, w: f32, h: f32) needs { nightrust.gpu.Gpu } {
+    if ui.look.you || ui.look.flat { return }
+    if ui.seen(y, y + h) { ui.p.bead(ui.area(x, y, w, h), ui.a) }
+}
+
+// The knob of a slider around `x`, `y`; `grown` (0..1) while pointed at or held.
+pub fn Ui.knob(mut ui: Ui, x: f32, y: f32, grown: f32, c: nightrust.colour.Rgb) needs { nightrust.gpu.Gpu } {
+    let look = ui.look
+    if look.flat {
+        ui.circle(x, y, 5.0 + 2.0 * grown, look.text)
+        return
+    }
+    let w = 20.0 + 6.0 * grown
+    let h = 13.0 + 4.0 * grown
+    ui.fill(x - w / 2.0, y - h / 2.0, w, h, h / 2.0, look.raised.mix(c, 0.35))
+    // The filled part of the bar, seen through the glass.
+    ui.fill(x - w / 2.0 + 3.0, y - 2.5, w / 2.0, 5.0, 2.5, c)
+    ui.bead(x - w / 2.0, y - h / 2.0, w, h)
+}
+
+// Material's slider: a bar for a handle, with a gap on both sides. `t` is how thick the track is.
+// While `wave` (0..1) is up, the part before the handle runs along as a wave.
+pub fn Ui.bar(mut ui: Ui, x: f32, y: f32, w: f32, u: f32, t: f32, grown: f32, wave: f32) needs { nightrust.gpu.Gpu } {
+    let look = ui.look
+    let at = x + 2.0 + (w - 4.0) * std.f32.clamp(u, 0.0, 1.0)
+    let left = at - 6.0 - x
+    let right = x + w - at - 6.0
+    if right > 1.0 { ui.fill(at + 6.0, y - t / 2.0, right, t, std.f32.min(t, right) / 2.0, look.pick) }
+    if left > 1.0 && wave > 0.01 {
+        let k = ui.k
+        let time = ui.mo.flow()
+        let end = x + left - t / 2.0
+        let px = x + t / 2.0
+        let last = crest(px, x, y, end, wave, time, k)
+        ui.p.circle(last.x, last.y, t / 2.0 * k, look.main, ui.a)
+        while px < end {
+            px = std.f32.min(px + 1.5, end)
+            let next = crest(px, x, y, end, wave, time, k)
+            ui.p.line(last, next, t * k, look.main, ui.a)
+            ui.p.circle(next.x, next.y, t / 2.0 * k, look.main, ui.a)
+            last = next
+        }
+    } else if left > 1.0 {
+        ui.fill(x, y - t / 2.0, left, t, std.f32.min(t, left) / 2.0, look.main)
+    }
+    let wide = 4.0 - std.f32.clamp(grown, 0.0, 1.0)
+    let tall = t + 10.0 + 3.0 * grown
+    ui.fill(at - wide / 2.0, y - tall / 2.0, wide, tall, wide / 2.0, look.main)
+}
+// A point of the wave, which dies down towards the handle.
+fn crest(px: f32, x: f32, y: f32, end: f32, wave: f32, time: f32, k: f32) -> nightrust.painter.Point {
+    let high = 3.0 * wave * std.f32.clamp((end - px) / 14.0, 0.0, 1.0)
+    nightrust.painter.point(px * k, (y + high * std.f32.sin(((px - x) / 24.0 - time * 0.7) * 6.2831855)) * k)
+}
+
+// A row of choices with a marker that moves between them. Returns another one that was clicked.
+pub fn Ui.choices(mut ui: Ui, id: str, names: [str], chosen: u64, x: f32, y: f32, w: f32) -> Option<u64> needs { nightrust.gpu.Gpu } {
+    let look = ui.look
+    ui.glass(x, y, w, 36.0, 18.0, 0.5)
+    let each = (w - 4.0) / names.len().to_f32()
+    let places: Vec<Place> = []
+    for n in 0..names.len() { places.push(Place { x: x + 2.0 + n.to_f32() * each, w: each }) }
+    // Scrolling moves the row up and down only, so the drop follows sideways changes alone.
+    let under = ui.drop(id, places, chosen, y + 2.0, 32.0)
+    let hit: Option<u64> = .None
+    for n in 0..names.len() {
+        let fx = places[n].x
+        let over = ui.over(fx, y, each, 36.0)
+        let lit = ui.hover(nth(id, n), over || n == chosen)
+        ui.text(names[n], fx + each / 2.0, y + 9.0, 13.5, 600, .Center, look.muted.mix(look.text, lit).mix(look.on_pick, under[n]))
+        if ui.clicked(fx, y, each, 36.0) && n != chosen { hit = .Some(n) }
+    }
+    hit
+}
+
+// One of several choices in a grid. Returns whether it was clicked.
+pub fn Ui.chip(mut ui: Ui, name: str, family: str, on: bool, x: f32, y: f32) -> bool needs { nightrust.gpu.Gpu } {
+    let look = ui.look
+    let k = ui.k
+    let id = part(key("chip"), name)
+    let over = ui.over(x, y, 108.0, 32.0)
+    let hover = ui.hover(id, over)
+    let lit = ui.mo.to(part(id, "on"), one(on), .Fade)
+    let s = ui.press(id, over, 0.05)
+    ui.grow(x, y, 108.0, 32.0, s)
+    if look.you {
+        // The chosen one is rounder.
+        ui.fill(x, y, 108.0, 32.0, 9.0 + 7.0 * lit, look.card.mix(look.high, hover).mix(look.pick, lit))
+    } else {
+        ui.fill(x, y, 108.0, 32.0, 8.0, look.bg.mix(look.line, std.f32.max(lit, hover * 0.6)))
+        ui.stroke(x, y, 108.0, 32.0, 8.0, 1.0, look.line.mix(look.accent, lit))
+    }
+    let c = look.muted.mix(if look.you { look.on_pick } else { look.text }, lit)
+    ui.p.text(name, family, (x + 54.0) * k, (y + 7.5) * k, 12.5 * k, 600, .Center, c, ui.a)
+    ui.p.reset()
+    ui.clicked(x, y, 108.0, 32.0)
+}
+
+// The marker of a row of choices: a light pill that lifts into a drop of glass and stretches on
+// its way to another one. Returns how much of it lies under each of `places`.
+pub fn Ui.drop(mut ui: Ui, id: str, places: [Place], on: u64, y: f32, h: f32) -> Vec<f32> needs { nightrust.gpu.Gpu } {
+    let look = ui.look
+    let left = places[on].x
+    let wide = places[on].w
+    let right = left + wide
+    let a = part(key(id), "left")
+    let b = part(key(id), "right")
+    let under: Vec<f32> = []
+    if look.flat {
+        let l = ui.mo.to(a, left, .Glide)
+        let r = ui.mo.to(b, right, .Glide)
+        ui.fill(l, y, r - l, h, 8.0, look.pick)
+        for q in places { under.push(shared(q, l, r, wide) * ui.a) }
+        return under
+    }
+    let onward = false
+    if ui.mo.at(a) is .Some(x) { onward = left > x }
+    let l = ui.mo.to(a, left, if onward { .Trail } else { .Lead })
+    let r = std.f32.max(ui.mo.to(b, right, if onward { .Lead } else { .Trail }), l + h * 0.6)
+    let away = std.f32.max(std.f32.abs(l - left), std.f32.abs(r - right)) > 5.0
+    let lift = std.f32.clamp(ui.mo.to(part(key(id), "lift"), one(away), .Snappy), 0.0, 1.1)
+    // The longer the thinner, as if there were only so much of it.
+    let thin = std.f32.clamp((r - l) / wide - 1.0, 0.0, 1.0) * 0.16
+    let tall = h * (1.0 - thin) + 5.0 * lift
+    let top = y + (h - tall) / 2.0
+    let solid = if look.you { 1.0 } else { 1.0 - 0.88 * std.f32.min(lift, 1.0) }
+    ui.faded(solid, { u => u.fill(l, top, r - l, tall, tall / 2.0, look.pick) })
+    ui.faded(std.f32.min(lift, 1.0), { u => u.bead(l, top, r - l, tall) })
+    for q in places {
+        let s = shared(q, l, r, wide)
+        under.push(s * s * solid * ui.a)
+    }
+    under
+}
+fn shared(q: Place, l: f32, r: f32, wide: f32) -> f32 {
+    std.f32.clamp((std.f32.min(r, q.x + q.w) - std.f32.max(l, q.x)) / std.f32.min(q.w, wide), 0.0, 1.0)
+}
+
+// Draws with only part of the present opacity.
+pub fn Ui.faded(mut ui: Ui, a: f32, draw: (mut Ui) -> ()) needs { nightrust.gpu.Gpu } {
+    let before = ui.a
+    ui.a *= a
+    if ui.a > 0.003 { draw(mut ui) }
+    ui.a = before
+}
+
+// How far the pointer's highlight has come, 0..1.
+pub fn Ui.hover(mut ui: Ui, id: u64, over: bool) -> f32 { ui.mo.to(part(id, "hover"), one(over), .Fade) }
+
+// The size of something being pressed: `depth` smaller while held, with a small bounce back.
+pub fn Ui.press(mut ui: Ui, id: u64, over: bool, depth: f32) -> f32 {
+    let held = over && (ui.input.down || ui.input.press)
+    1.0 - depth * ui.mo.to(part(id, "press"), one(held), .Snappy)
+}
+
+// What is drawn until `reset` is `s` times as large, around the middle of this box.
+pub fn Ui.grow(mut ui: Ui, x: f32, y: f32, w: f32, h: f32, s: f32) needs { nightrust.gpu.Gpu } {
+    ui.p.grow((x + w / 2.0) * ui.k, (y + h / 2.0) * ui.k, s)
+}
+
+pub fn Ui.toggle(mut ui: Ui, x: f32, y: f32, w: f32, label: str, mut on: bool) -> bool needs { nightrust.gpu.Gpu } {
+    let look = ui.look
+    let hit = ui.clicked(x, y, w, toggle_height())
+    if hit { on = !on }
+    let id = part(key("toggle"), label)
+    let over = ui.over(x, y, w, toggle_height())
+    let hover = ui.hover(id, over)
+    let u = ui.mo.to(part(id, "on"), one(on), .Snappy)
+    let lit = ui.mo.to(part(id, "lit"), one(on), .Fade)
+    // The knob gets wider while it is held.
+    let wide = std.f32.clamp(1.0 - ui.press(id, over, 1.0), 0.0, 1.2) * 3.0
+    ui.text(label, x, y + 7.0, 13.5, 400, .Left, look.text)
+    if look.you {
+        let tx = x + w - 40.0
+        let my = y + toggle_height() / 2.0
+        ui.fill(tx, my - 12.0, 40.0, 24.0, 12.0, look.card.mix(look.high, hover).mix(look.main, lit))
+        ui.faded(1.0 - lit, { u => u.stroke(tx + 0.75, my - 11.25, 38.5, 22.5, 11.25, 1.5, look.muted) })
+        // The thumb is larger when on, and larger still while held.
+        let r = 6.0 + 3.0 * std.f32.clamp(u, 0.0, 1.1) + 0.5 * wide
+        let cx = tx + 12.0 + 16.0 * u
+        ui.circle(cx, my, r, look.muted.mix(look.on_main, lit))
+        let k = ui.k
+        let a = ui.a * lit
+        let from = nightrust.painter.point((cx - 3.6) * k, (my + 0.2) * k)
+        let low = nightrust.painter.point((cx - 1.1) * k, (my + 2.8) * k)
+        ui.p.line(from, low, 1.7 * k, look.main, a)
+        let low = nightrust.painter.point((cx - 1.6) * k, (my + 2.8) * k)
+        let to = nightrust.painter.point((cx + 3.8) * k, (my - 2.8) * k)
+        ui.p.line(low, to, 1.7 * k, look.main, a)
+        return hit
+    }
+    let white = nightrust.colour.white()
+    let tx = x + w - 36.0
+    ui.fill(tx, y + 6.0, 36.0, 20.0, 10.0, look.line.mix(white, hover * 0.08).mix(ui.pal.accent, lit))
+    let left = tx + 3.0 + u * 16.0 - wide * lit
+    let bright = if look.flat { white } else { ui.pal.accent.mix(white, 0.45) }
+    ui.fill(left, y + 9.0, 14.0 + wide, 14.0, 7.0, look.muted.mix(bright, lit))
+    ui.bead(left, y + 9.0, 14.0 + wide, 14.0)
+    hit
+}
+
+// Returns whether `v` changed.
+pub fn Ui.slider(mut ui: Ui, x: f32, y: f32, w: f32, label: str, shown: str, mut v: f32, lo: f32, hi: f32) -> bool needs { nightrust.gpu.Gpu } {
+    let look = ui.look
+    if ui.clicked(x - 6.0, y + 16.0, w + 12.0, 24.0) { ui.drag = .Some(label.clone()) }
+    let changed = false
+    let held = holds(ui.drag, label)
+    if held {
+        let to = lo + std.f32.clamp((ui.input.x - x) / w, 0.0, 1.0) * (hi - lo)
+        changed = to != v
+        v = to
+    }
+    ui.text(label, x, y, 13.0, 400, .Left, look.text)
+    ui.text(shown, x + w, y, 13.0, 400, .Right, look.muted)
+    let u = std.f32.clamp((v - lo) / (hi - lo), 0.0, 1.0)
+    let near = held || (ui.drag is .None && ui.over(x - 6.0, y + 16.0, w + 12.0, 24.0))
+    let size: f32 = if held { 1.0 } else if near { 0.5 } else { 0.0 }
+    let grown = ui.mo.to(part(key("knob"), label), size, .Snappy)
+    if look.you {
+        ui.bar(x, y + 29.0, w, u, 8.0, grown, 0.0)
+        return changed
+    }
+    ui.fill(x, y + 26.0, w, 4.0, 2.0, look.line)
+    ui.fill(x, y + 26.0, std.f32.max(w * u, 4.0), 4.0, 2.0, look.accent)
+    ui.knob(x + w * u, y + 28.0, grown, look.accent)
+    changed
+}
+
+pub fn Ui.button(mut ui: Ui, x: f32, y: f32, w: f32, label: str, primary: bool) -> bool needs { nightrust.gpu.Gpu } {
+    let look = ui.look
+    let white = nightrust.colour.white()
+    let id = part(key("button"), label)
+    let over = ui.over(x, y, w, 34.0)
+    let hover = ui.hover(id, over)
+    let s = ui.press(id, over, 0.05)
+    if look.you {
+        // Pressing squares the corners instead of shrinking it.
+        let r = 17.0 - 9.0 * std.f32.clamp((1.0 - s) / 0.05, 0.0, 1.1)
+        let bg = if primary { look.main } else { look.pick }
+        let fg = if primary { look.on_main } else { look.on_pick }
+        ui.fill(x, y, w, 34.0, r, bg.mix(fg, 0.1 * hover))
+        ui.text(label, x + w / 2.0, y + 8.0, 13.5, 600, .Center, fg)
+        return ui.clicked(x, y, w, 34.0)
+    }
+    let bg = look.accent.mix(white, hover * 0.25)
+    ui.grow(x, y, w, 34.0, s)
+    if look.flat {
+        ui.fill(x, y, w, 34.0, 8.0, if primary { bg } else { look.line.mix(white, hover * 0.08) })
+    } else if primary {
+        ui.fill(x, y, w, 34.0, 17.0, bg)
+    } else {
+        ui.glass(x, y, w, 34.0, 17.0, 0.45)
+        ui.faded(hover * 0.08, { u => u.fill(x, y, w, 34.0, 17.0, white) })
+    }
+    ui.text(label, x + w / 2.0, y + 8.0, 13.5, 600, .Center, if primary { look.on_main } else { look.text })
+    ui.p.reset()
+    ui.clicked(x, y, w, 34.0)
+}
+
+pub fn Ui.heading(mut ui: Ui, s: str, x: f32, y: f32) needs { nightrust.gpu.Gpu } {
+    ui.text(s, x, y, 13.0, 600, .Left, ui.look.text)
+}
+
+// Keycaps, ending at `right`.
+pub fn Ui.keys(mut ui: Ui, keys: [str], right: f32, y: f32) needs { nightrust.gpu.Gpu } {
+    let look = ui.look
+    let end = right
+    for i in 0..keys.len() {
+        let name = keys[keys.len() - 1 - i].clone()
+        let w = std.f32.max(ui.wide(name, 11.0, 600) + 12.0, 22.0)
+        end -= w
+        ui.fill(end, y, w, 20.0, 5.0, look.raised)
+        ui.stroke(end, y, w, 20.0, 5.0, 1.0, look.line)
+        ui.text(name, end + w / 2.0, y + 2.5, 11.0, 600, .Center, look.muted)
+        end -= 4.0
+    }
+}
+
+// The light on the glass drifts after the pointer, and stays where that left.
+pub fn lamp(mut p: nightrust.painter.Painter, mut mo: nightrust.motion.Motion, mut at: nightrust.painter.Point, input: Input, w: f32, h: f32, k: f32) needs { nightrust.gpu.Gpu } {
+    if input.x >= 0.0 { at = nightrust.painter.point(input.x, input.y) }
+    let x = mo.to(key("lamp x"), at.x, .Glide)
+    let y = mo.to(key("lamp y"), at.y, .Glide)
+    p.light(nightrust.painter.point(x * k, y * k), w * k, h * k, k)
+}

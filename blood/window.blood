@@ -1,0 +1,553 @@
+// Our windows and what happens to them. The window procedure only records it; the main loop acts on it, so no
+// handler can re-enter the app while it is drawing. Menus, message boxes and resizing run loops of their own, so
+// it is recorded in memory of its own, which hangs on each window and which only the window thread uses.
+namespace nightrust.window
+
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Rect { pub left: i32 = 0, pub top: i32 = 0, pub right: i32 = 0, pub bottom: i32 = 0 }
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Point { pub x: i32 = 0, pub y: i32 = 0 }
+@repr(C) @derive(Copy)
+pub struct Message { pub window: u64 = 0, pub message: u32 = 0, pub a: u64 = 0, pub b: i64 = 0, time: u32 = 0, x: i32 = 0, y: i32 = 0, more: u32 = 0 }
+@repr(C) @derive(Copy)
+struct Class { style: u32 = 0, proc: u64 = 0, more: i32 = 0, extra: i32 = 0, module: u64 = 0, icon: u64 = 0, cursor: u64 = 0, brush: u64 = 0, menu: u64 = 0, name: u64 = 0 }
+// WINDOWPLACEMENT, 44 bytes.
+@repr(C) @derive(Copy)
+pub struct Placement { length: u32 = 44, pub flags: u32 = 0, pub show: u32 = 0, small: Point = Point {}, large: Point = Point {}, pub normal: Rect = Rect {} }
+
+pub extern service Win {
+    fn register(c: Class) -> u16 = "RegisterClassW"
+    fn module(name: u64) -> u64 = "GetModuleHandleW"
+    fn load_cursor(module: u64, id: u64) -> u64 = "LoadCursorW"
+    fn stock(id: i32) -> u64 = "GetStockObject"
+    fn make(ex: u32, @ptr class: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, module: u64, param: u64) -> u64 = "CreateWindowExW"
+    fn destroy(w: u64) -> i32 = "DestroyWindow"
+    fn default_proc(w: u64, m: u32, a: u64, b: i64) -> i64 = "DefWindowProcW"
+    fn peek(mut m: Message, w: u64, from: u32, to: u32, take: u32) -> i32 = "PeekMessageW"
+    fn translate(m: Message) -> i32 = "TranslateMessage"
+    fn dispatch(m: Message) -> i64 = "DispatchMessageW"
+    fn wait(count: u32, handles: u64, all: i32, ms: u32, what: u32) -> u32 = "MsgWaitForMultipleObjects"
+    fn send(w: u64, m: u32, a: u64, b: i64) -> i64 = "SendMessageW"
+    fn set_long(w: u64, n: i32, v: i64) -> i64 = "SetWindowLongPtrW"
+    fn long(w: u64, n: i32) -> i64 = "GetWindowLongPtrW"
+    fn position(w: u64, after: i64, x: i32, y: i32, wide: i32, high: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn show(w: u64, how: i32) -> i32 = "ShowWindow"
+    fn client(w: u64, mut r: Rect) -> i32 = "GetClientRect"
+    fn outer(w: u64, mut r: Rect) -> i32 = "GetWindowRect"
+    fn dpi(w: u64) -> u32 = "GetDpiForWindow"
+    fn capture(w: u64) -> u64 = "SetCapture"
+    fn release() -> i32 = "ReleaseCapture"
+    fn focus(w: u64) -> u64 = "SetFocus"
+    fn focused() -> u64 = "GetFocus"
+    fn to_front(w: u64) -> i32 = "SetForegroundWindow"
+    fn front() -> u64 = "GetForegroundWindow"
+    fn minimised(w: u64) -> i32 = "IsIconic"
+    fn visible(w: u64) -> i32 = "IsWindowVisible"
+    fn enabled(w: u64) -> i32 = "IsWindowEnabled"
+    fn enable(w: u64, on: i32) -> i32 = "EnableWindow"
+    fn inside(parent: u64, w: u64) -> i32 = "IsChild"
+    fn next_window(w: u64, how: u32) -> u64 = "GetWindow"
+    fn cursor(c: u64) -> u64 = "SetCursor"
+    fn mouse(mut p: Point) -> i32 = "GetCursorPos"
+    fn within(w: u64, mut p: Point) -> i32 = "ScreenToClient"
+    fn placement(w: u64, mut p: Placement) -> i32 = "GetWindowPlacement"
+    fn set_placement(w: u64, p: Placement) -> i32 = "SetWindowPlacement"
+    fn layered(w: u64, key: u32, alpha: u8, flags: u32) -> i32 = "SetLayeredWindowAttributes"
+    fn free(p: u64) -> u64 = "GlobalFree"
+    @indirect fn area(f: u64, this: u64, r: Rect) -> i32
+}
+
+/// Sent by the tray icon.
+pub const TRAY: u32 = 0x8001
+/// Sent by a second launch to the running one.
+pub const OPEN: u32 = 0x8002
+/// A media key, sent by `keys`.
+pub const MEDIA: u32 = 0x8003
+/// From the web view, which answers on our thread but in its own time.
+pub const WEB: u32 = 0x8004
+
+pub const COMMAND_OPEN: u64 = 10
+/// Width of the settings column and height of the strip over a sign-in page, in logical pixels.
+pub const COLUMN: f32 = 372.0
+pub const STRIP: f32 = 48.0
+/// Smallest useful size of the window, in logical pixels.
+const LEAST_W: f32 = 792.0
+const LEAST_H: f32 = 460.0
+
+const WS_POPUP: u32 = 0x8000_0000
+const WS_VISIBLE: u32 = 0x1000_0000
+const WS_CLIPCHILDREN: u32 = 0x0200_0000
+/// WS_OVERLAPPEDWINDOW and WS_CLIPCHILDREN.
+pub const NORMAL: u32 = 0x02CF_0000
+/// Flags of `Win.position`.
+pub const NO_SIZE: u32 = 1
+pub const NO_MOVE: u32 = 2
+pub const NO_ORDER: u32 = 4
+pub const NO_ACTIVATE: u32 = 16
+pub const FRAME_CHANGED: u32 = 32
+pub const SHOW_WINDOW: u32 = 64
+pub const TOPMOST: i64 = -1
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Overlay
+    /// The window itself, with the music player and the settings column inside it.
+    Main
+    Panel
+    /// Our own view of the music service, in the place of the web page.
+    Library
+}
+
+@derive(Copy, Eq, Show)
+pub enum Event {
+    Command { id: u64 }
+    TrayMenu
+    Escape
+    Space
+    Click { x: f32, y: f32 }
+    /// The left button is up again, over the full-screen scenes.
+    Drop
+    /// Any other key there.
+    Shortcut { key: u16 }
+    /// These four are for the settings and the library.
+    Mouse { of: Kind, x: f32, y: f32 }
+    Press { of: Kind, down: bool }
+    /// The right button, in the library.
+    Menu
+    Wheel { of: Kind, by: f32 }
+    Resized { of: Kind }
+    /// Typed into the library.
+    Char { unit: u16 }
+    Key { key: u16 }
+    /// The code from `keys`, and for a jump the place in milliseconds.
+    MediaKey { code: u64, place: i64 }
+    WindowClose
+    WindowShown { on: bool }
+    DisplaysChanged
+    /// The web view has something to say, or a timer of its window ended.
+    Web { a: u64, b: i64 }
+    Timer { id: u64 }
+    /// The page has to follow the window, or get the keys.
+    Laid
+    Moved
+    Focus
+}
+
+/// What the page is to the window.
+@derive(Copy, Eq, Show)
+pub enum Page {
+    /// The service's own site, on show.
+    Shown
+    /// Behind our library, at its full size because songs are read from its layout.
+    Behind
+    /// Behind our library, at the least size YouTube's player wants.
+    Tiny
+    /// Signing in happens on the service's own page, under a strip with the way back.
+    SignIn
+}
+
+/// The memory behind the windows.
+@derive(Copy)
+pub struct Desk { at: u64 }
+
+// Its places, in units of 8 bytes. The events follow in memory of their own, four units each.
+const MAIN: u64 = 0
+const PANEL: u64 = 1
+const LIBRARY: u64 = 2
+const REVEALING: u64 = 3
+const HELD: u64 = 4
+const NO_CURSOR: u64 = 5
+const FULL: u64 = 6
+const EVENTS: u64 = 7
+const ROOM: u64 = 8
+const FIRST: u64 = 9
+const COUNT: u64 = 10
+const PAGE: u64 = 11
+const BROWSER: u64 = 12
+const BEFORE: u64 = 13
+const WHOLE: u64 = 160
+
+fn get(d: Desk, n: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(d.at).read_at(n) }
+fn put(d: Desk, n: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(d.at).write_at(n, v) }
+fn flag(on: bool) -> u64 { if on { 1 } else { 0 } }
+
+pub fn desk() -> Desk needs { std.Unsafe, nightrust.handler.Back } {
+    let d = Desk { at: nightrust.handler.Back.alloc(0x40, WHOLE) }
+    put(d, EVENTS, nightrust.handler.Back.alloc(0x40, 64 * 32))
+    put(d, ROOM, 64)
+    d
+}
+
+/// Only once every window is gone.
+pub fn Desk.close(d: Desk) needs { std.Unsafe, Win } {
+    let _ = Win.free(get(d, EVENTS))
+    let _ = Win.free(d.at)
+}
+
+pub fn Desk.main(d: Desk) -> u64 needs { std.Unsafe } { get(d, MAIN) }
+pub fn Desk.panel(d: Desk) -> u64 needs { std.Unsafe } { get(d, PANEL) }
+pub fn Desk.library(d: Desk) -> u64 needs { std.Unsafe } { get(d, LIBRARY) }
+pub fn Desk.full(d: Desk) -> bool needs { std.Unsafe } { get(d, FULL) != 0 }
+pub fn Desk.revealing(d: Desk) -> bool needs { std.Unsafe } { get(d, REVEALING) != 0 }
+/// The logo reveal covers the window: a click or key ends it and does nothing else.
+pub fn Desk.set_revealing(d: Desk, on: bool) needs { std.Unsafe } { put(d, REVEALING, flag(on)) }
+/// The full-screen scenes hide the cursor.
+pub fn Desk.no_cursor(d: Desk) -> bool needs { std.Unsafe } { get(d, NO_CURSOR) != 0 }
+pub fn Desk.set_no_cursor(d: Desk, on: bool) needs { std.Unsafe } { put(d, NO_CURSOR, flag(on)) }
+/// From now on this window's messages are recorded here.
+pub fn Desk.adopt(d: Desk, window: u64, kind: Kind) needs { std.Unsafe, Win } {
+    match kind { .Main => put(d, MAIN, window), .Panel => put(d, PANEL, window), .Library => put(d, LIBRARY, window), .Overlay => {} }
+    let _ = Win.set_long(window, -21, d.at.to_i64())
+}
+
+// An event waits as its number and up to three values.
+fn push(d: Desk, what: u64, a: u64, b: i64, of: Kind) needs { std.Unsafe, nightrust.handler.Back, Win } {
+    let (room, first, count) = (get(d, ROOM), get(d, FIRST), get(d, COUNT))
+    if count > 0 && what == 8 {
+        // Only the latest place of the mouse matters.
+        let last = std.ffi.MutPtr.from_raw<u64>(get(d, EVENTS) + (first + count - 1) % room * 32)
+        if last.read_at(0) == 8 && last.read_at(3) == number(of) {
+            last.write_at(1, a)
+            last.write_at(2, b.to_u64())
+            return
+        }
+    }
+    if count == room {
+        let more = nightrust.handler.Back.alloc(0x40, room * 2 * 32)
+        // Without memory the event is lost, but nothing else is.
+        if more == 0 { return }
+        let (old, new) = (std.ffi.Ptr.from_raw<u64>(get(d, EVENTS)), std.ffi.MutPtr.from_raw<u64>(more))
+        for i in 0..count {
+            for n in 0..4 { new.write_at(i * 4 + n, old.read_at((first + i) % room * 4 + n)) }
+        }
+        let _ = Win.free(get(d, EVENTS))
+        put(d, EVENTS, more)
+        put(d, ROOM, room * 2)
+        put(d, FIRST, 0)
+    }
+    let at = std.ffi.MutPtr.from_raw<u64>(get(d, EVENTS) + (get(d, FIRST) + count) % get(d, ROOM) * 32)
+    at.write_at(0, what)
+    at.write_at(1, a)
+    at.write_at(2, b.to_u64())
+    at.write_at(3, number(of))
+    put(d, COUNT, count + 1)
+}
+
+fn number(k: Kind) -> u64 { match k { .Overlay => 0, .Main => 1, .Panel => 2, .Library => 3 } }
+fn kind_of(n: u64) -> Kind { match n { 1 => .Main, 2 => .Panel, 3 => .Library, _ => .Overlay } }
+
+/// The oldest event not acted on yet.
+pub fn Desk.next(d: Desk) -> Option<Event> needs { std.Unsafe } {
+    let (room, first, count) = (get(d, ROOM), get(d, FIRST), get(d, COUNT))
+    if count == 0 { return .None }
+    let at = std.ffi.Ptr.from_raw<u64>(get(d, EVENTS) + first * 32)
+    let (what, a, b, of) = (at.read_at(0), at.read_at(1), at.read_at(2).to_i64(), kind_of(at.read_at(3)))
+    put(d, FIRST, (first + 1) % room)
+    put(d, COUNT, count - 1)
+    let (x, y) = place(b)
+    .Some(match what {
+        1 => .Command { id: a }, 2 => .TrayMenu, 3 => .Escape, 4 => .Space, 5 => .Click { x: x, y: y }, 6 => .Drop
+        7 => .Shortcut { key: a.to_u16() }, 8 => .Mouse { of: of, x: x, y: y }, 9 => .Press { of: of, down: a != 0 }
+        10 => .Menu, 11 => .Wheel { of: of, by: low(a.to_i64() >> 16).to_f32() / 120.0 * 90.0 }, 12 => .Resized { of: of }
+        13 => .Char { unit: a.to_u16() }, 14 => .Key { key: a.to_u16() }, 15 => .MediaKey { code: a, place: b }
+        16 => .WindowClose, 17 => .WindowShown { on: a != 0 }, 18 => .DisplaysChanged, 19 => .Web { a: a, b: b }
+        20 => .Timer { id: a }, 21 => .Laid, 22 => .Moved, _ => .Focus
+    })
+}
+
+// The lowest 16 bits, with their sign.
+fn low(v: i64) -> i32 {
+    let n = (v & 0xffff).to_i32()
+    if n >= 0x8000 { n - 0x10000 } else { n }
+}
+fn place(b: i64) -> (f32, f32) { (low(b).to_f32(), low(b >> 16).to_f32()) }
+
+@c_fn("nightrust_window")
+pub fn on_message(w: u64, m: u32, a: u64, b: i64) -> i64 {
+    provide { std.Unsafe, Win, nightrust.handler.Back } {
+        let at = Win.long(w, -21).to_u64()
+        // Not adopted yet, or the backdrop, which only has to be black.
+        if at == 0 { return Win.default_proc(w, m, a, b) }
+        let d = Desk { at: at }
+        let kind: Kind = if get(d, PANEL) == w { .Panel } else if get(d, LIBRARY) == w { .Library } else if get(d, MAIN) == w { .Main } else { .Overlay }
+        match answer(d, w, kind, m, a, b) {
+            .Some(r) => r
+            .None => Win.default_proc(w, m, a, b)
+        }
+    }
+}
+
+// Nothing for messages Windows should handle itself.
+fn answer(d: Desk, w: u64, kind: Kind, m: u32, a: u64, b: i64) -> Option<i64> needs { std.Unsafe, Win, nightrust.handler.Back } {
+    let drawn = kind == .Panel || kind == .Library
+    let (main, over, library) = (kind == .Main, kind == .Overlay, kind == .Library)
+    let done: Option<i64> = .Some(0)
+    match m {
+        // WM_CLOSE; Alt+F4 on the night screen
+        0x10 => push(d, if main { 16 } else { 3 }, 0, 0, kind)
+        // WM_HOTKEY
+        0x312 => push(d, 1, a, 0, kind)
+        0x8002 => push(d, 1, COMMAND_OPEN, 0, kind)
+        0x8001 => {
+            // The left button opens the window and the right one the menu, both when let go.
+            if b == 0x202 { push(d, 1, COMMAND_OPEN, 0, kind) }
+            if b == 0x205 { push(d, 2, 0, 0, kind) }
+        }
+        0x8003 => push(d, 15, a, b, kind)
+        0x8004 => push(d, 19, a, b, kind)
+        // WM_TIMER
+        0x113 => push(d, 20, a, 0, kind)
+        // WM_KEYDOWN
+        0x100 => {
+            if over { push(d, if a == 0x1B { 3 } else if a == 0x20 { 4 } else { 7 }, a, 0, kind) }
+            else if library { push(d, 14, a, 0, kind) }
+            else { return .None }
+        }
+        // WM_CHAR
+        0x102 => {
+            if !library { return .None }
+            push(d, 13, a, 0, kind)
+        }
+        // WM_LBUTTONDOWN
+        0x201 => {
+            if main { return .None }
+            if library { let _ = Win.focus(w) }
+            let _ = Win.capture(w)
+            if over { push(d, 5, 0, b, kind) } else {
+                push(d, 8, 0, b, kind)
+                push(d, 9, 1, 0, kind)
+            }
+        }
+        // WM_RBUTTONDOWN
+        0x204 => {
+            if !library { return .None }
+            let _ = Win.focus(w)
+            push(d, 8, 0, b, kind)
+            push(d, 10, 0, 0, kind)
+        }
+        // WM_LBUTTONUP
+        0x202 => {
+            if main { return .None }
+            let _ = Win.release()
+            push(d, if over { 6 } else { 9 }, 0, 0, kind)
+        }
+        // WM_CAPTURECHANGED
+        0x215 => {
+            if main { return .None }
+            push(d, if over { 6 } else { 9 }, 0, 0, kind)
+        }
+        // WM_MOUSEMOVE
+        0x200 => {
+            if !drawn { return .None }
+            push(d, 8, 0, b, kind)
+        }
+        // WM_MOUSEWHEEL
+        0x20A => {
+            if !drawn { return .None }
+            push(d, 11, a, 0, kind)
+        }
+        // WM_SIZE; 1 is minimised
+        0x5 => {
+            if main {
+                if a != 1 { let _ = d.layout() }
+                push(d, 17, flag(a != 1), 0, kind)
+            } else if drawn { push(d, 12, 0, 0, kind) } else { return .None }
+        }
+        // WM_MOVE
+        0x3 => {
+            if !main { return .None }
+            push(d, 22, 0, 0, kind)
+        }
+        // WM_SETFOCUS
+        0x7 => {
+            if !main { return .None }
+            // The page must not get the key that ends the reveal.
+            if d.revealing() { return done }
+            let page = get(d, PAGE)
+            if page == 0 || page == 3 { push(d, 23, 0, 0, kind) } else { let _ = Win.focus(get(d, LIBRARY)) }
+        }
+        // WM_GETMINMAXINFO
+        0x24 => {
+            if !main { return .None }
+            let k = Win.dpi(w).to_f32() / 96.0
+            let least = std.ffi.MutPtr.from_raw<i32>(b.to_u64())
+            least.write_at(6, (LEAST_W * k).to_i32())
+            least.write_at(7, (LEAST_H * k).to_i32())
+        }
+        // WM_SETCURSOR. Windows asks on every movement; leaving it to the default would bring the arrow back each time.
+        0x20 => {
+            if !over || !d.no_cursor() { return .None }
+            let _ = Win.cursor(0)
+            return .Some(1)
+        }
+        // WM_DISPLAYCHANGE
+        0x7E => push(d, 18, 0, 0, kind)
+        // WM_DPICHANGED
+        0x2E0 => {
+            if !main { return .None }
+            let r = std.ffi.Ptr.from_raw<i32>(b.to_u64())
+            let (left, top) = (r.read_at(0), r.read_at(1))
+            let _ = Win.position(w, 0, left, top, r.read_at(2) - left, r.read_at(3) - top, NO_ORDER | NO_ACTIVATE)
+        }
+        // WM_ERASEBKGND
+        0x14 => {
+            if main { return .None }
+            return .Some(1)
+        }
+        _ => { return .None }
+    }
+    done
+}
+
+@derive(Copy, Eq, Show)
+pub struct Places { pub library: Rect, pub panel: Rect, pub page: Rect }
+
+/// The player fills the window up to the settings column, or all of it during a full-screen video.
+pub fn places(w: i32, h: i32, k: f32, page: Page, full: bool) -> Places {
+    let column = if full { 0 } else { (COLUMN * k).to_i32() }
+    let split = if w > column { w - column } else { 0 }
+    let bar = if page == .SignIn { (STRIP * k).to_i32() } else { 0 }
+    Places {
+        library: Rect { left: 0, top: 0, right: split, bottom: if bar > 0 { bar } else { h } }
+        panel: Rect { left: split, top: 0, right: split + column, bottom: h }
+        page: match page {
+            .Tiny => Rect { left: 0, top: 0, right: 256, bottom: 200 }
+            _ => Rect { left: 0, top: bar, right: split, bottom: h }
+        }
+    }
+}
+
+fn page_number(p: Page) -> u64 { match p { .Shown => 0, .Behind => 1, .Tiny => 2, .SignIn => 3 } }
+fn page_of(n: u64) -> Page { match n { 1 => .Behind, 2 => .Tiny, 3 => .SignIn, _ => .Shown } }
+
+/// What the page is from now on, and its browser (0 without one), before `layout`.
+pub fn Desk.set_page(d: Desk, page: Page, browser: u64) needs { std.Unsafe } {
+    put(d, PAGE, page_number(page))
+    put(d, BROWSER, browser)
+}
+
+/// Puts everything inside the window in its place.
+pub fn Desk.layout(d: Desk) needs { std.Unsafe, Win, nightrust.handler.Back } {
+    let main = get(d, MAIN)
+    if main == 0 { return }
+    let c = Rect {}
+    let _ = Win.client(main, mut c)
+    let (full, page) = (d.full(), page_of(get(d, PAGE)))
+    let to = places(c.right, c.bottom, Win.dpi(main).to_f32() / 96.0, page, full)
+    let panel = get(d, PANEL)
+    if panel != 0 {
+        // 8 shows it without the focus.
+        let _ = Win.show(panel, if full { 0 } else { 8 })
+        if !full { put_at(panel, to.panel) }
+    }
+    let library = get(d, LIBRARY)
+    if library != 0 {
+        let ours = page != .Shown
+        let _ = Win.show(library, if ours && !full { 8 } else { 0 })
+        if ours { put_at(library, to.library) }
+    }
+    let browser = get(d, BROWSER)
+    // Resizing holds up our own loop, so the page is told right here as well.
+    if browser != 0 {
+        let table = std.ffi.Ptr.from_raw<u64>(browser).read()
+        let _ = Win.area(std.ffi.Ptr.from_raw<u64>(table).read_at(6), browser, to.page)
+    }
+    push(d, 21, 0, 0, .Main)
+}
+
+/// Where the page belongs now.
+pub fn Desk.page_place(d: Desk) -> Rect needs { std.Unsafe, Win } {
+    let main = get(d, MAIN)
+    let c = Rect {}
+    let _ = Win.client(main, mut c)
+    places(c.right, c.bottom, Win.dpi(main).to_f32() / 96.0, page_of(get(d, PAGE)), d.full()).page
+}
+
+fn put_at(w: u64, r: Rect) needs { Win } {
+    let _ = Win.position(w, 0, r.left, r.top, r.right - r.left, r.bottom - r.top, NO_ORDER | NO_ACTIVATE)
+}
+
+/// Whether a message only ends the logo reveal, so nothing under it may see it.
+pub fn Desk.ends_reveal(d: Desk, m: Message) -> bool needs { std.Unsafe, Win } {
+    let main = get(d, MAIN)
+    if main == 0 || (m.window != main && Win.inside(main, m.window) == 0) { return false }
+    match m.message {
+        0x100 => {
+            // Keys for the volume and the music still work.
+            let key = m.a & 0xffff
+            if key >= 0xA6 && key <= 0xB7 { return false }
+            let again = m.b & 0x4000_0000 != 0
+            let held = d.revealing() || (again && get(d, HELD) != 0)
+            put(d, HELD, flag(held))
+            held
+        }
+        0x201 | 0x204 | 0x207 | 0x203 | 0x20A => d.revealing()
+        _ => false
+    }
+}
+
+/// The windows of a visible page belong to another process, so clicks are kept from them here.
+pub fn Desk.shield(d: Desk, on: bool) needs { std.Unsafe, Win } {
+    // The first child, then the next at the same level.
+    let next = Win.next_window(get(d, MAIN), 5)
+    while next != 0 {
+        if next != get(d, PANEL) && next != get(d, LIBRARY) && (Win.enabled(next) != 0) == on {
+            let _ = Win.enable(next, if on { 0 } else { 1 })
+        }
+        next = Win.next_window(next, 2)
+    }
+}
+
+/// Where the window is, or was before a video went full screen.
+pub fn Desk.placement(d: Desk) -> Option<Placement> needs { std.Unsafe, Win } {
+    if d.full() { return .Some(std.ffi.Ptr.from_raw<Placement>(d.at + BEFORE * 8).read()) }
+    let p = Placement {}
+    if Win.placement(get(d, MAIN), mut p) == 0 { return .None }
+    .Some(p)
+}
+
+/// A video may fill the display the window is on, and gives it back.
+pub fn Desk.set_full(d: Desk, on: bool) needs { std.Unsafe, Win, nightrust.handler.Back, nightrust.desktop.Screens } {
+    let main = get(d, MAIN)
+    if main == 0 { return }
+    if on && !d.full() {
+        if nightrust.desktop.display_of(main) is .Some(r) && d.placement() is .Some(p) {
+            std.ffi.MutPtr.from_raw<Placement>(d.at + BEFORE * 8).write(p)
+            put(d, FULL, 1)
+            let _ = Win.set_long(main, -16, (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN).to_i64())
+            let _ = Win.position(main, 0, r.left, r.top, r.right - r.left, r.bottom - r.top, FRAME_CHANGED)
+        } else { return }
+    } else if !on && d.full() {
+        let p = std.ffi.Ptr.from_raw<Placement>(d.at + BEFORE * 8).read()
+        put(d, FULL, 0)
+        let _ = Win.set_long(main, -16, (NORMAL | WS_VISIBLE).to_i64())
+        let _ = Win.set_placement(main, p)
+        let _ = Win.position(main, 0, 0, 0, 0, 0, NO_MOVE | NO_SIZE | NO_ORDER | FRAME_CHANGED)
+    }
+    d.layout()
+}
+
+/// Our three kinds of window. The one called `nightrust-window` has its own name because the media watcher looks
+/// for it to recognise our player.
+pub fn register(icon: u64) needs { std.Unsafe, Win, nightrust.handler.Back } {
+    for i in 0..3 {
+        let names: Vec<str> = ["nightrust", "nightrust-window", "nightrust-backdrop"]
+        let name = nightrust.web.wide(names[i])
+        let p = std.ffi.MutPtr.from_raw<u16>(nightrust.handler.Back.alloc(0x40, name.len() * 2))
+        for n in 0..name.len() { p.write_at(n, name[n]) }
+        // The arrow, and a black background except for windows that draw all of themselves.
+        let _ = Win.register(Class { proc: nightrust.handler.Back.callback(10), module: Win.module(0), icon: icon, cursor: Win.load_cursor(0, 32512), brush: if i == 0 { 0 } else { Win.stock(4) }, name: p.raw() })
+        let _ = Win.free(p.raw())
+    }
+}
+
+/// 0 when Windows refuses.
+pub fn create(class: str, title: str, ex: u32, style: u32, parent: u64, r: Rect) -> u64 needs { Win } {
+    Win.make(ex, nightrust.web.wide(class), nightrust.web.wide(title), style, r.left, r.top, r.right - r.left, r.bottom - r.top, parent, 0, Win.module(0), 0)
+}
+
+/// Topmost, off the taskbar, drawn by the graphics chip alone.
+pub const OVERLAY: u32 = 0x0020_0088
+/// Click-through as well.
+pub const THROUGH: u32 = 0x0828_00A8
+pub const POPUP: u32 = 0x8000_0000

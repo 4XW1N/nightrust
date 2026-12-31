@@ -1,0 +1,1092 @@
+namespace nightrust.library
+
+// The address of the same picture about `n` pixels wide, where the site offers sizes.
+pub fn sized(url: str, n: u32) -> str {
+    // Spotify's album covers come in three sizes, told apart by this part of the address.
+    let album = "/image/ab67616d0000"
+    if url.contains(".scdn.co/") || url.contains(".spotifycdn.com/") {
+        let p = std.text.split_once(url, album) ?? std.text.Pair { before: "", after: "" }
+        if p.after.len() >= 4 && p.after.is_char_boundary(4) {
+            let size = if n > 300 { "b273" } else { "1e02" }
+            let rest = p.after[4..p.after.len()]
+            return "${p.before}$album$size$rest"
+        }
+    }
+    if !url.contains("googleusercontent.com") || !url.contains("=w") { return url.clone() }
+    // Up to the last "=w".
+    let before = ""
+    let rest = url.clone()
+    while rest.contains("=w") {
+        let p = std.text.split_once(rest, "=w") ?? std.text.Pair { before: "", after: "" }
+        if !before.is_empty() { before.push("=w") }
+        before.push(p.before)
+        rest = p.after.clone()
+    }
+    "$before=w$n-h$n-l90-rj"
+}
+
+// ---- covers ----
+
+// Small covers are fetched this large.
+fn thumb() -> u32 { 192 }
+// This many are kept, about 150 KB each.
+fn thumbs_kept() -> u64 { 90 }
+
+struct Fetched { url: str, cover: Option<nightrust.media.Cover> }
+
+// What the threads fetching covers share with the window. Run `work` on two threads, end them with `stop`, then `free`.
+pub struct Covers {
+    jobs: std.sync.Channel<str>,
+    done: std.sync.Channel<Fetched>,
+}
+
+pub fn covers() -> Covers { Covers { jobs: std.sync.Channel.unbounded(), done: std.sync.Channel.unbounded() } }
+
+pub fn Covers.work(c: Covers) needs { nightrust.web.WinHttp, std.sys.Clock, nightrust.media.Pictures, nightrust.gpu.Gpu } {
+    nightrust.media.com_init()
+    while true {
+        let url = try { std.sync.Channel.recv(c.jobs)? } catch { std.sync.ChannelClosed { .. } => { return } }
+        let cover = download(url)
+        let _ = std.sync.Channel.send(c.done, Fetched { url: url, cover: move cover })
+    }
+}
+
+fn download(url: str) -> Option<nightrust.media.Cover> needs { nightrust.web.WinHttp, std.sys.Clock, nightrust.media.Pictures, nightrust.gpu.Gpu } {
+    let .Some(at) = nightrust.web.split(sized(url, thumb())) else { return .None }
+    let bytes = try { nightrust.web.bytes(at.host, at.path, 15000, 30_000_000, |n| ())? } catch { nightrust.web.Unreachable { .. } => .None }
+    let .Some(b) = bytes else { return .None }
+    try { .Some(square(nightrust.media.decode_to(b, thumb() * 2)?)) } catch { nightrust.gpu.Broken { .. } => .None }
+}
+
+pub fn Covers.stop(c: Covers) {
+    std.sync.Channel.close(c.jobs)
+    std.sync.Channel.close(c.done)
+}
+
+pub fn Covers.free(move c: Covers) {
+    let Covers { jobs, done } = move c
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+}
+
+// The middle square, as video pictures are wide.
+fn square(c: nightrust.media.Cover) -> nightrust.media.Cover {
+    let n = if c.w < c.h { c.w } else { c.h }
+    if c.w == c.h { return c.clone() }
+    let x = ((c.w - n) / 2).to_u64()
+    let y = ((c.h - n) / 2).to_u64()
+    let w = c.w.to_u64() * 4
+    let side = n.to_u64()
+    let bgra: Vec<u8> = []
+    for r in y..y + side {
+        for i in r * w + x * 4..r * w + x * 4 + side * 4 { bgra.push(c.bgra[i]) }
+    }
+    nightrust.media.Cover { w: n, h: n, bgra: bgra }
+}
+
+@derive(Copy)
+struct Kept { b: u64, seen: u64 }
+
+// Small covers on the graphics device, forgotten when not drawn for a while.
+pub struct Thumbs {
+    kept: Map<str, Kept>
+    asked: Set<str>
+    // Asked for while drawing, for `order` to pass on.
+    wanted: Vec<str>
+    now: u64
+}
+
+pub fn thumbs() -> Thumbs { Thumbs { kept: Map.new(), asked: Set.new(), wanted: [], now: 0 } }
+
+// Takes in what has arrived. Returns whether there is anything new to draw.
+pub fn Thumbs.arrive(mut t: Thumbs, p: nightrust.painter.Painter, c: Covers) -> bool needs { nightrust.gpu.Gpu } {
+    let new = false
+    while true {
+        let f = match std.sync.Channel.try_recv(c.done) {
+            .Ok(f) => f
+            .Err(_) => { break }
+        }
+        // One that failed stays in `asked`, so it is not tried over and over.
+        if f.cover is .Some(cover) {
+            if t.keep(p, f.url, cover) { new = true }
+        }
+    }
+    while t.kept.len() > thumbs_kept() {
+        let old = ""
+        let seen: u64 = 0xFFFF_FFFF_FFFF_FFFF
+        for url in t.kept.keys_view() {
+            if t.kept.get_view(url) is .Some(k) {
+                if k.seen < seen {
+                    seen = k.seen
+                    old = url.clone()
+                }
+            }
+        }
+        t.drop(old)
+    }
+    new
+}
+
+fn Thumbs.keep(mut t: Thumbs, p: nightrust.painter.Painter, url: str, cover: nightrust.media.Cover) -> bool needs { nightrust.gpu.Gpu } {
+    let b = try { p.image(cover.w, cover.h, cover.bgra)? } catch { nightrust.gpu.Broken { .. } => { return false } }
+    let _ = t.asked.remove(url)
+    t.drop(url)
+    let _ = t.kept.insert(url.clone(), Kept { b: b, seen: t.now })
+    true
+}
+
+fn Thumbs.drop(mut t: Thumbs, url: str) needs { nightrust.gpu.Gpu } {
+    if t.kept.get_view(url) is .Some(k) { nightrust.gpu.release(k.b) }
+    let _ = t.kept.remove(url)
+}
+
+// Sends what the last frame wanted to the threads.
+pub fn Thumbs.order(mut t: Thumbs, c: Covers) {
+    for url in std.mem.take(mut t.wanted) { let _ = std.sync.Channel.send(c.jobs, url.clone()) }
+}
+
+// Pictures belong to the graphics device and die with it.
+pub fn Thumbs.clear(mut t: Thumbs) needs { nightrust.gpu.Gpu } {
+    for k in t.kept.values_view() { nightrust.gpu.release(k.b) }
+    t.kept.clear()
+    t.asked.clear()
+    t.wanted.clear()
+}
+
+fn Thumbs.get(mut t: Thumbs, url: str) -> Option<u64> {
+    let found: Option<u64> = if t.kept.get_view(url) is .Some(k) { .Some(k.b) } else { .None }
+    if found is .Some(b) {
+        let _ = t.kept.insert(url.clone(), Kept { b: b, seen: t.now })
+        return found
+    }
+    if url.starts_with("https://") && t.asked.insert(url.clone()) { t.wanted.push(url.clone()) }
+    .None
+}
+
+// ---- state ----
+
+// What the window has to do for a click in the library.
+@derive(Copy, Eq)
+pub enum Ask {
+    SignIn
+    SignOut
+    CancelSignIn
+}
+
+@derive(Copy, Eq)
+pub struct Span { pub start: f32, pub end: f32 }
+
+// The sung parts of a song, short pauses included.
+pub fn sung(lines: [nightrust.lyrics.Line]) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for l in lines {
+        let n = out.len()
+        if n > 0 && l.start - out[n - 1].end < 5.0 {
+            if l.end > out[n - 1].end { out[n - 1].end = l.end }
+        } else {
+            out.push(Span { start: l.start, end: l.end })
+        }
+    }
+    out
+}
+
+pub struct Library {
+    pub input: nightrust.ui.Input = nightrust.ui.Input {}
+    pub motion: nightrust.motion.Motion = nightrust.motion.Motion {}
+    pub design: nightrust.config.Design = .Glass
+    // The menu of a song, while it is open.
+    menu: Option<nightrust.menu.Menu> = .None
+    // When the current song has sung lines, in seconds. The rest of its progress bar is quieter.
+    pub sung: Vec<Span> = []
+    // Whether typing goes to the search box.
+    typing: bool = false
+    query: Vec<std.text.Char> = []
+    caret: u64 = 0
+    // Everything in the box is selected.
+    all: bool = false
+    // First half of a character that needs two.
+    half: u32 = 0
+    shift: nightrust.ui.Shift = nightrust.ui.Shift {}
+    // The place last shown as chosen at the top.
+    tab: u64 = 0
+    // Where the pointer was last, for the light on the glass.
+    lamp: nightrust.painter.Point = nightrust.painter.point(0.0, 0.0)
+    drag: Option<str> = .None
+    // Where the progress knob is being dragged to.
+    seek: Option<f32> = .None
+    // Height of the page, measured by the previous frame.
+    full: f32 = 0.0
+}
+
+fn top_bar() -> f32 { 60.0 }
+fn bottom_bar() -> f32 { 88.0 }
+// Height of the strip left above Google's sign-in.
+pub fn strip() -> f32 { 48.0 }
+fn edge() -> f32 { 24.0 }
+fn row_high() -> f32 { 54.0 }
+fn card_wide() -> f32 { 148.0 }
+// Height of the text below a card's cover.
+fn card_text() -> f32 { 52.0 }
+fn gap() -> f32 { 16.0 }
+fn best_songs() -> u64 { 5 }
+// The menu of a song: its width, the part with the title, and each line.
+fn menu_wide() -> f32 { 236.0 }
+fn menu_head() -> f32 { 58.0 }
+fn menu_row() -> f32 { 36.0 }
+
+enum Todo {
+    Song { item: nightrust.music.Item }
+    List { items: Vec<nightrust.music.Item>, n: u64 }
+    // From its start, or shuffled.
+    All { items: Vec<nightrust.music.Item> }
+    Shuffled { items: Vec<nightrust.music.Item> }
+    Queued { n: u64 }
+    // The next choice of the sleep timer, or so many minutes.
+    Stop
+    StopAfter { minutes: u32 }
+    Open { kind: nightrust.music.Kind }
+    Shelf { n: u64 }
+    Retry
+}
+
+struct Drawn { end: f32, todo: Option<Todo> }
+
+// ---- drawing ----
+
+fn icon(mut ui: nightrust.ui.Ui, s: str, x: f32, y: f32, size: f32, c: nightrust.colour.Rgb) needs { nightrust.gpu.Gpu } {
+    let k = ui.k
+    ui.p.text(s, nightrust.scene.icons(), x * k, (y - size * 0.52) * k, size * k, 400, .Center, c, ui.a)
+}
+
+fn cover(mut ui: nightrust.ui.Ui, art: Option<u64>, x: f32, y: f32, size: f32, radius: f32) needs { nightrust.gpu.Gpu } {
+    if art is .Some(b) {
+        ui.p.draw_rounded(b, ui.area(x, y, size, size), radius * ui.k, ui.a)
+    } else {
+        ui.fill(x, y, size, size, radius, ui.look.line)
+    }
+}
+
+fn far(ui: nightrust.ui.Ui, x: f32, y: f32) -> f32 {
+    let a = ui.input.x - x
+    let b = ui.input.y - y
+    std.f32.sqrt(a * a + b * b)
+}
+
+// A round button with an icon, for something that can be on, which `lit` says.
+fn round(mut ui: nightrust.ui.Ui, name: str, x: f32, y: f32, r: f32, size: f32, on: bool, lit: bool) -> bool needs { nightrust.gpu.Gpu } {
+    let look = ui.look
+    let over = on && far(ui, x, y) < r
+    let id = nightrust.ui.part(nightrust.ui.key("round"), name)
+    let hover = ui.hover(id, over)
+    let s = ui.press(id, over, 0.1)
+    ui.grow(x - r, y - r, r * 2.0, r * 2.0, s)
+    ui.faded(hover, { u => u.circle(x, y, r, if look.you { look.high } else { look.line }) })
+    icon(mut ui, name, x, y, size, if lit { look.accent } else if on { look.text } else { look.muted.mix(look.bg, 0.5) })
+    if lit { ui.circle(x, y + r * 0.76, 1.6, look.accent) }
+    ui.p.reset()
+    over && ui.input.press
+}
+
+// How far a part of a page that is coming in has come: its opacity, and how far below its place it still is.
+@derive(Copy)
+struct Entry { a: f32, dy: f32 }
+fn entering(mut ui: nightrust.ui.Ui, page: u64, n: u64) -> Entry {
+    let late = if n < 10 { n } else { 10 }
+    let t = ui.mo.age(nightrust.ui.part(page, "in")) - late.to_f32() * 0.028
+    let a = nightrust.motion.ease_out(t / 0.28)
+    Entry { a: a, dy: 10.0 * (1.0 - a) }
+}
+
+fn kind_name(k: nightrust.music.Kind) -> str {
+    match k {
+        .Home => "home"
+        .Library => "library"
+        .Search { words } => "search $words"
+        .List { id } => "list $id"
+        .Artist { song } => "artist $song"
+        .Shelf => "shelf"
+        .Queue => "queue"
+    }
+}
+
+// `w` and `h` are the visible size in logical pixels, and `dt` the seconds since the last frame. Call `Thumbs.order` afterwards.
+pub fn Library.draw(mut l: Library, mut p: nightrust.painter.Painter, k: f32, w: f32, h: f32, dt: f32, pal: nightrust.colour.Palette, mut m: nightrust.music.Player, mut thumbs: Thumbs, signing: bool) -> Option<Ask> needs { nightrust.gpu.Gpu } {
+    let ask: Option<Ask> = .None
+    thumbs.now += 1
+    let _ = m.settle()
+    let asked = l.input.menu
+    l.input.menu = false
+    if asked || signing { l.menu = .None }
+    let real = l.input
+    // While the menu is open, nothing below it can be pointed at.
+    let open = l.menu is .Some(_)
+    let input = real
+    if open {
+        input.x = -1.0
+        input.press = false
+        input.wheel = 0.0
+    }
+    l.input.wheel = 0.0
+    l.motion.begin(dt)
+    let look = l.shift.look(mut l.motion, l.design, pal)
+    p.fill(nightrust.painter.rect(0.0, 0.0, w * k, h * k), 0.0, look.bg, 1.0)
+    nightrust.ui.lamp(mut p, mut l.motion, mut l.lamp, input, w, h, k)
+    if !input.down {
+        if nightrust.ui.holds(l.drag, "progress") {
+            if l.seek is .Some(to) { m.seek(to) }
+        }
+        l.drag = .None
+        l.seek = .None
+    }
+    let ui = nightrust.ui.Ui { p: move p, k: k, pal: pal, look: look, input: input, drag: std.mem.replace(mut l.drag, .None), mo: std.mem.replace(mut l.motion, nightrust.motion.Motion {}) }
+    if signing {
+        // The wheel is for the page behind.
+        l.input.wheel = real.wheel
+        ui.short("Sign in to see your libraries. Music is paused meanwhile.", edge(), 15.0, w - 190.0, 13.5, 400, look.muted)
+        if ui.button(w - 142.0, 7.0, 124.0, "Back to music", false) { ask = .Some(.CancelSignIn) }
+    } else {
+        ask = l.page(mut ui, w, h, mut m, mut thumbs, real, asked, open)
+    }
+    l.drag = std.mem.replace(mut ui.drag, .None)
+    l.motion = move ui.mo
+    p = move ui.p
+    ask
+}
+
+fn between(x: f32, from: f32, to: f32) -> bool { x >= from && x < to }
+
+fn Library.page(mut l: Library, mut ui: nightrust.ui.Ui, w: f32, h: f32, mut m: nightrust.music.Player, mut thumbs: Thumbs, real: nightrust.ui.Input, asked: bool, open: bool) -> Option<Ask> needs { nightrust.gpu.Gpu } {
+    let look = ui.look
+    let k = ui.k
+    let input = ui.input
+    let ask: Option<Ask> = .None
+    let view = std.f32.max(h - top_bar() - bottom_bar(), 1.0)
+    let hidden = std.f32.max(l.full - view, 0.0)
+    let bar = std.f32.max(view * view / std.f32.max(l.full, 1.0), 36.0)
+    if hidden > 0.0 && input.press && input.x > w - 14.0 && between(input.y, top_bar(), h - bottom_bar()) { ui.drag = .Some("scroll") }
+    let last = m.pages.len() - 1
+    let to = m.pages[last].scroll - input.wheel
+    if nightrust.ui.holds(ui.drag, "scroll") { to = (input.y - top_bar() - bar / 2.0) / std.f32.max(view - bar, 1.0) * hidden }
+    // Until something has been drawn there is no height to go by.
+    if l.full > 0.0 { to = std.f32.clamp(to, 0.0, hidden) }
+    m.pages[last].scroll = to
+    let done: u64 = if m.pages[last].load is .Done { 1 } else { 0 }
+    let id = nightrust.ui.nth(kind_name(m.pages[last].kind), m.pages.len() * 2 + done)
+    let scroll = ui.mo.to(nightrust.ui.part(id, "scroll"), to, .Glide)
+
+    // Only what is inside the page area can be pointed at there.
+    let inside = between(input.y, top_bar(), h - bottom_bar()) && input.x < w - 14.0 && ui.drag is .None
+    // A slider of the page follows the pointer everywhere, and nothing else is under it then.
+    let sliding = nightrust.ui.holds(ui.drag, "Hours") || nightrust.ui.holds(ui.drag, "Minutes")
+    ui.input = nightrust.ui.Input {
+        x: if inside || sliding { input.x } else { -1.0 }
+        y: if sliding { -1e6 } else { input.y }
+        press: input.press || asked
+        menu: asked
+        down: input.down
+    }
+    // The page runs on under the floating bars. The flat ones have the space to themselves.
+    if look.flat { ui.p.clip(nightrust.painter.rect(0.0, top_bar() * k, w * k, view * k)) }
+    let drawn = content(mut ui, m, mut thumbs, id, w, h, top_bar() - scroll + 4.0)
+    ui.input = input
+    let end = drawn.end
+    let todo: Option<Todo> = std.mem.replace(mut drawn.todo, .None)
+    let chosen: Option<nightrust.music.Item> = .None
+    let queued: Option<u64> = .None
+    if asked {
+        if todo is .Some(t) {
+            match t {
+                .Song { item } => { chosen = .Some(item.clone()) }
+                .List { items, n } => { if n < items.len() { chosen = .Some(items[n].clone()) } }
+                .Queued { n } => {
+                    queued = .Some(n)
+                    if n < m.queue.len() { chosen = .Some(m.queue[n].clone()) }
+                }
+                _ => {}
+            }
+        }
+        todo = .None
+    }
+    if look.flat {
+        ui.p.unclip()
+    } else {
+        shade(ui, w, 0.0, top_bar() + 8.0, 0.9, 0.0)
+        shade(ui, w, h - bottom_bar() - 16.0, bottom_bar() + 16.0, 0.0, 0.85)
+        if !look.you { ui.p.behind(nightrust.painter.rect(0.0, 0.0, w * k, h * k)) }
+    }
+    l.full = end + scroll - top_bar() + 20.0
+
+    if hidden > 0.0 {
+        let near = nightrust.ui.holds(ui.drag, "scroll") || ui.over(w - 14.0, top_bar(), 14.0, view)
+        let lit = ui.hover(nightrust.ui.key("scrollbar"), near)
+        ui.fill(w - 9.0, top_bar() + scroll / hidden * (view - bar) + 3.0, 5.0, bar - 6.0, 2.5, look.line.mix(look.muted, lit))
+    }
+
+    // ---- top: places, search, account ----
+    let x = edge()
+    if !look.flat { ui.glass(x - 12.0, 12.0, 36.0, 36.0, 18.0, 0.35) }
+    if round(mut ui, "\u{E72B}", x + 6.0, 30.0, 16.0, 14.0, m.pages.len() > 1, false) { m.back() }
+    x += 34.0
+    let names = ["Home", "Library", "Queue"]
+    let kinds: Vec<nightrust.music.Kind> = [.Home, .Library, .Queue]
+    let last = m.pages.len() - 1
+    let on: Option<u64> = .None
+    let places: Vec<nightrust.ui.Place> = []
+    let whole: f32 = 0.0
+    for n in 0..names.len() {
+        let wide = ui.wide(names[n], 14.0, 600) + 24.0
+        places.push(nightrust.ui.Place { x: x + whole + 4.0 * n.to_f32(), w: wide })
+        whole += wide
+        if m.pages[last].kind == kinds[n] { on = .Some(n) }
+    }
+    if on is .Some(n) { l.tab = n }
+    // One marker slides from place to place, and fades on pages that are none of them.
+    if !look.flat { ui.glass(x - 4.0, 11.0, whole + 16.0, 38.0, 19.0, 0.35) }
+    let shown = ui.mo.to(nightrust.ui.key("tab shown"), nightrust.ui.one(on is .Some(_)), .Fade)
+    let under: Vec<f32> = [0.0, 0.0, 0.0]
+    let was = ui.a
+    ui.a *= shown
+    if ui.a > 0.003 { under = ui.drop("tab", places, l.tab, if look.flat { 13.0 } else { 15.0 }, if look.flat { 34.0 } else { 30.0 }) }
+    ui.a = was
+    for n in 0..names.len() {
+        let tw = places[n].w
+        let here = if on is .Some(o) { o == n } else { false }
+        let over = ui.over(x, 12.0, tw, 36.0)
+        let lit = ui.hover(nightrust.ui.nth("tab", n), over || here)
+        ui.text(names[n], x + tw / 2.0, 20.5, 14.0, 600, .Center, look.muted.mix(look.text, lit).mix(look.on_pick, under[n]))
+        if ui.clicked(x, 12.0, tw, 36.0) && (!here || !m.waiting()) { todo = .Some(.Open { kind: kinds[n].clone() }) }
+        x += tw + 4.0
+    }
+    if ui.button(w - edge() - 84.0, 13.0, 84.0, if m.signed_in { "Sign out" } else { "Sign in" }, false) {
+        if m.ready || m.asleep { ask = .Some(if m.signed_in { .SignOut } else { .SignIn }) }
+    }
+    l.search(mut ui, x + 8.0, std.f32.max(w - edge() - 84.0 - 12.0 - x - 8.0, 80.0), m.service.name())
+
+    // ---- bottom ----
+    let y = h - bottom_bar()
+    let side = std.f32.clamp((w - 300.0) / 2.0, 120.0, 300.0)
+    let song = m.song()
+    l.playing(mut ui, w, y, side, mut m, mut thumbs)
+
+    if todo is .Some(t) {
+        match t {
+            .Song { item } => m.play_song(item)
+            .List { items, n } => m.play_list(items.clone(), n)
+            .All { items } => m.play_all(items.clone())
+            .Shuffled { items } => {
+                // What plays now needs no shuffling on its way out.
+                m.shuffle = true
+                m.play_all(items.clone())
+            }
+            .Stop => m.next_stop()
+            .StopAfter { minutes } => m.stop_after(minutes)
+            .Queued { n } => m.play_queued(n)
+            .Open { kind } => m.open(kind.clone())
+            .Shelf { n } => m.open_shelf(n)
+            .Retry => m.fetch()
+        }
+    }
+    if asked && input.y > y && between(input.x, edge() - 8.0, side) { chosen = move song }
+    if !open {
+        if chosen is .Some(s) {
+            let made = nightrust.menu.menu(s, input.x, input.y)
+            made.queued = queued
+            l.menu = .Some(move made)
+        }
+    }
+    let shown: Option<nightrust.menu.Menu> = std.mem.replace(mut l.menu, .None)
+    if shown is .Some(first) {
+        let menu = first.clone()
+        if open { menu.scroll -= real.wheel }
+        ui.input = real
+        if song_menu(mut ui, mut menu, mut m, w, h, open) { l.menu = .Some(move menu) }
+    }
+    ask
+}
+
+fn shade(ui: nightrust.ui.Ui, w: f32, y: f32, high: f32, from: f32, to: f32) needs { nightrust.gpu.Gpu } {
+    let k = ui.k
+    let bg = ui.look.bg
+    ui.p.fill_gradient(nightrust.painter.rect(0.0, y * k, w * k, high * k), nightrust.painter.point(0.0, y * k), nightrust.painter.point(0.0, (y + high) * k), [nightrust.painter.stop(0.0, bg, from), nightrust.painter.stop(1.0, bg, to)])
+}
+
+fn Library.search(mut l: Library, mut ui: nightrust.ui.Ui, bx: f32, bw: f32, site: str) needs { nightrust.gpu.Gpu } {
+    let look = ui.look
+    let k = ui.k
+    let over = ui.over(bx, 13.0, bw, 34.0)
+    if ui.input.press {
+        // The first click selects the old search, so typing replaces it.
+        l.all = over && !l.typing && !l.query.is_empty()
+        l.typing = over
+        if over { l.caret = l.query.len() }
+    }
+    let hover = ui.hover(nightrust.ui.key("search"), over)
+    let lit = ui.mo.to(nightrust.ui.key("typing"), nightrust.ui.one(l.typing), .Fade)
+    if look.flat {
+        ui.fill(bx, 13.0, bw, 34.0, 8.0, look.card)
+        ui.stroke(bx, 13.0, bw, 34.0, 8.0, 1.0, look.line.mix(look.muted, hover * 0.5).mix(look.accent, lit))
+    } else {
+        ui.glass(bx, 12.0, bw, 36.0, 18.0, 0.35)
+        ui.faded(hover * 0.05, { u => u.fill(bx, 12.0, bw, 36.0, 18.0, nightrust.colour.white()) })
+        ui.faded(lit, { u => u.stroke(bx + 0.5, 12.5, bw - 1.0, 35.0, 17.5, 1.0, look.accent) })
+    }
+    icon(mut ui, "\u{E721}", bx + 18.0, 30.0, 13.0, look.muted)
+    let tx = bx + 34.0
+    let tw = bw - 44.0
+    ui.p.clip(nightrust.painter.rect(tx * k, 13.0 * k, tw * k, 34.0 * k))
+    if l.query.is_empty() && !l.typing {
+        ui.short("Search $site", tx, 21.0, tw, 13.5, 400, look.muted)
+    } else {
+        let text = l.words()
+        let before = ""
+        for i in 0..l.caret { before.push_char(l.query[i]) }
+        // A trailing space has no width of its own, so it is measured with something after it.
+        let dot = ui.wide(".", 13.5, 400)
+        let at = ui.wide("$before.", 13.5, 400) - dot
+        let full = ui.wide("$text.", 13.5, 400) - dot
+        let shift = std.f32.max(at - tw + 4.0, 0.0)
+        if l.all { ui.fill(tx - shift, 20.0, full, 20.0, 2.0, if look.you { look.pick } else { ui.pal.accent }) }
+        ui.text(text, tx - shift, 21.0, 13.5, 400, .Left, look.text)
+        if l.typing && !l.all { ui.fill(tx + at - shift, 21.0, 1.5, 18.0, 0.0, look.text) }
+    }
+    ui.p.unclip()
+}
+
+// The bar at the bottom: what is playing, and the controls.
+fn Library.playing(mut l: Library, mut ui: nightrust.ui.Ui, w: f32, y: f32, side: f32, mut m: nightrust.music.Player, mut thumbs: Thumbs) needs { nightrust.gpu.Gpu } {
+    let look = ui.look
+    let white = nightrust.colour.white()
+    if look.flat {
+        ui.fill(0.0, y, w, bottom_bar(), 0.0, look.raised)
+        ui.fill(0.0, y, w, 1.0, 0.0, look.line)
+    } else {
+        ui.glass(8.0, y + 6.0, w - 16.0, 76.0, 22.0, 0.45)
+    }
+    let on = false
+    if m.song() is .Some(s) {
+        on = true
+        let a = nightrust.motion.ease_out(ui.mo.age(nightrust.ui.part(nightrust.ui.key("song"), s.id)) / 0.28)
+        let rise = 6.0 * (1.0 - a)
+        let art = thumbs.get(s.art)
+        let tx = edge() + 60.0
+        let note = if m.note.is_empty() { s.artist.clone() } else { m.note.clone() }
+        let quiet = m.note.is_empty()
+        ui.faded(a, { u =>
+            cover(mut u, art, edge() - 8.0, y + 16.0, 56.0, 8.0)
+            u.short(s.title, tx, y + 24.0 + rise, side - tx, 14.0, 600, look.text)
+            u.short(note, tx, y + 45.0 + rise, side - tx, 12.5, 400, if quiet { look.muted } else { look.accent })
+        })
+    } else if !m.note.is_empty() {
+        ui.short(m.note, edge(), y + 34.0, side - edge(), 12.5, 400, look.accent)
+    }
+    let mid = w / 2.0
+    if round(mut ui, "\u{E892}", mid - 48.0, y + 32.0, 17.0, 15.0, on, false) { m.command(.Previous) }
+    if round(mut ui, "\u{E893}", mid + 48.0, y + 32.0, 17.0, 15.0, on, false) { m.command(.Next) }
+    if round(mut ui, "\u{E8B1}", mid - 90.0, y + 32.0, 16.0, 14.0, true, m.shuffle) { m.set_shuffle(!m.shuffle) }
+    let again = if m.repeat == .One { "\u{E8ED}" } else { "\u{E8EE}" }
+    if round(mut ui, again, mid + 90.0, y + 32.0, 16.0, 14.0, true, m.repeat != .Off) { m.next_repeat() }
+    let over = on && far(ui, mid, y + 32.0) < 20.0
+    if over && ui.input.press { m.command(.Toggle) }
+    let play = nightrust.ui.key("play")
+    let hover = ui.hover(play, over)
+    let s = ui.press(play, over, 0.08)
+    if look.you {
+        // Round while paused, squarer while playing or pressed.
+        let square = ui.mo.to(nightrust.ui.key("play shape"), nightrust.ui.one(on && m.playing), .Snappy)
+        let r = 20.0 - 7.0 * std.f32.clamp(square, -0.1, 1.2) - 4.0 * std.f32.clamp((1.0 - s) / 0.08, 0.0, 1.0)
+        ui.fill(mid - 25.0, y + 12.0, 50.0, 40.0, std.f32.min(r, 20.0), if on { look.main.mix(look.on_main, hover * 0.1) } else { look.line })
+    } else {
+        ui.grow(mid - 20.0, y + 12.0, 40.0, 40.0, s)
+        ui.circle(mid, y + 32.0, 20.0, if on { look.main.mix(white, hover * 0.15) } else { look.line })
+    }
+    let new = nightrust.motion.ease_out(ui.mo.age(nightrust.ui.nth("play", if m.playing { 1 } else { 0 })) / 0.22)
+    ui.grow(mid - 20.0, y + 12.0, 40.0, 40.0, s * (0.7 + 0.3 * new))
+    let sign = if m.playing { "\u{E769}" } else { "\u{E768}" }
+    ui.faded(new, { u => icon(mut u, sign, mid, y + 32.0, 17.0, if on { look.on_main } else { look.muted }) })
+    ui.p.reset()
+
+    let px = side + 48.0
+    let pw = std.f32.max(w - side * 2.0 - 96.0, 40.0)
+    let length = m.length()
+    if on && length > 0.0 && ui.clicked(px - 6.0, y + 54.0, pw + 12.0, 24.0) { ui.drag = .Some("progress") }
+    if nightrust.ui.holds(ui.drag, "progress") { l.seek = .Some(std.f32.clamp((ui.input.x - px) / pw, 0.0, 1.0) * length) }
+    let seeking = l.seek is .Some(_)
+    let at = if l.seek is .Some(t) { t } else { m.position() }
+    let u = if length > 0.0 { std.f32.clamp(at / length, 0.0, 1.0) } else { 0.0 }
+    let near = on && (seeking || (ui.drag is .None && ui.over(px - 6.0, y + 54.0, pw + 12.0, 24.0)))
+    let grown = ui.mo.to(nightrust.ui.key("progress"), nightrust.ui.one(near), .Snappy)
+    let thick = 4.0 + 2.0 * grown
+    let top = y + 66.0 - thick / 2.0
+    let r = thick / 2.0
+    if look.you {
+        let wave = ui.mo.to(nightrust.ui.key("wave"), nightrust.ui.one(on && m.playing && !seeking), .Open)
+        if on { ui.bar(px, y + 66.0, pw, u, 4.0, grown, wave) } else { ui.fill(px, top, pw, thick, r, look.line) }
+    } else {
+        ui.fill(px, top, pw, thick, r, look.line)
+        if on {
+            // Where nobody sings, the bar is quieter.
+            let parts: Vec<Span> = if length > 0.0 { l.sung.clone() } else { [] }
+            for s in parts {
+                let from = place(s.start, length, px, pw)
+                ui.fill(from, top, place(s.end, length, px, pw) - from, thick, r, look.line.mix(look.text, 0.22))
+            }
+            ui.faded(if parts.is_empty() { 1.0 } else { 0.5 }, { ui => ui.fill(px, top, pw * u, thick, r, look.accent) })
+            for s in parts {
+                if s.start < at {
+                    let from = place(s.start, length, px, pw)
+                    ui.fill(from, top, place(std.f32.min(s.end, at), length, px, pw) - from, thick, r, look.accent)
+                }
+            }
+            ui.faded(std.f32.clamp(grown, 0.0, 1.0), { ui => ui.knob(px + pw * u, y + 66.0, grown, look.accent) })
+        }
+    }
+    if on {
+        ui.text(nightrust.scene.clock(at), px - 10.0, y + 58.0, 12.0, 400, .Right, look.muted)
+        ui.text(nightrust.scene.clock(length), px + pw + 10.0, y + 58.0, 12.0, 400, .Left, look.muted)
+    }
+
+    let vw = std.f32.min(90.0, side - 90.0)
+    let vx = w - edge() - vw
+    if round(mut ui, if m.volume > 0.0 { "\u{E767}" } else { "\u{E74F}" }, vx - 21.0, y + 44.0, 14.0, 15.0, true, false) { m.mute() }
+    if ui.clicked(vx - 6.0, y + 32.0, vw + 12.0, 24.0) { ui.drag = .Some("volume") }
+    let held = nightrust.ui.holds(ui.drag, "volume")
+    if held {
+        let to = std.f32.clamp((ui.input.x - vx) / vw, 0.0, 1.0)
+        if to != m.volume { m.set_volume(to) }
+    }
+    let near = held || (ui.drag is .None && ui.over(vx - 6.0, y + 32.0, vw + 12.0, 24.0))
+    let grown = ui.mo.to(nightrust.ui.key("volume"), nightrust.ui.one(near), .Snappy)
+    if look.you {
+        ui.bar(vx, y + 44.0, vw, m.volume, 5.0, grown, 0.0)
+    } else {
+        let c = look.muted.mix(look.text, std.f32.clamp(grown, 0.0, 1.0))
+        ui.fill(vx, y + 42.0, vw, 4.0, 2.0, look.line)
+        ui.fill(vx, y + 42.0, vw * m.volume, 4.0, 2.0, c)
+        ui.knob(vx + vw * m.volume, y + 44.0, grown, c)
+    }
+}
+
+// Where a moment of the song lies on the progress bar.
+fn place(t: f32, length: f32, px: f32, pw: f32) -> f32 { px + pw * std.f32.clamp(t / length, 0.0, 1.0) }
+
+// Draws the menu of a song and does what is clicked in it. Says whether it stays open.
+fn song_menu(mut ui: nightrust.ui.Ui, mut menu: nightrust.menu.Menu, mut m: nightrust.music.Player, w: f32, h: f32, ready: bool) -> bool needs { nightrust.gpu.Gpu } {
+    let look = ui.look
+    let rows = menu.rows(m)
+    let whole = rows.len().to_f32() * menu_row()
+    let view = std.f32.min(whole, std.f32.clamp(h - 24.0 - menu_head() - 8.0, menu_row(), menu_row() * 8.5))
+    menu.scroll = std.f32.clamp(menu.scroll, 0.0, whole - view)
+    let high = menu_head() + view + 8.0
+    let wide = menu_wide()
+    let x = std.f32.max(std.f32.min(menu.x, w - wide - 12.0), 12.0)
+    let y = std.f32.max(std.f32.min(menu.y, h - high - 12.0), 12.0)
+    let act: Option<nightrust.menu.Act> = .None
+    ui.fill(x, y, wide, high, 14.0, look.raised)
+    ui.stroke(x, y, wide, high, 14.0, 1.0, look.line)
+    ui.short(menu.song.title, x + 16.0, y + 11.0, wide - 32.0, 14.0, 600, look.text)
+    ui.short(menu.song.artist, x + 16.0, y + 31.0, wide - 32.0, 12.5, 400, look.muted)
+    ui.fill(x + 1.0, y + menu_head() - 5.0, wide - 2.0, 1.0, 0.0, look.line)
+    let top = y + menu_head()
+    ui.p.clip(ui.area(x, top, wide, view))
+    let within = between(ui.input.y, top, top + view)
+    for n in 0..rows.len() {
+        let ry = top + n.to_f32() * menu_row() - menu.scroll
+        if ry + menu_row() < top || ry > top + view { continue }
+        let does = rows[n].act is .Some(_)
+        let over = does && within && ui.over(x + 6.0, ry, wide - 12.0, menu_row())
+        let lit = ui.hover(nightrust.ui.nth("menu", n), over)
+        if lit > 0.0 { ui.fill(x + 6.0, ry + 1.0, wide - 12.0, menu_row() - 2.0, 9.0, look.raised.mix(look.line, lit)) }
+        ui.short(rows[n].name, x + 16.0, ry + 9.0, wide - 32.0, 13.5, 400, if does { look.text } else { look.muted })
+        if over && ready && ui.input.press { act = rows[n].act.clone() }
+    }
+    ui.p.unclip()
+    if act is .Some(a) { return menu.act(a, mut m) }
+    !(ready && ui.input.press && !ui.over(x, y, wide, high))
+}
+
+fn songs_only(s: nightrust.music.Shelf) -> bool {
+    for i in s.items { if i.id.is_empty() { return false } }
+    true
+}
+
+// Draws the current page from `y` down. Returns where it ends and what was clicked.
+fn content(mut ui: nightrust.ui.Ui, m: nightrust.music.Player, mut thumbs: Thumbs, id: u64, w: f32, h: f32, from: f32) -> Drawn needs { nightrust.gpu.Gpu } {
+    let look = ui.look
+    let y = from
+    let page = m.pages[m.pages.len() - 1]
+    let inner = w - edge() * 2.0
+    let row = row_high()
+    let todo: Option<Todo> = .None
+    // Parts come in one after another, counted as they are drawn.
+    let nth: u64 = 0
+    let playing = ""
+    if m.song() is .Some(s) { playing = s.id.clone() }
+
+    if page.kind is .Queue {
+        ui.text("Queue", edge(), y, 22.0, 600, .Left, look.text)
+        if ui.button(w - edge() - 190.0, y, 190.0, "Sleep timer: ${m.stop_name()}", m.stop is .Some(_)) && !ui.input.menu { todo = .Some(.Stop) }
+        y += 42.0
+        if m.stop_time() is .Some(t) {
+            let wide = (inner - 32.0) / 2.0
+            let a = t.hours.to_f32()
+            let b = t.minutes.to_f32()
+            let moved = ui.slider(edge(), y, wide, "Hours", "${t.hours} h", mut a, 0.0, 24.0)
+            if ui.slider(edge() + wide + 32.0, y, wide, "Minutes", "${t.minutes} min", mut b, 0.0, 59.0) || moved {
+                let to = std.f32.round(a).to_u32() * 60 + std.f32.round(b).to_u32()
+                if to < 1 { to = 1 }
+                if to > nightrust.config.longest() { to = nightrust.config.longest() }
+                if to != m.minutes { todo = .Some(.StopAfter { minutes: to }) }
+            }
+            y += 56.0
+        }
+        if m.queue.is_empty() { ui.text("Songs you play line up here", edge(), y, 13.5, 400, .Left, look.muted) }
+        for n in 0..m.queue.len() {
+            if y < h && y + row > 0.0 {
+                nth += 1
+                if song_row(mut ui, mut thumbs, m.queue[n], y, w, n == m.at, id, n, nth) { todo = .Some(.Queued { n: n }) }
+            }
+            y += row
+        }
+        return Drawn { end: y, todo: move todo }
+    }
+    match page.load {
+        .Waiting => {
+            if !m.ready && !m.asleep {
+                ui.text("Starting ${m.service.name()}…", w / 2.0, top_bar() + 80.0, 14.0, 400, .Center, look.muted)
+                return Drawn { end: y, todo: .None }
+            }
+            // The shape of what is coming, not shown for pages that arrive at once.
+            let a = nightrust.motion.ease_out((ui.mo.age(nightrust.ui.part(id, "wait")) - 0.2) / 0.3)
+            let titles: Vec<f32> = [0.34, 0.27, 0.4]
+            let names: Vec<f32> = [0.18, 0.22, 0.15]
+            for n in 0u64..6 {
+                let ry = y + n.to_f32() * row
+                let title = inner * titles[n % 3]
+                let name = inner * names[n % 3]
+                ui.faded(a * (1.0 - n.to_f32() * 0.15), { u =>
+                    u.fill(edge(), ry + 6.0, 40.0, 40.0, 6.0, look.raised)
+                    u.fill(edge() + 52.0, ry + 11.0, title, 12.0, 4.0, look.raised)
+                    u.fill(edge() + 52.0, ry + 31.0, name, 10.0, 4.0, look.raised)
+                })
+            }
+            return Drawn { end: y, todo: .None }
+        }
+        .Failed { why } => {
+            ui.text(why, w / 2.0, top_bar() + 80.0, 14.0, 400, .Center, look.text)
+            if ui.button(w / 2.0 - 60.0, top_bar() + 112.0, 120.0, "Try again", true) { todo = .Some(.Retry) }
+            return Drawn { end: y, todo: move todo }
+        }
+        .Done => {}
+    }
+
+    if !page.title.is_empty() {
+        let e = entering(mut ui, id, 0)
+        let art = !page.art.is_empty()
+        let x = if art { edge() + 168.0 } else { edge() }
+        let ty = y + if art { 20.0 } else { 0.0 }
+        let picture: Option<u64> = if art { thumbs.get(page.art) } else { .None }
+        let top = y
+        ui.faded(e.a, { u =>
+            if art { cover(mut u, picture, edge(), top + e.dy, 144.0, 14.0) }
+            u.short(page.title, x, ty + e.dy, w - edge() - x, 26.0, 600, look.text)
+            u.short(page.artist, x, ty + 38.0 + e.dy, w - edge() - x, 13.5, 400, look.muted)
+        })
+        nth += 1
+        let first: Option<u64> = .None
+        for n in 0..page.shelves.len() {
+            if first is .None && !page.shelves[n].items.is_empty() && songs_only(page.shelves[n]) { first = .Some(n) }
+        }
+        if first is .Some(n) {
+            let hit = false
+            let mixed = false
+            let was = ui.a
+            ui.a *= e.a
+            if ui.a > 0.003 {
+                hit = ui.button(x, ty + 68.0, 96.0, "Play", true)
+                mixed = ui.button(x + 106.0, ty + 68.0, 96.0, "Shuffle", false)
+            }
+            ui.a = was
+            // The right button is for the songs, not for Play.
+            if hit && !ui.input.menu {
+                todo = .Some(.All { items: page.shelves[n].items.clone() })
+            } else if mixed && !ui.input.menu {
+                todo = .Some(.Shuffled { items: page.shelves[n].items.clone() })
+            }
+        }
+        y += if art { 168.0 } else if first is .Some(_) { 124.0 } else { 48.0 }
+    }
+    if page.shelves.is_empty() {
+        let text = if page.kind is .Search { .. } { "Nothing found" } else if page.kind is .Library && !m.signed_in { "Sign in to see your libraries here" } else { "Nothing here" }
+        ui.text(text, w / 2.0, top_bar() + 80.0, 14.0, 400, .Center, look.muted)
+    }
+    // Found songs are followed by similar ones, not by the other results.
+    let found = false
+    for p in m.pages { if !(p.kind is .Shelf) { found = p.kind is .Search { .. } } }
+    let home = page.kind is .Home
+    let many = page.shelves.len() > 1
+    let fits = ((inner + gap()) / (card_wide() + gap())).to_u64()
+    if fits < 1 { fits = 1 }
+    // Cards share the whole width, so the last one ends where the rows do.
+    let cw = (inner - gap() * (fits - 1).to_f32()) / fits.to_f32()
+    let ch = cw + card_text()
+    for n in 0..page.shelves.len() {
+        let shelf = page.shelves[n]
+        let rows = !home && songs_only(shelf)
+        let shown = shelf.items.len()
+        // A search shows its best songs, so the playlists below them are in sight.
+        // Pages of many shelves show one line of each.
+        let most = if rows && many && page.kind is .Search { .. } { best_songs() } else if !rows && (many || home) { fits } else { shown }
+        if shown > most { shown = most }
+        if !shelf.title.is_empty() {
+            let e = entering(mut ui, id, nth)
+            let ty = y
+            ui.faded(e.a, { u => u.short(shelf.title, edge(), ty + 6.0 + e.dy, inner - 90.0, 17.0, 600, look.text) })
+            if shelf.items.len() > shown {
+                let over = ui.over(w - edge() - 70.0, y, 70.0, 30.0)
+                let hover = ui.hover(nightrust.ui.part(id, "all $n"), over)
+                ui.faded(e.a, { u => u.text("Show all", w - edge(), ty + 9.0 + e.dy, 13.0, 600, .Right, look.muted.mix(look.text, hover)) })
+                if ui.clicked(w - edge() - 70.0, y, 70.0, 30.0) { todo = .Some(.Shelf { n: n }) }
+            }
+            y += 40.0
+        }
+        if rows {
+            for c in 0..shown {
+                let i = shelf.items[c]
+                if y < h && y + row > 0.0 {
+                    nth += 1
+                    if song_row(mut ui, mut thumbs, i, y, w, i.id == playing, id, n * 10_000 + c, nth) {
+                        todo = if found { .Some(.Song { item: i.clone() }) } else { .Some(.List { items: shelf.items.clone(), n: c }) }
+                    }
+                }
+                y += row
+            }
+            y += 18.0
+            continue
+        }
+        for c in 0..shown {
+            let i = shelf.items[c]
+            let cx = edge() + (c % fits).to_f32() * (cw + gap())
+            let cy = y + (c / fits).to_f32() * (ch + gap())
+            if cy < h && cy + ch > 0.0 {
+                nth += 1
+                if card(mut ui, mut thumbs, i, cx, cy, cw, !i.id.is_empty() && i.id == playing, id, n * 10_000 + c, nth) {
+                    todo = if i.id.is_empty() { .Some(.Open { kind: .List { id: i.list.clone() } }) } else { .Some(.Song { item: i.clone() }) }
+                }
+            }
+        }
+        y += ((shown + fits - 1) / fits).to_f32() * (ch + gap()) + 6.0
+    }
+    Drawn { end: y, todo: move todo }
+}
+
+// `page` and `place` tell it apart from the others, and `turn` is when it comes in.
+fn song_row(mut ui: nightrust.ui.Ui, mut thumbs: Thumbs, i: nightrust.music.Item, top: f32, w: f32, now: bool, page: u64, place: u64, turn: u64) -> bool needs { nightrust.gpu.Gpu } {
+    let look = ui.look
+    let x = edge() - 8.0
+    let inner = w - edge() * 2.0 + 16.0
+    let high = row_high() - 2.0
+    let id = nightrust.ui.part(nightrust.ui.part(page, "row $place"), i.id)
+    let over = ui.over(x, top, inner, high)
+    let hover = ui.hover(id, over)
+    let s = ui.press(id, over, 0.01)
+    let lit = ui.mo.to(nightrust.ui.part(id, "now"), nightrust.ui.one(now), .Fade)
+    let e = entering(mut ui, page, turn)
+    let hit = ui.clicked(x, top, inner, high)
+    let art = thumbs.get(i.art)
+    ui.grow(x, top, inner, high, s)
+    let y = top + e.dy
+    ui.faded(e.a, { u =>
+        u.faded(std.f32.max(lit, hover * 0.6), { v => v.fill(x, y, inner, high, if look.you { 16.0 } else { 10.0 }, if look.you { look.high.mix(look.pick, lit) } else { look.line }) })
+        let nudge = 3.0 * hover
+        cover(mut u, art, x + 6.0 + nudge, y + 6.0, 40.0, 6.0)
+        u.faded(hover, { v =>
+            v.faded(0.55, { z => z.fill(x + 6.0 + nudge, y + 6.0, 40.0, 40.0, 6.0, nightrust.colour.black()) })
+            icon(mut v, "\u{E768}", x + 26.0 + nudge, y + 26.0, 15.0, nightrust.colour.white())
+        })
+        let tx = x + 58.0 + nudge
+        if i.duration > 0.0 { u.text(nightrust.scene.clock(i.duration), w - edge() - 4.0, y + 17.0, 12.5, 400, .Right, look.muted) }
+        let room = w - edge() - 60.0 - x - 58.0
+        // The album gets a column of its own where there is room.
+        let wide = room > 460.0 && !i.album.is_empty()
+        let tw = if wide { room * 0.6 } else { room }
+        u.short(i.title, tx, y + 7.0, tw, 14.0, 600, look.text.mix(look.accent, lit))
+        u.short(i.artist, tx, y + 27.0, tw, 12.5, 400, look.muted)
+        if wide { u.short(i.album, x + 58.0 + room * 0.6 + 16.0, y + 17.0, room * 0.4 - 16.0, 12.5, 400, look.muted) }
+    })
+    ui.p.reset()
+    hit
+}
+
+fn card(mut ui: nightrust.ui.Ui, mut thumbs: Thumbs, i: nightrust.music.Item, x: f32, top: f32, size: f32, now: bool, page: u64, place: u64, turn: u64) -> bool needs { nightrust.gpu.Gpu } {
+    let look = ui.look
+    let id = nightrust.ui.part(nightrust.ui.part(nightrust.ui.part(page, "card $place"), i.id), i.list)
+    let over = ui.over(x, top, size, size + card_text())
+    let hover = ui.hover(id, over)
+    let lift = ui.mo.to(nightrust.ui.part(id, "lift"), nightrust.ui.one(over), .Snappy)
+    let s = ui.press(id, over, 0.03)
+    let e = entering(mut ui, page, turn)
+    let hit = ui.clicked(x, top, size, size + card_text())
+    let art = thumbs.get(i.art)
+    ui.grow(x, top, size, size, s)
+    let y = top + e.dy
+    ui.faded(e.a, { u =>
+        let up = y - 4.0 * lift
+        cover(mut u, art, x, up, size, 12.0)
+        u.faded(hover, { v =>
+            v.faded(0.25, { z => z.fill(x, up, size, size, 12.0, nightrust.colour.black()) })
+            // Only songs start at once. The others open a page.
+            if !i.id.is_empty() {
+                let cx = x + size - 28.0
+                let cy = up + size - 28.0
+                v.circle(cx, cy, 13.0 + 5.0 * lift, look.main)
+                icon(mut v, "\u{E768}", cx, cy, 15.0, look.on_main)
+            }
+        })
+        u.short(i.title, x, y + size + 8.0, size, 13.5, 600, if now { look.accent } else { look.text })
+        u.short(i.artist, x, y + size + 28.0, size, 12.5, 400, look.muted)
+    })
+    ui.p.reset()
+    hit
+}
+
+// ---- keyboard ----
+
+pub extern service Clip {
+    fn open(window: u64) -> i32 = "OpenClipboard"
+    fn data(format: u32) -> u64 = "GetClipboardData"
+    fn close() -> i32 = "CloseClipboard"
+    fn lock(memory: u64) -> u64 = "GlobalLock"
+    fn unlock(memory: u64) -> i32 = "GlobalUnlock"
+}
+
+fn clipboard() -> Option<str> needs { Clip, std.Unsafe } {
+    if Clip.open(0) == 0 { return .None }
+    defer { let _ = Clip.close() }
+    // 13: text in UTF-16.
+    let memory = Clip.data(13)
+    if memory == 0 { return .None }
+    let at = Clip.lock(memory)
+    if at == 0 { return .None }
+    defer { let _ = Clip.unlock(memory) }
+    let p: std.ffi.Ptr<u16> = std.ffi.Ptr.from_raw(at)
+    let units: Vec<u32> = []
+    // The box holds far less than this.
+    while units.len() < 100_000 {
+        let u = p.read_at(units.len())
+        if u == 0 { break }
+        units.push(u.to_u32())
+    }
+    .Some(nightrust.winrt.from_wide(units))
+}
+
+fn Library.words(l: Library) -> str {
+    let s = ""
+    for c in l.query { s.push_char(c) }
+    s
+}
+
+// A UTF-16 unit from WM_CHAR, control characters included.
+pub fn Library.char(mut l: Library, unit: u32, mut m: nightrust.music.Player) needs { Clip, std.Unsafe } {
+    let open = l.menu is .Some(_)
+    l.menu = .None
+    if open && unit == 0x1B { return }
+    if !l.typing {
+        match unit {
+            0x20 => m.command(.Toggle)
+            // S, R and M.
+            0x53 | 0x73 => m.set_shuffle(!m.shuffle)
+            0x52 | 0x72 => m.next_repeat()
+            0x4D | 0x6D => m.mute()
+            // Ctrl+F and /.
+            0x06 | 0x2F => {
+                l.typing = true
+                l.all = !l.query.is_empty()
+                l.caret = l.query.len()
+            }
+            _ => {}
+        }
+        return
+    }
+    if unit == 0x08 {
+        if l.all { l.replace("") } else if l.caret > 0 {
+            l.caret -= 1
+            l.cut()
+        }
+    } else if unit == 0x0D {
+        let q = l.words().trim()
+        if !q.is_empty() {
+            m.open(.Search { words: q })
+            l.typing = false
+        }
+    } else if unit == 0x1B {
+        l.typing = false
+    } else if unit == 0x01 {
+        l.all = !l.query.is_empty()
+        l.caret = l.query.len()
+    } else if unit == 0x16 {
+        l.replace(clipboard() ?? "")
+    } else if unit >= 0xD800 && unit <= 0xDBFF {
+        l.half = unit
+    } else if unit >= 0xDC00 && unit <= 0xDFFF {
+        let first = l.half
+        l.half = 0
+        if first != 0 { l.replace(nightrust.winrt.from_wide([first, unit])) }
+    } else if unit >= 0x20 && unit != 0x7F {
+        l.replace(nightrust.winrt.from_wide([unit]))
+    }
+}
+
+// Takes out the character at the caret.
+fn Library.cut(mut l: Library) {
+    let _ = try { l.query.remove(l.caret)? } catch { std.NotFound { .. } => { return } }
+}
+
+fn Library.replace(mut l: Library, with: str) {
+    if l.all {
+        l.all = false
+        l.query.clear()
+        l.caret = 0
+    }
+    for c in with.chars() {
+        let code: u32 = c
+        let control = code < 0x20 || (code >= 0x7F && code < 0xA0)
+        if !control && l.query.len() < 200 {
+            try { l.query.insert(l.caret, c)? } catch { std.NotFound { .. } => { return } }
+            l.caret += 1
+        }
+    }
+}
+
+// Keys that make no character, by their Windows number.
+pub fn Library.key(mut l: Library, key: u32, mut m: nightrust.music.Player) {
+    if !l.typing {
+        let by: f32 = match key {
+            0x26 => -60.0
+            0x28 => 60.0
+            0x21 => -400.0
+            0x22 => 400.0
+            0x24 => -1e6
+            0x23 => 1e6
+            _ => 0.0
+        }
+        l.input.wheel -= by
+        match key {
+            0xA6 => m.back()
+            0x25 => m.seek_by(-5.0)
+            0x27 => m.seek_by(5.0)
+            _ => {}
+        }
+        return
+    }
+    match key {
+        0x25 => { l.caret = if l.all || l.caret == 0 { 0 } else { l.caret - 1 } }
+        0x27 => { if l.caret < l.query.len() { l.caret += 1 } }
+        0x24 => { l.caret = 0 }
+        0x23 => { l.caret = l.query.len() }
+        0x2E => {
+            if l.all { l.replace("") } else if l.caret < l.query.len() { l.cut() } else { return }
+        }
+        _ => { return }
+    }
+    l.all = false
+}

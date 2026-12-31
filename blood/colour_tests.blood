@@ -1,0 +1,32 @@
+namespace nightrust.colour
+
+fn cover(b: u8, g: u8, r: u8) -> Hue {
+    let px: Vec<u8> = []
+    for i in 0..4096 {
+        px.push(b)
+        px.push(g)
+        px.push(r)
+        px.push(255)
+    }
+    from_cover(px).glow_a.hue_sat()
+}
+
+test "colours come from the cover" {
+    let red = cover(30, 60, 200)
+    assert std.f32.abs(red.hue - 10.6) < 1.0
+    assert red.sat > 0.8
+    // A muted cover gives a muted glow.
+    let muted = cover(150, 120, 90)
+    assert std.f32.abs(muted.hue - 210.0) < 1.0
+    assert muted.sat < 0.5
+    assert cover(0, 0, 0).sat < 0.1
+    assert cover(128, 128, 128).sat < 0.1
+    assert cover(255, 255, 255).sat < 0.1
+}
+
+test "colours are read from their codes" {
+    assert hex("#FF0033") == .Some(rgb(1.0, 0.0, 0.2))
+    assert hex("FF0033") == .Some(rgb(1.0, 0.0, 0.2))
+    assert hex("rose") == .None
+    assert hex("") == .None
+}

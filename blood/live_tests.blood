@@ -1,0 +1,10 @@
+namespace nightrust.lyrics
+
+test "online: a real song" {
+    provide { std.Unsafe, nightrust.segment.Icu, std.sys.MemFs, std.sys.Clock.Live, nightrust.web.WinHttp, nightrust.web.Web.Windows } {
+        let .Some(s) = fetch(Track { title: "Counting Stars", artist: "OneRepublic", duration: 257.0 }, "/lyrics")? else { assert false }
+        assert s.word_sync
+        assert s.lines.len() > 20
+        assert fetch(Track { title: "zzqx no such song", artist: "zzqx nobody", duration: 100.0 }, "/lyrics")? == .None
+    }
+}

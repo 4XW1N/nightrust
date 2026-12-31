@@ -1,0 +1,324 @@
+// Starting the app, and its main loop: what Windows says is handled here, and between that a picture is drawn.
+namespace nightrust.app
+
+// WM_QUIT
+const ENDED: u32 = 0x12
+// QS_ALLINPUT, and the same without the mouse only moving.
+const ANY_INPUT: u32 = 0x4FF
+const NO_MOVES: u32 = 0x4FD
+// CLSCTX_ALL
+const ANYWHERE: u32 = 23
+
+/// Seconds of silence before Spotify's page is closed, unless NIGHTRUST_REST says otherwise.
+pub fn rest_time() -> f64 needs { std.sys.Env } {
+    if std.sys.Env.var("NIGHTRUST_REST") is .Some(t) { (std.num.parse_u64(t) ?? 1).to_f64() } else { 1.0 }
+}
+
+// How long a loop that only saw the mouse move waits for more. The overlay's own pace holds while it shows.
+fn mouse_wait(since: f64) -> u32 { if since < 0.008 { ((0.008 - since) * 1000.0).to_u32() + 1 } else { 0 } }
+
+pub fn Clock.tick(mut c: Clock, s: nightrust.media.State) -> f32 needs { std.sys.Clock } {
+    let now = nightrust.media.seconds()
+    let dt = (now - c.at).to_f32()
+    c.at = now
+    let run: f32 = if s.playing { 1.0 } else { 0.0 }
+    let truth = s.position + (now - s.at).to_f32() * run
+    c.t += dt * run
+    let off = truth - c.t
+    // Jump on seeks, otherwise ease so small corrections are invisible. While paused, hold still.
+    c.t += if std.f32.abs(off) > 0.4 { off } else { off * std.f32.min(dt * 2.0, 1.0) * run }
+    c.t
+}
+
+fn try_meter() -> u64 needs { nightrust.beat.Sound, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let all: u64 = 0
+    nightrust.gpu.ok(nightrust.beat.Sound.create(nightrust.gpu.guid("bcde0395-e52f-467c-8e3d-c4579291692e"), 0, ANYWHERE, nightrust.gpu.guid("a95664d2-9614-4f35-a746-de8db63617e6"), mut all))?
+    defer nightrust.gpu.release(all)
+    let device: u64 = 0
+    nightrust.gpu.ok(nightrust.beat.Sound.device(nightrust.gpu.at(all, 4), all, 0, 0, mut device))?
+    defer nightrust.gpu.release(device)
+    let meter: u64 = 0
+    nightrust.gpu.ok(nightrust.beat.Sound.activate(nightrust.gpu.at(device, 3), device, nightrust.gpu.guid("c02216f6-8c67-4b5b-9d00-d008e73e0064"), ANYWHERE, 0, mut meter))?
+    meter
+}
+
+pub fn Meter.close(mut m: Meter) needs { nightrust.gpu.Gpu } {
+    if m.meter != 0 { nightrust.gpu.release(m.meter) }
+    m.meter = 0
+}
+
+/// The loudness now, rising fast and falling slowly.
+pub fn Meter.read(mut m: Meter, dt: f32) -> f32 needs { Input, nightrust.beat.Sound, nightrust.gpu.Gpu, std.sys.Clock } {
+    // Reopened now and then to follow a change of output device.
+    let now = nightrust.media.seconds()
+    if m.opened == 0.0 || now - m.opened > 5.0 {
+        m.close()
+        m.meter = try { try_meter()? } catch { nightrust.gpu.Broken { .. } => 0 }
+        m.opened = now
+    }
+    let peak: f32 = 0.0
+    if m.meter != 0 && Input.peak(nightrust.gpu.at(m.meter, 3), m.meter, mut peak) < 0 { peak = 0.0 }
+    m.level = follow(m.level, peak, dt)
+    m.level
+}
+
+fn follow(level: f32, peak: f32, dt: f32) -> f32 {
+    level + (peak - level) * std.f32.min((if peak > level { 18.0f32 } else { 3.5 }) * dt, 1.0)
+}
+
+// A new shuffle order for each start.
+fn seed() -> u64 needs { std.sys.Random, nightrust.app.Input } {
+    let n = Input.ticks().to_u64()
+    let bytes = try { std.sys.Random.bytes(8)? } catch { std.os.Errno { .. } => std.Vec.new() }
+    for b in bytes { n = (n << 8) ^ b.to_u64() }
+    n
+}
+
+/// Everything but the window. `folder` has the settings, `local` the page's profile and the sign-in.
+pub fn App.new(cfg: nightrust.config.Config, folder: str, local: str) -> App needs { std.Unsafe, All } fails { nightrust.gpu.Broken } {
+    let icon = nightrust.desktop.make_icon()
+    nightrust.window.register(icon)
+    let r = nightrust.desktop.chosen(cfg.display) ?? nightrust.window.Rect { left: 0, top: 0, right: 1280, bottom: 720 }
+    let desk = nightrust.window.desk()
+    let overlay = nightrust.window.create("nightrust", "nightrust overlay", nightrust.window.THROUGH, nightrust.window.POPUP, 0, r)
+    if overlay == 0 { fail nightrust.gpu.Broken { code: -2147467259 } }
+    desk.adopt(overlay, .Overlay)
+    let _ = nightrust.window.Win.layered(overlay, 0, 255, 2)
+    // Owned by a window that is never shown, which keeps it off the taskbar. It isn't a tool window itself,
+    // because live wallpapers don't pause for those.
+    let owner = nightrust.window.create("STATIC", "", 0x80, nightrust.window.POPUP, 0, nightrust.window.Rect {})
+    let backdrop = nightrust.window.create("nightrust-backdrop", "NightBlood", 8, nightrust.window.POPUP, owner, r)
+    let (w, h) = (r.right - r.left, r.bottom - r.top)
+    let p = nightrust.painter.painter()?
+    errdefer p.close()
+    let surface = p.surface(overlay, w.to_u32(), h.to_u32(), true)?
+    nightrust.tray.hotkeys(overlay)
+    let now = nightrust.media.seconds()
+    let player = nightrust.music.player(cfg.service, cfg.volume, seed(), now)
+    player.shuffle = cfg.shuffle
+    player.repeat = cfg.repeat
+    player.minutes = cfg.sleep_minutes
+    let keys: Option<nightrust.keys.Keys> = try { .Some(nightrust.keys.keys(overlay, nightrust.window.MEDIA)?) } catch { nightrust.gpu.Broken { .. } => .None }
+    let _ = nightrust.tray.add(overlay, icon)
+    App {
+        cfg: cfg.clone(), folder: folder.clone(), local: local.clone(), player: move player
+        thumbs: nightrust.library.thumbs(), keys: move keys, p: move p, desk: desk, overlay: overlay, backdrop: backdrop
+        surface: .Some(move surface)
+        size: nightrust.painter.Point { x: w.to_f32(), y: h.to_f32() }, origin: nightrust.window.Point { x: r.left, y: r.top }
+        mouse_at: nightrust.painter.Point { x: 0.0, y: 0.0 }, mouse_moved: now
+        interval: nightrust.desktop.refreshes(nightrust.desktop.refresh_rate(r))
+        mode_since: now, rest: rest_time(), icon: icon, clock: Clock { t: 0.0, at: now }, ear: nightrust.beat.ear()
+        palette: nightrust.look.blood(), demo: nightrust.lyrics.demo(), last: now, autostart: nightrust.desktop.autostart("NightRust")
+    }
+}
+
+pub fn side(others: bool) -> Side {
+    Side { media: nightrust.media.media(others), covers: nightrust.library.covers(), update: nightrust.update.updates(), directs: std.sync.Channel.unbounded(), chores: std.sync.Channel.unbounded() }
+}
+
+/// Ends every worker, each after what it is doing now.
+pub fn Side.stop(s: Side) {
+    s.media.stop()
+    s.covers.stop()
+    std.sync.Channel.close(s.directs)
+    std.sync.Channel.close(s.chores)
+}
+
+/// Looks for updates and installs them when asked, until the channel closes.
+pub fn Side.work(s: Side, folder: str) needs { nightrust.web.Web, nightrust.web.WinHttp, nightrust.update.System, std.sys.Clock, std.sys.Fs } {
+    while true {
+        match try { std.sync.Channel.recv(s.chores)? } catch { std.sync.ChannelClosed { .. } => { break } } {
+            .Check => s.update.check()
+            .Install => s.update.install(folder)
+        }
+    }
+}
+
+// The mouse or the wheel, where the settings or the library is.
+fn App.point(mut a: App, of: nightrust.window.Kind, change: (mut nightrust.ui.Input, f32) -> ()) {
+    let .Some(w) = std.mem.replace(mut a.window, .None) else { return }
+    let k = w.scale
+    if of == .Library { change(mut w.library_ui.input, k) } else { change(mut w.ui.input, k) }
+    w.mark(of)
+    a.window = .Some(move w)
+}
+
+fn App.click(mut a: App, side: Side, x: f32, y: f32) needs { std.Unsafe, All } {
+    if a.mode == .Night { a.set_mode(.Desktop) }
+    else if a.mode == .Player {
+        let (own, seeks, length) = std.sync.Mutex.with(side.media.state, { mut s => (s.own, s.seeks, if s.track is .Some(t) { t.duration } else { 0.0 }) })
+        if seeks {
+            if nightrust.scene.on_progress(a.size.x, a.size.y, x, y) is .Some(u) {
+                a.scrub = .Some(u * length)
+                return
+            }
+        }
+        for b in nightrust.scene.buttons(a.size.x, a.size.y, own) {
+            if std.f32.hypot(b.x - x, b.y - y) >= b.r { continue }
+            match b.button {
+                .Previous => a.media_command(side, .Previous)
+                .Toggle => a.media_command(side, .Toggle)
+                .Next => a.media_command(side, .Next)
+                .Shuffle => {
+                    let on = !a.player.shuffle
+                    a.player.set_shuffle(on)
+                }
+                .Repeat => a.player.next_repeat()
+                .Night => a.set_mode(.Night)
+                .Close => a.set_mode(.Desktop)
+            }
+            break
+        }
+    }
+}
+
+pub fn App.handle(mut a: App, side: Side, e: nightrust.window.Event) needs { std.Unsafe, All } fails { nightrust.gpu.Broken } {
+    match e {
+        .Command { id } => a.command(side, id)
+        .TrayMenu => a.tray_menu(side)
+        .Escape => a.set_mode(.Desktop)
+        .Space => a.media_command(side, .Toggle)
+        .MediaKey { code, place } => {
+            if code == nightrust.keys.seek() {
+                let to = (if place > 0 { place } else { 0 }).to_f32() / 1000.0
+                let end = a.player.length()
+                a.player.seek(std.f32.min(to, end))
+            } else if nightrust.keys.command(code, a.player.playing) is .Some(c) { a.player.command(c) }
+        }
+        .Click { x, y } => a.click(side, x, y)
+        .Drop => { if a.scrub.take() is .Some(to) { a.seek_to(side, to) } }
+        .Shortcut { key } => a.shortcut(side, key.to_u32())
+        .Mouse { of, x, y } => a.point(of, { mut i, k =>
+            i.x = x / k
+            i.y = y / k
+        })
+        .Wheel { of, by } => a.point(of, { mut i, _ => i.wheel += by })
+        .Press { of, down } => {
+            let there = a.window is .Some(_)
+            a.point(of, { mut i, _ =>
+                i.press = i.press || down
+                i.down = down
+            })
+            if there && !down {
+                a.cfg.volume = a.player.volume
+                a.save()
+            }
+        }
+        .Menu => a.point(.Library, { mut i, _ => i.menu = true })
+        .Char { unit } => {
+            let .Some(w) = std.mem.replace(mut a.window, .None) else { return }
+            w.library_drawn = .None
+            w.library_ui.char(unit.to_u32(), mut a.player)
+            a.window = .Some(move w)
+        }
+        .Key { key } => {
+            let .Some(w) = std.mem.replace(mut a.window, .None) else { return }
+            w.library_drawn = .None
+            w.library_ui.key(key.to_u32(), mut a.player)
+            a.window = .Some(move w)
+        }
+        .WindowClose => a.hide_window()
+        .WindowShown { on } => a.window_shown(on)
+        .Resized { of } => { if of == .Library { a.resize_library()? } else { a.resize_panel()? } }
+        .DisplaysChanged => a.place()?
+        .Web { a: what, b } => {
+            let .Some(w) = std.mem.replace(mut a.window, .None) else { return }
+            let said = w.view.handle(what, b)
+            a.window = .Some(move w)
+            if said is .Some(n) { a.web(side, n) }
+        }
+        .Timer { id } => {
+            let .Some(w) = std.mem.replace(mut a.window, .None) else { return }
+            let (_, said) = w.view.timer(id)
+            a.window = .Some(move w)
+            if said is .Some(n) { a.web(side, n) }
+        }
+        .Laid => a.layout()
+        .Moved => { if a.window is .Some(w) { w.view.moved() } }
+        .Focus => { if a.window is .Some(w) { w.view.focus() } }
+    }
+}
+
+// Hands on what Windows says. False once it wants the app to end.
+fn App.listen(mut a: App) -> bool needs { std.Unsafe, All } {
+    let m = nightrust.window.Message {}
+    while nightrust.window.Win.peek(mut m, 0, 0, 0, 1) != 0 {
+        if m.message == ENDED { return false }
+        if a.desk.ends_reveal(m) {
+            a.end_reveal()
+            continue
+        }
+        let _ = nightrust.window.Win.translate(m)
+        let _ = nightrust.window.Win.dispatch(m)
+    }
+    true
+}
+
+/// Runs until the user quits.
+pub fn App.run(mut a: App, side: Side) needs { std.Unsafe, All } {
+    let failures: u32 = 0
+    while !a.quit {
+        if !a.listen() { return }
+        let trouble: Option<i32> = .None
+        let some = false
+        let moves = true
+        // Those that come while these are handled wait for the next round.
+        let events: Vec<nightrust.window.Event> = []
+        while a.desk.next() is .Some(e) { events.push(e) }
+        for e in events {
+            some = true
+            if !(e is .Mouse { .. }) { moves = false }
+            try { a.handle(side, e)? } catch { nightrust.gpu.Broken { code } => { if trouble is .None { trouble = .Some(code) } } }
+        }
+        // The overlay paces the loop when it shows. Without it, only a click or key cuts this short.
+        let wait = mouse_wait(nightrust.media.seconds() - a.last)
+        if some && moves && trouble is .None && !a.visible && wait > 0 {
+            let _ = nightrust.window.Win.wait(0, 0, 0, wait, NO_MOVES)
+            continue
+        }
+        let drawn = false
+        if trouble is .None {
+            try { drawn = a.frame(side)? } catch { nightrust.gpu.Broken { code } => { trouble = .Some(code) } }
+        }
+        if trouble is .Some(code) {
+            std.sys.Stdio.eprintln("graphics: $code")
+            failures += 1
+            if failures > 20 { return }
+            std.sys.Clock.sleep(std.time.millis(500))
+            try { a.recover()? } catch { nightrust.gpu.Broken { .. } => {} }
+        } else if drawn { failures = 0 }
+        else {
+            // Hidden: sleep until a message, or check the player four times a second.
+            let _ = nightrust.window.Win.wait(0, 0, 0, 250, ANY_INPUT)
+        }
+    }
+}
+
+/// Lets go of everything after `run`.
+pub fn App.free(move a: App) needs { std.Unsafe, All } {
+    a.close_window()
+    nightrust.tray.remove(a.overlay)
+    a.drop_direct()
+    a.meter.close()
+    if a.keys is .Some(k) { k.close() }
+    a.thumbs.clear()
+    if a.surface.take() is .Some(s) { s.close() }
+    a.p.close()
+    let _ = nightrust.window.Win.destroy(a.backdrop)
+    let _ = nightrust.window.Win.destroy(a.overlay)
+    a.desk.close()
+    let App { direct, .. } = move a
+    match move direct {
+        .Some(d) => free_direct(move d)
+        .None => {}
+    }
+}
+
+pub fn Side.free(move s: Side) {
+    let Side { media, covers, update, directs, chores } = move s
+    nightrust.media.Media.free(move media)
+    nightrust.library.Covers.free(move covers)
+    nightrust.update.Updates.free(move update)
+    std.sync.Channel.close_drain(move directs) { move d => free_direct(move d) }
+    std.sync.Channel.release(move chores)
+}

@@ -315,7 +315,7 @@ public class MainActivity extends Activity implements PlayerView.Song {
             case 15: engine.signIn(); return;
             case 18:
                 if (Overlay.on()) return;
-                Toast.makeText(this, "Turn on NightRust in the list of installed apps or services", Toast.LENGTH_LONG).show();
+                Toast.makeText(this, "Turn on Nightline in the list of installed apps or services", Toast.LENGTH_LONG).show();
                 go(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
                 return;
             case 7: go(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)); return;

@@ -280,6 +280,10 @@ pub struct Config {
     pub sleep_minutes: u32,
     /// The most memory NightRust and its web view may hold together, in MB. Chosen in the setup.
     pub memory_limit: u32,
+    /// Run the version written in Blood instead of the one written in Rust. Only for Windows.
+    pub blood: bool,
+    /// Whether the version written in Blood follows the cover. Kept here so that saving does not lose it.
+    pub blood_match: bool,
     /// Look for a new version once a day.
     pub check_updates: bool,
     /// Movement in the interface. Until chosen here, as set in Windows.
@@ -335,6 +339,8 @@ impl Default for Config {
             repeat: Repeat::Off,
             sleep_minutes: 30,
             memory_limit: LEAST_MEMORY,
+            blood: false,
+            blood_match: true,
             check_updates: true,
             #[cfg(windows)]
             animations: crate::motion::wanted_by_windows(),

@@ -1,0 +1,873 @@
+// The WebView2 engine that ships with Windows. For Spotify it shows Spotify's own site, read through Windows'
+// media controls like any other player. For YouTube Music it stays hidden and holds one small page that only plays
+// songs and fetches lists; it is seen just for signing in.
+// Windows' callbacks answer what cannot wait and post the rest to our window, where `View.handle` goes on with it.
+namespace nightrust.view
+
+pub enum Notice {
+    // Spotify's sound got stuck, or moves again.
+    Still { on: bool }
+    Ready
+    Failed { why: str }
+    // A video went full screen, or came back.
+    FullScreen { on: bool }
+    // The ad blocker could not be started.
+    NoBlocker
+    // The engine itself stopped; the view has to be opened again.
+    Stopped
+    // The hidden page says something, as JSON.
+    Message { text: str }
+    // Signing in is done; the page can come back.
+    SignedIn
+    // The cookie of the user's Spotify sign-in. Only session.blood may store it. Never to be shown.
+    Session { cookie: str }
+    // The hidden page crashed and has to be loaded again.
+    Crashed
+}
+
+// Where the engine's loader, its profile and the ad blocker are.
+pub struct Places { pub loader: str, pub data: str, pub adblock: str }
+
+@repr(C) @derive(Copy)
+pub struct Area { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
+
+pub extern service Engine {
+    fn library(@ptr name: [u16]) -> u64 = "LoadLibraryW"
+    fn proc(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    fn timer(window: u64, id: u64, ms: u32, f: u64) -> u64 = "SetTimer"
+    fn no_timer(window: u64, id: u64) -> i32 = "KillTimer"
+    fn stream(@ptr data: [u8], n: u32) -> u64 = "SHCreateMemStream"
+    fn task_alloc(n: u64) -> u64 = "CoTaskMemAlloc"
+    fn task_free(p: u64) = "CoTaskMemFree"
+    fn shell(window: u64, @ptr verb: [u16], @ptr what: [u16], with: u64, folder: u64, show: i32) -> u64 = "ShellExecuteW"
+    @indirect fn start(f: u64, browser: u64, @ptr data: [u16], options: u64, done: u64) -> i32
+    @indirect fn flag(f: u64, this: u64, v: i32) -> i32
+    @indirect fn color(f: u64, this: u64, v: u32) -> i32
+    @indirect fn real(f: u64, this: u64, v: f64) -> i32
+    @indirect fn area(f: u64, this: u64, r: Area) -> i32
+    @indirect fn text(f: u64, this: u64, @ptr t: [u16]) -> i32
+    @indirect fn text_object(f: u64, this: u64, @ptr t: [u16], o: u64) -> i32
+    @indirect fn texts_object(f: u64, this: u64, @ptr a: [u16], @ptr b: [u16], o: u64) -> i32
+    @indirect fn text_number(f: u64, this: u64, @ptr t: [u16], n: i32) -> i32
+    @indirect fn text_numbers(f: u64, this: u64, @ptr t: [u16], n: i32, m: i32) -> i32
+    @indirect fn on(f: u64, this: u64, handler: u64, mut token: i64) -> i32
+    @indirect fn response(f: u64, this: u64, body: u64, code: i32, @ptr why: [u16], @ptr headers: [u16], mut out: u64) -> i32
+}
+
+// Our own page, at an address on YouTube Music so it may use the service and its sign-in.
+fn page() -> str { "https://music.youtube.com/nightrust" }
+fn sign_in_page(s: nightrust.config.Service) -> str {
+    match s {
+        .Spotify => "https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F"
+        .YouTubeMusic => "https://accounts.google.com/ServiceLogin?ltmpl=music&service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26hl%3Den%26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F"
+    }
+}
+
+// Opening a song plays it, without a second click on Play. Videos are drawn as part of the page: in a display plane of
+// their own they can flash through the lyrics and glow drawn on top.
+fn flags(s: nightrust.config.Service, built_in: bool) -> str {
+    match s {
+        // Media keys are answered by NightRust itself. Nobody sees this page, so it does without fast drawing and
+        // fast scripts, which cost over 80 MB.
+        .Spotify if built_in => "--autoplay-policy=no-user-gesture-required --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --renderer-process-limit=1 --in-process-gpu --disable-gpu --enable-low-end-device-mode --num-raster-threads=1 --js-flags=--max-old-space-size=160,--optimize-for-size,--lite-mode --disable-features=BackForwardCache,SpareRendererForSitePerProcess,HardwareMediaKeyHandling"
+        // Its own page must keep feeding the sound while the window is hidden or covered.
+        .Spotify => "--autoplay-policy=no-user-gesture-required --disable-direct-composition-video-overlays --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows"
+        // One small page needs few processes.
+        .YouTubeMusic => "--autoplay-policy=no-user-gesture-required --renderer-process-limit=1 --in-process-gpu --js-flags=--max-old-space-size=96 --disable-features=BackForwardCache,SpareRendererForSitePerProcess,HardwareMediaKeyHandling"
+    }
+}
+
+// What the callbacks may look at: numbers in memory of their own.
+// 0: YouTube Music is chosen, 1: built in, 2: signing in, 3: the environment, 4: our window, 5: its message.
+fn seen(shared: u64, n: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(shared).read_at(n) }
+fn note(shared: u64, n: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(shared).write_at(n, v) }
+
+// The events, as they are numbered in a handler and in the message posted for them.
+fn e_engine() -> u64 { 1 }
+fn e_page() -> u64 { 2 }
+fn e_window() -> u64 { 3 }
+fn e_full() -> u64 { 4 }
+fn e_process() -> u64 { 5 }
+fn e_message() -> u64 { 6 }
+fn e_ask_page() -> u64 { 7 }
+fn e_ask_spotify() -> u64 { 8 }
+fn e_starting() -> u64 { 9 }
+fn e_bypassed() -> u64 { 10 }
+fn e_forget() -> u64 { 11 }
+fn e_session() -> u64 { 12 }
+fn e_list() -> u64 { 13 }
+fn e_enabled() -> u64 { 14 }
+fn e_added() -> u64 { 15 }
+// The engine could not start; the value says why.
+fn e_failed() -> u64 { 16 }
+
+// Timers of our window, for `View.timer`.
+fn t_start() -> u64 { 0x4E01 }
+fn t_home() -> u64 { 0x4E02 }
+fn t_reload() -> u64 { 0x4E03 }
+
+// A text of Windows', freed once read.
+fn take_text(p: u64) -> str needs { Engine, std.Unsafe } {
+    if p == 0 { return "" }
+    let from = std.ffi.Ptr.from_raw<u16>(p)
+    let units: Vec<u32> = []
+    let i: u64 = 0
+    while from.read_at(i) != 0 {
+        units.push(from.read_at(i).to_u32())
+        i += 1
+    }
+    Engine.task_free(p)
+    nightrust.winrt.from_wide(units)
+}
+
+fn text(o: u64, n: u64) -> str needs { Engine, nightrust.gpu.Gpu, std.Unsafe } fails { nightrust.gpu.Broken } {
+    let p: u64 = 0
+    nightrust.gpu.ok(nightrust.gpu.Gpu.give(nightrust.gpu.at(o, n), o, mut p))?
+    take_text(p)
+}
+
+fn keep(o: u64) -> u64 needs { nightrust.gpu.Gpu } {
+    if o != 0 { let _ = nightrust.gpu.Gpu.call(nightrust.gpu.at(o, 1), o) }
+    o
+}
+
+// Another side of an object, or 0.
+fn side(o: u64, id: str) -> u64 needs { nightrust.gpu.Gpu } {
+    try { nightrust.gpu.ask(o, id)? } catch { nightrust.gpu.Broken { .. } => 0 }
+}
+
+fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+// Every event of the engine comes in here, with the sender or an error code first.
+@c_fn("nightrust_view")
+pub fn event(this: u64, a: u64, b: u64) -> i32 {
+    provide { std.Unsafe, Engine, nightrust.handler.Back, nightrust.winrt.Rt, nightrust.gpu.Gpu } {
+        try {
+            happened(this, a, b)?
+            0
+        } catch { nightrust.gpu.Broken { code } => code }
+    }
+}
+
+// Leaves an event for the main loop.
+fn tell(shared: u64, turn: u64, what: u64, value: i64) needs { nightrust.handler.Back, std.Unsafe } {
+    let _ = nightrust.handler.Back.post(seen(shared, 4), seen(shared, 5).to_u32(), turn | what, value)
+}
+
+fn happened(this: u64, a: u64, b: u64) needs { Engine, nightrust.handler.Back, nightrust.winrt.Rt, nightrust.gpu.Gpu, std.Unsafe } fails { nightrust.gpu.Broken } {
+    let shared = nightrust.handler.own(this, 0)
+    let what = nightrust.handler.own(this, 1)
+    // Events of a page that has been closed are told from those of the next one.
+    let turn = nightrust.handler.own(this, 2) << 8
+    let code = signed(a)
+    match what {
+        1 | 2 => {
+            if code < 0 || b == 0 { tell(shared, turn, 16, if code < 0 { code.to_i64() } else { -2147467261 }) } else { tell(shared, turn, what, keep(b).to_i64()) }
+        }
+        3 => {
+            if b == 0 { return }
+            let url = text(b, 3)?
+            nightrust.gpu.ok(Engine.flag(nightrust.gpu.at(b, 6), b, 1))?
+            if stays_inside(url) {
+                nightrust.gpu.ok(Engine.text(nightrust.gpu.at(a, 5), a, nightrust.web.wide(url)))?
+            } else if host(url) is .Some(_) {
+                let _ = Engine.shell(0, nightrust.web.wide("open"), nightrust.web.wide(url), 0, 0, 1)
+            }
+        }
+        4 => tell(shared, turn, 4, nightrust.winrt.whole(a, 54)?.to_i64())
+        5 => tell(shared, turn, 5, nightrust.winrt.whole(b, 3)?.to_i64())
+        6 => {
+            let from = text(b, 3)?
+            let trusted = if seen(shared, 0) == 1 { from.starts_with(page()) } else { is_spotify(from) }
+            if trusted {
+                let p: u64 = 0
+                nightrust.gpu.ok(nightrust.gpu.Gpu.give(nightrust.gpu.at(b, 4), b, mut p))?
+                tell(shared, turn, 6, p.to_i64())
+            }
+        }
+        7 => {
+            if asked(b)?.starts_with(page()) {
+                answer(shared, b, bytes(nightrust.pages.player()), 200, "OK", "Content-Type: text/html; charset=utf-8")?
+            } else {
+                answer(shared, b, [], 403, "Blocked", "")?
+            }
+        }
+        8 => {
+            if seen(shared, 2) == 1 { return }
+            let picture = nightrust.winrt.whole(b, 7)? == 3
+            let more = "\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store"
+            // Refused, so the page knows it is missing instead of waiting for it.
+            let refused = asked(b)?.contains("/recaptcha/")
+            let code: i32 = if refused { 403 } else { 200 }
+            let why = if refused { "Forbidden" } else { "OK" }
+            if picture {
+                answer(shared, b, empty_picture(), code, why, "Content-Type: image/gif$more")?
+            } else {
+                answer(shared, b, [59u8], code, why, "Content-Type: text/javascript$more")?
+            }
+        }
+        9 => {
+            let url = text(b, 3)?
+            // Spotify's own site is also the hidden page, so there it only counts while signing in.
+            let done = if seen(shared, 0) == 1 { leads_home(url) } else { seen(shared, 2) == 1 && is_spotify(url) }
+            if done {
+                nightrust.gpu.ok(Engine.flag(nightrust.gpu.at(b, 8), b, 1))?
+                tell(shared, turn, 9, 0)
+            }
+        }
+        11 | 12 | 13 => tell(shared, turn, what, if code < 0 { 0 } else { keep(b).to_i64() })
+        10 | 14 | 15 => tell(shared, turn, what, code.to_i64())
+        _ => {}
+    }
+}
+
+// The low half of a number, as an error code.
+fn signed(a: u64) -> i32 {
+    let low = a & 0xFFFF_FFFF
+    if low >= 0x8000_0000 { (low.to_i64() - 0x1_0000_0000).to_i32() } else { low.to_i32() }
+}
+
+fn asked(args: u64) -> str needs { Engine, nightrust.winrt.Rt, nightrust.gpu.Gpu, std.Unsafe } fails { nightrust.gpu.Broken } {
+    let r = nightrust.winrt.given(args, 3)?
+    defer nightrust.gpu.release(r)
+    text(r, 3)?
+}
+
+fn answer(shared: u64, args: u64, body: [u8], code: i32, why: str, headers: str) needs { Engine, nightrust.gpu.Gpu, std.Unsafe } fails { nightrust.gpu.Broken } {
+    let env = seen(shared, 3)
+    if env == 0 { return }
+    let s = if body.len() == 0 { 0 } else { Engine.stream(body, body.len().to_u32()) }
+    defer nightrust.gpu.release(s)
+    let r: u64 = 0
+    nightrust.gpu.ok(Engine.response(nightrust.gpu.at(env, 4), env, s, code, nightrust.web.wide(why), nightrust.web.wide(headers), mut r))?
+    defer nightrust.gpu.release(r)
+    nightrust.gpu.ok(nightrust.gpu.Gpu.object_ok(nightrust.gpu.at(args, 5), args, r))?
+}
+
+// A GIF of one clear pixel.
+fn empty_picture() -> Vec<u8> {
+    [71u8, 73, 70, 56, 57, 97, 1, 0, 1, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0x21, 0xF9, 4, 1, 0, 0, 0, 0, 0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3B]
+}
+
+// The engine's options are an object it asks questions, with a second one for whether extensions may run.
+// Theirs own: the other object, then the flags and version, or whether.
+fn options(flags: str, extensions: bool) -> u64 needs { nightrust.handler.Back, std.Unsafe } {
+    let main = asked_object([4, 1, 1, 5, 9, 7, 9, 6, 9, 8, 9], "2fde08a8-1e9a-4766-8c05-95a9ceb9d1c5", [0, text_kept(flags), text_kept("145.0.3800.47")])
+    let more = asked_object([4, 1, 1, 8, 9], "57d29cc3-c84f-42a0-b0e2-effbd5e179de", [main, if extensions { 1 } else { 0 }])
+    std.ffi.MutPtr.from_raw<u64>(main).write_at(3, more)
+    main
+}
+
+// An object with these callbacks for methods. The one after the ids is its other side.
+fn asked_object(methods: [u32], id: str, own: [u64]) -> u64 needs { nightrust.handler.Back, std.Unsafe } {
+    let g = nightrust.gpu.guid(id)
+    let table = std.ffi.MutPtr.from_raw<u64>(nightrust.handler.Back.alloc(0x40, methods.len() * 8))
+    for i in 0..methods.len() { table.write_at(i, nightrust.handler.Back.callback(methods[i])) }
+    let me = std.ffi.MutPtr.from_raw<u64>(nightrust.handler.Back.alloc(0x40, 24 + own.len() * 8))
+    me.write_at(0, table.raw())
+    me.write_at(1, nightrust.handler.half(g, 0))
+    me.write_at(2, nightrust.handler.half(g, 2))
+    for i in 0..own.len() { me.write_at(3 + i, own[i]) }
+    me.raw()
+}
+
+fn text_kept(s: str) -> u64 needs { nightrust.handler.Back, std.Unsafe } {
+    let w = nightrust.web.wide(s)
+    let to = std.ffi.MutPtr.from_raw<u16>(nightrust.handler.Back.alloc(0x40, w.len() * 2))
+    for i in 0..w.len() { to.write_at(i, w[i]) }
+    to.raw()
+}
+
+// Whether an object goes by this id.
+fn is_id(o: u64, a: u64, b: u64) -> bool needs { std.Unsafe } {
+    let own = std.ffi.Ptr.from_raw<u64>(o)
+    own.read_at(1) == a && own.read_at(2) == b
+}
+
+@c_fn("nightrust_option_query")
+pub fn option_query(this: u64, id: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        let asked = std.ffi.Ptr.from_raw<u64>(id)
+        let (a, b) = (asked.read_at(0), asked.read_at(1))
+        let other = nightrust.handler.own(this, 0)
+        let found = if is_id(this, a, b) || (a == 0 && b == 0x4600_0000_0000_00C0) { this } else if is_id(other, a, b) { other } else { 0 }
+        std.ffi.MutPtr.from_raw<u64>(out).write(found)
+        if found != 0 { 0 } else { -2147467262 }
+    }
+}
+
+// Hands out a copy, which the engine frees.
+fn hand_out(from: u64, out: u64) -> i32 needs { Engine, std.Unsafe } {
+    let s = std.ffi.Ptr.from_raw<u16>(from)
+    let n: u64 = 0
+    while s.read_at(n) != 0 { n += 1 }
+    let copy = std.ffi.MutPtr.from_raw<u16>(Engine.task_alloc((n + 1) * 2))
+    for i in 0..n + 1 { copy.write_at(i, s.read_at(i)) }
+    std.ffi.MutPtr.from_raw<u64>(out).write(copy.raw())
+    0
+}
+
+@c_fn("nightrust_option_flags")
+pub fn option_flags(this: u64, out: u64) -> i32 { provide { std.Unsafe, Engine } { hand_out(nightrust.handler.own(this, 1), out) } }
+
+@c_fn("nightrust_option_version")
+pub fn option_version(this: u64, out: u64) -> i32 { provide { std.Unsafe, Engine } { hand_out(nightrust.handler.own(this, 2), out) } }
+
+// No language of our own.
+@c_fn("nightrust_option_nothing")
+pub fn option_nothing(this: u64, out: u64) -> i32 {
+    provide { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(out).write(0) }
+    0
+}
+
+@c_fn("nightrust_option_on")
+pub fn option_on(this: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        // The main object keeps its flags where the other one keeps this answer.
+        let more = nightrust.handler.own(this, 1)
+        std.ffi.MutPtr.from_raw<u32>(out).write(if more == 1 { 1 } else { 0 })
+    }
+    0
+}
+
+@c_fn("nightrust_option_set")
+pub fn option_set(this: u64, v: u64) -> i32 { 0 }
+
+pub struct View {
+    window: u64
+    places: Places
+    shared: u64
+    pub service: nightrust.config.Service
+    // Whether NightRust draws the player and the page stays hidden.
+    pub built_in: bool
+    block: bool = true
+    shown: bool = false
+    // Whether the YouTube Music page has played something since it was loaded.
+    played: bool = false
+    opening: bool = false
+    turn: u64 = 0
+    tries: u32 = 0
+    env: u64 = 0
+    controller: u64 = 0
+    web: u64 = 0
+    // What follows once the blocker is ready: a reload, or else the first page.
+    reload: bool = false
+}
+
+// Events arrive at `window` as `message`, for `View.handle`; its timers go to `View.timer`.
+pub fn view(window: u64, message: u32, places: Places) -> View needs { nightrust.handler.Back, std.Unsafe } {
+    let shared = nightrust.handler.Back.alloc(0x40, 64)
+    note(shared, 4, window)
+    note(shared, 5, message.to_u64())
+    let v = View { window: window, places: places.clone(), shared: shared, service: .YouTubeMusic, built_in: true }
+    v.choose(.YouTubeMusic, true)
+    v
+}
+
+fn View.listener(v: View, what: u64, id: str) -> u64 needs { nightrust.handler.Back, std.Unsafe } {
+    nightrust.handler.handler(.View, id, [v.shared, what, v.turn])
+}
+
+// Says what the window is for, also when no page gets opened.
+pub fn View.choose(mut v: View, service: nightrust.config.Service, built_in: bool) needs { std.Unsafe } {
+    v.service = service
+    v.built_in = built_in
+    note(v.shared, 0, if service == .YouTubeMusic { 1 } else { 0 })
+    note(v.shared, 1, if built_in { 1 } else { 0 })
+}
+
+pub fn View.signing_in(v: View) -> bool needs { std.Unsafe } { seen(v.shared, 2) == 1 }
+fn View.set_signing(v: View, on: bool) needs { std.Unsafe } { note(v.shared, 2, if on { 1 } else { 0 }) }
+
+// Whether there is a page, or one on its way.
+pub fn View.is_open(v: View) -> bool { v.opening || v.web != 0 }
+
+// Starts loading the player unless it is already there. Ends in `Ready` or `Failed`, which may be the answer already.
+pub fn View.open(mut v: View, service: nightrust.config.Service, built_in: bool, block: bool) -> Option<Notice> needs { Engine, nightrust.handler.Back, nightrust.winrt.Rt, nightrust.gpu.Gpu, std.Unsafe } {
+    if v.is_open() { return .None }
+    v.opening = true
+    v.choose(service, built_in)
+    v.set_signing(false)
+    v.block = block
+    v.turn = (v.turn + 1) & 0xFFFF_FFFF
+    v.tries = 40
+    v.start()
+}
+
+fn View.start(mut v: View) -> Option<Notice> needs { Engine, nightrust.handler.Back, nightrust.winrt.Rt, nightrust.gpu.Gpu, std.Unsafe } {
+    let module = Engine.library(nightrust.web.wide(v.places.loader))
+    if module == 0 { return v.failed(-2147024770) }
+    let f = Engine.proc(module, c"CreateCoreWebView2EnvironmentWithOptions")
+    if f == 0 { return v.failed(-2147024769) }
+    let done = v.listener(e_engine(), "4e8a3389-c9d8-4bd2-b6b5-124fee6cc14d")
+    let r = Engine.start(f, 0, nightrust.web.wide(v.places.data), options(flags(v.service, v.built_in), !v.built_in), done)
+    if r < 0 { v.failed(r) } else { .None }
+}
+
+fn View.failed(mut v: View, code: i32) -> Option<Notice> needs { Engine, nightrust.gpu.Gpu, std.Unsafe } {
+    v.drop_page()
+    // After a change of service the engine before this one needs a moment to go. This is what Windows answers while
+    // an engine with other options still holds the profile.
+    if code == -2147019873 && v.tries > 0 {
+        v.tries -= 1
+        let _ = Engine.timer(v.window, t_start(), 300, 0)
+        return .None
+    }
+    v.opening = false
+    .Some(.Failed { why: "error ${hex(code)}" })
+}
+
+fn hex(code: i32) -> str {
+    let n: u64 = if code < 0 { (code.to_i64() + 0x1_0000_0000).to_u64() } else { code.to_u64() }
+    let out = "0x"
+    for i in 0u64..8 {
+        let d = (n >> ((7 - i) * 4)) & 15
+        out.push("0123456789ABCDEF"[d..d + 1])
+    }
+    out
+}
+
+// Goes on with an event posted to the window.
+pub fn View.handle(mut v: View, a: u64, b: i64) -> Option<Notice> needs { Engine, nightrust.handler.Back, nightrust.winrt.Rt, nightrust.gpu.Gpu, std.Unsafe } {
+    let what = a & 0xFF
+    let o: u64 = if b > 0 { b.to_u64() } else { 0 }
+    let holds = what == 1 || what == 2 || what == 11 || what == 12 || what == 13
+    if a >> 8 != v.turn || !v.is_open() {
+        // From a page that is gone.
+        if holds { nightrust.gpu.release(o) }
+        if what == 6 { let _ = take_text(o) }
+        return .None
+    }
+    match what {
+        16 => v.failed(b.to_i32())
+        1 => {
+            nightrust.gpu.release(v.env)
+            v.env = o
+            note(v.shared, 3, o)
+            let done = v.listener(e_page(), "6c4819f3-c9b7-4260-8127-c9f5bde7f68c")
+            let r = nightrust.gpu.Gpu.two(nightrust.gpu.at(o, 3), o, v.window, done)
+            if r < 0 { v.failed(r) } else { .None }
+        }
+        2 => {
+            v.controller = o
+            try {
+                v.set_up()?
+                v.opening = false
+                .Some(.Ready)
+            } catch { nightrust.gpu.Broken { code } => v.failed(code) }
+        }
+        4 => .Some(.FullScreen { on: b != 0 })
+        5 => {
+            // 1: what draws the page, 0: the engine as a whole.
+            if b == 0 { return .Some(.Stopped) }
+            if b != 1 { return .None }
+            if v.built_in { return .Some(.Crashed) }
+            v.again()
+            .None
+        }
+        6 => {
+            let said = take_text(o)
+            if v.built_in { return .Some(.Message { text: said }) }
+            if said.contains("\"still\":true") { return .Some(.Still { on: true }) }
+            if said.contains("\"still\":false") { return .Some(.Still { on: false }) }
+            .None
+        }
+        9 => .Some(.SignedIn)
+        10 => {
+            v.go(page())
+            .None
+        }
+        11 => {
+            defer nightrust.gpu.release(o)
+            if o != 0 {
+                try { v.forget(o)? } catch { nightrust.gpu.Broken { .. } => {} }
+                v.load_page()
+            }
+            .None
+        }
+        12 => {
+            defer nightrust.gpu.release(o)
+            if o == 0 { return .None }
+            try { cookie(o, "sp_dc")? } catch { nightrust.gpu.Broken { .. } => .None }
+        }
+        13 => {
+            defer nightrust.gpu.release(o)
+            try { v.use_blocker(o)? } catch { nightrust.gpu.Broken { .. } => v.blocked(false, false) }
+        }
+        14 => v.blocked(b >= 0, false)
+        15 => v.blocked(b >= 0, true)
+        _ => .None
+    }
+}
+
+// Goes on with a timer of the window. Says whether it was one of ours, and what came of it.
+pub fn View.timer(mut v: View, id: u64) -> (bool, Option<Notice>) needs { Engine, nightrust.handler.Back, nightrust.winrt.Rt, nightrust.gpu.Gpu, std.Unsafe } {
+    if id < t_start() || id > t_reload() { return (false, .None) }
+    let _ = Engine.no_timer(v.window, id)
+    if !v.is_open() { return (true, .None) }
+    if id == t_start() { return (true, v.start()) }
+    if id == t_home() { v.go(v.service.home()) } else { v.again() }
+    (true, .None)
+}
+
+fn View.go(v: View, url: str) needs { Engine, nightrust.gpu.Gpu } {
+    if v.web != 0 { let _ = Engine.text(nightrust.gpu.at(v.web, 5), v.web, nightrust.web.wide(url)) }
+}
+
+fn View.again(v: View) needs { nightrust.gpu.Gpu } {
+    if v.web != 0 { let _ = nightrust.gpu.Gpu.call(nightrust.gpu.at(v.web, 31), v.web) }
+}
+
+fn flag(o: u64, n: u64, on: bool) needs { Engine, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    nightrust.gpu.ok(Engine.flag(nightrust.gpu.at(o, n), o, if on { 1 } else { 0 }))?
+}
+
+fn View.on(v: View, n: u64, what: u64, id: str) needs { Engine, nightrust.handler.Back, nightrust.gpu.Gpu, std.Unsafe } fails { nightrust.gpu.Broken } {
+    let token: i64 = 0
+    nightrust.gpu.ok(Engine.on(nightrust.gpu.at(v.web, n), v.web, v.listener(what, id), mut token))?
+}
+
+fn View.script(v: View, s: str) needs { Engine, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    nightrust.gpu.ok(Engine.text_object(nightrust.gpu.at(v.web, 27), v.web, nightrust.web.wide(s), 0))?
+}
+
+fn View.set_up(mut v: View) needs { Engine, nightrust.handler.Back, nightrust.winrt.Rt, nightrust.gpu.Gpu, std.Unsafe } fails { nightrust.gpu.Broken } {
+    v.web = nightrust.winrt.given(v.controller, 25)?
+    let settings = nightrust.winrt.given(v.web, 3)?
+    defer nightrust.gpu.release(settings)
+    flag(settings, 10, false)?
+    flag(settings, 12, false)?
+    // No white flash before the page has loaded.
+    let c = side(v.controller, "c979903e-d4ca-4228-92eb-47ee3fa96eab")
+    if c != 0 {
+        let _ = Engine.color(nightrust.gpu.at(c, 27), c, 0x030303FF)
+        nightrust.gpu.release(c)
+    }
+    v.on(44, e_window(), "d4c185fe-c81c-4989-97af-2d3fa7ab5651")?
+    v.on(52, e_full(), "e45d98b1-afef-45be-8baf-6c7728867f73")?
+    v.on(25, e_process(), "79e0aea4-990b-42d9-aa1d-0fcc2e5bc7f1")?
+    if v.service == .YouTubeMusic {
+        flag(settings, 14, false)?
+        v.set_up_page()?
+        v.load_page()
+        return
+    }
+    if v.built_in {
+        v.script(nightrust.pages.spotify())?
+        v.lighten()?
+        v.listen()?
+        v.load_page()
+        return
+    }
+    v.script(nightrust.pages.sound())?
+    v.on(34, e_message(), "57213f19-00e6-49fa-8e07-898ea01ecbd2")?
+    // The blocker has to be ready before the page, or the first ads get through.
+    v.reload = false
+    v.blocker()
+}
+
+// Spotify's hidden page gets an empty picture for each cover, as NightRust loads those itself and the page would keep
+// them all in memory. An empty one, because a refused one changes the address read from the page. Statistics, the
+// cookie banner and casting come back empty too, and while blocking its check for robots is refused, which runs in a
+// process of its own. Adverts are left alone, and so is its sign-in, which is seen.
+fn View.lighten(v: View) needs { Engine, nightrust.handler.Back, nightrust.gpu.Gpu, std.Unsafe } fails { nightrust.gpu.Broken } {
+    let filter = nightrust.gpu.at(v.web, 57)
+    for f in ["https://*.scdn.co/*", "https://*.spotifycdn.com/*"] {
+        nightrust.gpu.ok(Engine.text_number(filter, v.web, nightrust.web.wide(f), 3))?
+    }
+    for f in ["https://www.googletagmanager.com/*", "https://www.google-analytics.com/*", "https://cdn.cookielaw.org/*",
+        "https://www.gstatic.com/cv/js/sender/*", "https://www.gstatic.com/cast/*", "https://www.gstatic.com/eureka/*"] {
+        nightrust.gpu.ok(Engine.text_number(filter, v.web, nightrust.web.wide(f), 6))?
+    }
+    if v.block {
+        for f in ["https://www.google.com/recaptcha/*", "https://www.recaptcha.net/recaptcha/*"] {
+            nightrust.gpu.ok(Engine.text_number(filter, v.web, nightrust.web.wide(f), 6))?
+        }
+    }
+    v.on(55, e_ask_spotify(), "ab00b74c-15f1-4646-80e8-e76341d25d71")?
+}
+
+// Serves our page, listens to it, keeps ads out and notices when signing in is done.
+fn View.set_up_page(v: View) needs { Engine, nightrust.handler.Back, nightrust.gpu.Gpu, std.Unsafe } fails { nightrust.gpu.Broken } {
+    // This kind of filter also covers the player's own frame.
+    let filters = nightrust.gpu.ask(v.web, "db75dfc7-a857-4632-a398-6969dde26c0a")?
+    defer nightrust.gpu.release(filters)
+    let all: Vec<str> = ["${page()}*"]
+    if v.block {
+        for f in ["*://*.doubleclick.net/*", "*://*.googlesyndication.com/*", "*://*.googleadservices.com/*",
+            "*://*.google.com/pagead/*", "*://www.youtube.com/pagead/*", "*://www.youtube.com/api/stats/ads*"] { all.push(f.clone()) }
+    }
+    for f in all { nightrust.gpu.ok(Engine.text_numbers(nightrust.gpu.at(filters, 123), filters, nightrust.web.wide(f), 0, -1))? }
+    v.on(55, e_ask_page(), "ab00b74c-15f1-4646-80e8-e76341d25d71")?
+    if v.block { v.script(nightrust.pages.no_ads())? }
+    v.listen()?
+}
+
+// Passes on what the hidden page says, and notices when signing in is done.
+fn View.listen(v: View) needs { Engine, nightrust.handler.Back, nightrust.gpu.Gpu, std.Unsafe } fails { nightrust.gpu.Broken } {
+    v.on(34, e_message(), "57213f19-00e6-49fa-8e07-898ea01ecbd2")?
+    v.on(7, e_starting(), "9adbe429-f36d-432b-9ddc-f8881fbd76e3")?
+}
+
+// (Re)loads the hidden page. The site's service worker would answer in its place, so it is bypassed.
+pub fn View.load_page(mut v: View) needs { Engine, nightrust.handler.Back, nightrust.gpu.Gpu, std.Unsafe } {
+    v.set_signing(false)
+    v.played = false
+    v.apply_visible()
+    if v.service == .Spotify {
+        v.go(v.service.home())
+        return
+    }
+    if v.web == 0 { return }
+    let f = nightrust.gpu.at(v.web, 36)
+    if Engine.texts_object(f, v.web, nightrust.web.wide("Network.enable"), nightrust.web.wide("{}"), 0) < 0 { return }
+    let done = v.listener(e_bypassed(), "5c4889f0-5ef6-4c5a-952c-d8f1b92d0574")
+    let _ = Engine.texts_object(f, v.web, nightrust.web.wide("Network.setBypassServiceWorker"), nightrust.web.wide("{\"bypass\":true}"), done)
+}
+
+// Sends the hidden page a message, written as JSON.
+pub fn View.send(v: View, json: str) needs { Engine, nightrust.gpu.Gpu } {
+    if v.web != 0 { let _ = Engine.text(nightrust.gpu.at(v.web, 32), v.web, nightrust.web.wide(json)) }
+}
+
+// Opens the service's sign-in, which ends in `SignedIn`.
+pub fn View.sign_in(v: View) needs { Engine, nightrust.gpu.Gpu, std.Unsafe } {
+    let ok = v.web != 0 && Engine.text(nightrust.gpu.at(v.web, 5), v.web, nightrust.web.wide(sign_in_page(v.service))) >= 0
+    v.set_signing(ok)
+}
+
+// Asks for the cookies of an address, or all of them.
+fn View.cookies(v: View, url: str, what: u64) needs { Engine, nightrust.handler.Back, nightrust.gpu.Gpu, std.Unsafe } {
+    let jar = v.jar()
+    if jar == 0 { return }
+    let done = v.listener(what, "5a4f5069-5c15-47c3-8646-f4de1c116670")
+    let _ = Engine.text_object(nightrust.gpu.at(jar, 5), jar, nightrust.web.wide(url), done)
+    nightrust.gpu.release(jar)
+}
+
+fn View.jar(v: View) -> u64 needs { nightrust.gpu.Gpu } {
+    if v.web == 0 { return 0 }
+    let w = side(v.web, "9e8f0cf8-e670-4b5e-b2bc-73e061e3184c")
+    if w == 0 { return 0 }
+    defer nightrust.gpu.release(w)
+    let jar: u64 = 0
+    let _ = nightrust.gpu.Gpu.give(nightrust.gpu.at(w, 66), w, mut jar)
+    jar
+}
+
+// Forgets this service's account and starts the page again. The other service's sign-in stays.
+pub fn View.sign_out(v: View) needs { Engine, nightrust.handler.Back, nightrust.gpu.Gpu, std.Unsafe } { v.cookies("", e_forget()) }
+
+// Reads Spotify's sign-in cookie. Ends in `Session` if there is one.
+pub fn View.session(v: View) needs { Engine, nightrust.handler.Back, nightrust.gpu.Gpu, std.Unsafe } { v.cookies("https://open.spotify.com", e_session()) }
+
+fn nth(list: u64, i: u32) -> u64 needs { nightrust.winrt.Rt, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let o: u64 = 0
+    nightrust.gpu.ok(nightrust.winrt.Rt.nth(nightrust.gpu.at(list, 4), list, i, mut o))?
+    o
+}
+
+fn View.forget(v: View, list: u64) needs { Engine, nightrust.winrt.Rt, nightrust.gpu.Gpu, std.Unsafe } fails { nightrust.gpu.Broken } {
+    let jar = v.jar()
+    if jar == 0 { return }
+    defer nightrust.gpu.release(jar)
+    for i in 0..nightrust.winrt.whole(list, 3)? {
+        let c = nth(list, i)?
+        defer nightrust.gpu.release(c)
+        if belongs(v.service, text(c, 6)?) { nightrust.gpu.ok(nightrust.gpu.Gpu.object_ok(nightrust.gpu.at(jar, 7), jar, c))? }
+    }
+}
+
+// Whether a cookie of this domain is part of the service's account.
+fn belongs(s: nightrust.config.Service, domain: str) -> bool {
+    let d = domain.clone()
+    while d.starts_with(".") { d = d[1..].clone() }
+    let sites: Vec<str> = if s == .Spotify { ["spotify.com"] } else { ["youtube.com", "google.com"] }
+    for x in sites { if d == x || d.ends_with(".$x") { return true } }
+    false
+}
+
+fn cookie(list: u64, name: str) -> Option<Notice> needs { Engine, nightrust.winrt.Rt, nightrust.gpu.Gpu, std.Unsafe } fails { nightrust.gpu.Broken } {
+    for i in 0..nightrust.winrt.whole(list, 3)? {
+        let c = nth(list, i)?
+        defer nightrust.gpu.release(c)
+        if text(c, 3)? == name { return .Some(.Session { cookie: text(c, 4)? }) }
+    }
+    .None
+}
+
+fn View.profile(v: View) -> u64 needs { nightrust.gpu.Gpu } {
+    let w = side(v.web, "f75f09a8-667e-4983-88d6-c8773f315e84")
+    if w == 0 { return 0 }
+    defer nightrust.gpu.release(w)
+    let p: u64 = 0
+    let _ = nightrust.gpu.Gpu.give(nightrust.gpu.at(w, 105), w, mut p)
+    if p == 0 { return 0 }
+    defer nightrust.gpu.release(p)
+    side(p, "7b4c7906-a1aa-4cb4-b723-db09f813d541")
+}
+
+// Turns uBlock Origin Lite on or off, adding it to the player's profile the first time. Ends in `blocked`.
+fn View.blocker(mut v: View) needs { Engine, nightrust.handler.Back, nightrust.gpu.Gpu, std.Unsafe } {
+    let p = v.profile()
+    let r: i32 = -1
+    if p != 0 {
+        r = nightrust.gpu.Gpu.object_ok(nightrust.gpu.at(p, 23), p, v.listener(e_list(), "fce16a1c-f107-4601-8b75-fc4940ae25d0"))
+        nightrust.gpu.release(p)
+    }
+    // Goes on by a message in every case, as the caller is not done yet.
+    if r < 0 { let _ = nightrust.handler.Back.post(v.window, seen(v.shared, 5).to_u32(), (v.turn << 8) | e_enabled(), -1) }
+}
+
+fn View.use_blocker(mut v: View, list: u64) -> Option<Notice> needs { Engine, nightrust.handler.Back, nightrust.winrt.Rt, nightrust.gpu.Gpu, std.Unsafe } fails { nightrust.gpu.Broken } {
+    if list == 0 { return v.blocked(false, false) }
+    for i in 0..nightrust.winrt.whole(list, 3)? {
+        let e = nth(list, i)?
+        defer nightrust.gpu.release(e)
+        if text(e, 4)?.starts_with("uBlock Origin") {
+            let done = v.listener(e_enabled(), "30c186ce-7fad-421f-a3bc-a8eaf071ddb8")
+            nightrust.gpu.ok(nightrust.gpu.Gpu.two(nightrust.gpu.at(e, 7), e, if v.block { 1 } else { 0 }, done))?
+            return .None
+        }
+    }
+    if !v.block { return v.blocked(true, false) }
+    let p = v.profile()
+    if p == 0 { return v.blocked(false, false) }
+    defer nightrust.gpu.release(p)
+    let done = v.listener(e_added(), "df1aab27-82b9-4ab6-aae8-017a49398c14")
+    nightrust.gpu.ok(Engine.text_object(nightrust.gpu.at(p, 22), p, nightrust.web.wide(v.places.adblock), done))?
+    .None
+}
+
+// The blocker is set, or cannot be. One just added still has to set up its rules.
+fn View.blocked(mut v: View, ok: bool, added: bool) -> Option<Notice> needs { Engine, nightrust.gpu.Gpu } {
+    let missing = v.block && !ok
+    if v.reload {
+        if !missing { let _ = Engine.timer(v.window, t_reload(), 3000, 0) }
+    } else if added && ok {
+        let _ = Engine.timer(v.window, t_home(), 3000, 0)
+    } else {
+        v.go(v.service.home())
+    }
+    if missing { .Some(.NoBlocker) } else { .None }
+}
+
+// Switches the blocker and reloads the page, which is when it takes effect.
+pub fn View.block_ads(mut v: View, on: bool) needs { Engine, nightrust.handler.Back, nightrust.gpu.Gpu, std.Unsafe } {
+    v.block = on
+    if v.web == 0 { return }
+    v.reload = true
+    v.blocker()
+}
+
+/// The browser itself, for a window that is being resized and cannot wait for us. 0 before it is there.
+pub fn View.browser(v: View) -> u64 { v.controller }
+
+pub fn View.fit(v: View, r: Area) needs { Engine, nightrust.gpu.Gpu, std.Unsafe } {
+    if v.controller == 0 { return }
+    // In a narrow window Spotify leaves out what we read, so its page is made smaller instead.
+    let hidden = v.built_in && v.service == .Spotify && !v.signing_in()
+    let zoom = if hidden { std.f64.clamp((r.right - r.left).to_f64() / 1300.0, 0.3, 1.0) } else { 1.0 }
+    let _ = Engine.real(nightrust.gpu.at(v.controller, 8), v.controller, zoom)
+    let _ = Engine.area(nightrust.gpu.at(v.controller, 6), v.controller, r)
+}
+
+// While hidden nothing is drawn and the engine gives memory back; the music keeps playing.
+pub fn View.set_visible(mut v: View, on: bool) needs { Engine, nightrust.gpu.Gpu } {
+    v.shown = on
+    v.apply_visible()
+}
+
+// The first song plays: from here on the YouTube Music page can do without being visible.
+pub fn View.heard(mut v: View) needs { Engine, nightrust.gpu.Gpu } {
+    if v.played { return }
+    v.played = true
+    v.apply_visible()
+}
+
+fn View.apply_visible(v: View) needs { Engine, nightrust.gpu.Gpu } {
+    if v.controller == 0 || v.web == 0 { return }
+    // The engine loads no sound in a page that was hidden all along. Until the first song plays the page counts as
+    // visible, though the library covers it.
+    // Spotify's songs are read from its page, which only fills in its lists while it is visible.
+    let on = v.shown || (v.built_in && (v.service == .Spotify || !v.played))
+    let _ = Engine.flag(nightrust.gpu.at(v.controller, 4), v.controller, if on { 1 } else { 0 })
+    let w = side(v.web, "6921f954-79b0-437f-a997-c85811897c68")
+    if w == 0 { return }
+    // Spotify's page can stop feeding the sound when its memory is taken away.
+    let _ = Engine.flag(nightrust.gpu.at(w, 120), w, if on || v.service == .Spotify { 0 } else { 1 })
+    nightrust.gpu.release(w)
+}
+
+pub fn View.moved(v: View) needs { nightrust.gpu.Gpu } {
+    if v.controller != 0 { let _ = nightrust.gpu.Gpu.call(nightrust.gpu.at(v.controller, 23), v.controller) }
+}
+
+pub fn View.focus(v: View) needs { Engine, nightrust.gpu.Gpu } {
+    if v.controller != 0 { let _ = Engine.flag(nightrust.gpu.at(v.controller, 12), v.controller, 0) }
+}
+
+// The address of the page.
+pub fn View.source(v: View) -> str needs { Engine, nightrust.gpu.Gpu, std.Unsafe } {
+    if v.web == 0 { return "" }
+    try { text(v.web, 4)? } catch { nightrust.gpu.Broken { .. } => "" }
+}
+
+fn View.drop_page(mut v: View) needs { nightrust.gpu.Gpu, std.Unsafe } {
+    let (c, w, e) = (v.controller, v.web, v.env)
+    v.controller = 0
+    v.web = 0
+    v.env = 0
+    note(v.shared, 3, 0)
+    if c != 0 { let _ = nightrust.gpu.Gpu.call(nightrust.gpu.at(c, 24), c) }
+    nightrust.gpu.release(w)
+    nightrust.gpu.release(c)
+    nightrust.gpu.release(e)
+}
+
+pub fn View.close(mut v: View) needs { Engine, nightrust.gpu.Gpu, std.Unsafe } {
+    v.set_signing(false)
+    v.opening = false
+    for t in [t_start(), t_home(), t_reload()] { let _ = Engine.no_timer(v.window, t) }
+    v.drop_page()
+}
+
+// The part of a text before the first of these characters.
+fn before(s: str, stops: str) -> str {
+    let (all, ends) = (std.bytes.of_str(s), std.bytes.of_str(stops))
+    for i in 0..all.len() {
+        for x in ends { if x == all[i] { return s[..i].clone() } }
+    }
+    s.clone()
+}
+
+// Host of an http(s) address, or None for anything else.
+fn host(url: str) -> Option<str> {
+    let rest = if url.starts_with("https://") { url[8..].clone() } else if url.starts_with("http://") { url[7..].clone() } else { return .None }
+    let name = before(rest, "/?#\\")
+    // What comes before the last @ is a user's name.
+    while name.contains("@") { name = name[before(name, "@").len() + 1..].clone() }
+    name = std.text.ascii_lower_str(before(name, ":"))
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+fn is_spotify(url: str) -> bool { host(url) is .Some(h) && h == "open.spotify.com" }
+
+// Links that want a new window: sign-in and music pages stay here, others open in the normal browser.
+fn stays_inside(url: str) -> bool {
+    let .Some(h) = host(url) else { return false }
+    for x in ["music.youtube.com", "accounts.google.com", "accounts.youtube.com", "open.spotify.com", "accounts.spotify.com", "challenge.spotify.com"] {
+        if h == x { return true }
+    }
+    false
+}
+
+// Whether an address is YouTube's own site, where Google's sign-in ends.
+fn leads_home(url: str) -> bool {
+    let .Some(h) = host(url) else { return false }
+    if h == "music.youtube.com" { return !url.starts_with(page()) }
+    if h != "www.youtube.com" { return false }
+    let rest = url[if url.starts_with("https://") { 8 } else { 7 }..].clone()
+    let name = before(rest, "/")
+    name.len() == rest.len() || rest.len() == name.len() + 1 || rest[name.len() + 1..].starts_with("?")
+}

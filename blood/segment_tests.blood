@@ -1,0 +1,19 @@
+namespace nightrust.segment
+
+fn pieces(s: str) -> Vec<str> needs { Icu } {
+    let at = cuts(s)
+    let out: Vec<str> = []
+    for i in 1..at.len() { out.push(s[at[i - 1]..at[i]].clone()) }
+    out
+}
+
+test "words without spaces are found" {
+    provide { std.Unsafe, Icu } {
+        assert std.text.join(pieces("我爱你中国"), "|") == "我爱你|中国"
+        assert std.text.join(pieces("ฉันรักเธอ"), "|") == "ฉัน|รัก|เธอ"
+        assert std.text.join(pieces("月亮代表我的心"), "|") == "月亮|代表|我的|心"
+        assert std.text.join(pieces("君の名は東京の夜に"), "|") == "君|の|名|は|東京|の|夜|に"
+        assert std.text.join(pieces("a 😀b"), "|") == "a| |😀|b"
+        assert cuts("").len() >= 1
+    }
+}

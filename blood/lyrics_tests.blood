@@ -1,0 +1,90 @@
+namespace nightrust.lyrics
+
+fn texts(l: Line) -> str {
+    let all: Vec<str> = []
+    for w in l.words { all.push(w.text.clone()) }
+    std.text.join(all, "|")
+}
+
+fn starts(words: [Word]) -> Vec<f32> {
+    let all: Vec<f32> = []
+    for w in words { all.push(w.start) }
+    all
+}
+
+fn donor_file() -> str {
+    "lines:\n- text: Losin' sleep\n  start_ms: 1000\n  end_ms: 4000\n  words:\n  - text: 'Losin'' '\n    start_ms: 1000\n  - text: sleep\n    start_ms: 3000\n- text: Countin' stars\n  start_ms: 6000\n  end_ms: 8000\n  words:\n  - text: 'Countin'' '\n    start_ms: 6000\n  - text: stars\n    start_ms: 7500\n"
+}
+
+test "borrows rhythm but keeps line starts" {
+    provide { std.Unsafe, nightrust.segment.Icu } {
+        let .Some(video) = from_lrc("[00:20.00]Losing sleep\n[00:25.00]only here\n[00:30.00]Counting stars") else { assert false }
+        let .Some(donor) = from_lyricsfile(donor_file()) else { assert false }
+        let s = video.borrow_words(donor)
+        assert s.word_sync
+        assert s.words[0].text == "Losing"
+        assert s.words[0].start == 20.0 && s.words[1].start == 22.0
+        assert s.lines[2].start == 30.0 && s.lines[2].words[1].start == 31.5
+    }
+}
+
+test "netease words without credits and readings" {
+    provide { std.Unsafe, nightrust.segment.Icu } {
+        let y = "{\"t\":0,\"c\":[{\"tx\":\"作词: \"},{\"tx\":\"A\"}]}\n[0,1000](0,1000,0) 作曲 : A\n\n[1000,3000](1000,500,0)Lately(1500,0,0), (1500,900,0)(I've (2400,600,0)been)\n[5000,2000](5000,500,0)苦(5500,50,0)（(5550,50,0)に(5600,50,0)が(5650,50,0)）(5700,500,0)い(6200,800,0)星"
+        let .Some(s) = from_yrc(y) else { assert false }
+        assert s.word_sync
+        assert s.lines.len() == 2
+        assert texts(s.lines[0]) == "Lately|I've|been"
+        assert starts(s.lines[0].words) == [1.0, 1.5, 2.4]
+        assert texts(s.lines[1]).replace("|", "") == "苦い星"
+        assert from_yrc("") == .None
+        assert from_yrc("[x](1,2)a\n[1,2]b") == .None
+    }
+}
+
+test "languages without spaces become words" {
+    provide { std.Unsafe, nightrust.segment.Icu } {
+        let .Some(s) = from_lrc("[00:01.00]月亮代表我的心\n[00:06.00]君の名は、夢の中で\n[00:12.00]ฉันรักเธอมาก\n[00:18.00]ខ្ញុំស្រលាញ់អ្នក\n[00:24.00]사랑해 너를") else { assert false }
+        for i in 0..4 {
+            let l = s.lines[i].clone()
+            assert l.words.len() > 1 && !l.rtl
+            assert !l.words[0].glued
+            for k in 1..l.words.len() {
+                assert l.words[k].glued
+                assert l.words[k - 1].start < l.words[k].start
+            }
+        }
+        for w in s.lines[4].words { assert !w.glued }
+        assert texts(s.lines[0]).replace("|", "") == "月亮代表我的心"
+        for p in s.phrases { assert width(texts(p).replace("|", "")) <= 18 }
+    }
+}
+
+test "timings survive without spaces" {
+    provide { std.Unsafe, nightrust.segment.Icu } {
+        let .Some(s) = from_lyricsfile("lines:\n- text: 夜空星\n  start_ms: 1000\n  end_ms: 4000\n  words:\n  - text: 夜\n    start_ms: 1000\n  - text: 空\n    start_ms: 2000\n  - text: 星\n    start_ms: 3000\n") else { assert false }
+        assert starts(s.words) == [1.0, 2.0, 3.0]
+        assert s.words[2].glued && !s.words[0].glued
+    }
+}
+
+test "right to left lines are ordered" {
+    provide { std.Unsafe, nightrust.segment.Icu } {
+        let .Some(s) = from_lrc("[00:01.00]أنا أحبك يا baby come هنا\n[00:05.00]I say שלום לך my friend\n[00:09.00]מה שלומך?") else { assert false }
+        assert s.lines[0].rtl && !s.lines[1].rtl && s.lines[2].rtl
+        assert visual_order(s.lines[0].words, true) == [5, 3, 4, 2, 1, 0]
+        assert visual_order(s.lines[1].words, false) == [0, 1, 3, 2, 4, 5]
+        assert s.lines[2].words[1].text == "\u{200F}שלומך?\u{200F}"
+        for p in s.phrases { assert p.start >= 5.0 || p.rtl }
+    }
+}
+
+test "titles" {
+    assert clean_title("Song (Official Video) [HD]") == "Song"
+    assert clean_title("Song (From “Top Gun: Maverick”)") == "Song"
+    assert clean_title("Song (Part 2)") == "Song (Part 2)"
+    assert clean_title("Song - Remastered 2011") == "Song"
+    let t = normalize(Track { title: "A - B (Lyrics)", artist: "chan" })
+    assert t.artist == "A"
+    assert t.title == "B"
+}

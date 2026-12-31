@@ -1,0 +1,148 @@
+// Movement for the interface: every control asks for the value it wants and gets one on its way there.
+// Small things spring, large things glide, colours only fade. With `on` unset everything is there at once.
+namespace nightrust.motion
+
+@derive(Copy, Eq)
+pub enum Feel {
+    // Colours and highlights, 0..1.
+    Fade
+    // Parts that open and close, 0..1.
+    Open
+    // Buttons and knobs, 0..1, a little past the mark and back.
+    Snappy
+    // Distances in pixels, without overshoot.
+    Glide
+    // The front and back edge of a drop that travels, in pixels: it stretches, then gathers itself.
+    Lead
+    Trail
+}
+
+@derive(Copy)
+struct Value {
+    x: f32
+    v: f32
+    from: f32
+    to: f32
+    t: f32
+    seen: u64
+}
+
+@derive(Copy)
+struct Timer {
+    age: f32
+    seen: u64
+}
+
+@derive(Copy)
+struct Spring {
+    stiffness: f32
+    damping: f32
+    near: f32
+    slow: f32
+}
+
+pub struct Motion {
+    pub on: bool = false
+    // Something is still moving, so another frame is wanted soon.
+    pub busy: bool = false
+    dt: f32 = 0.0
+    // Seconds of movement so far, for what never rests.
+    clock: f32 = 0.0
+    frame: u64 = 0
+    values: Map<u64, Value> = Map.new()
+    timers: Map<u64, Timer> = Map.new()
+}
+
+// How long `age` counts before it rests.
+pub fn longest_age() -> f32 { 0.7 }
+
+pub fn ease_out(t: f32) -> f32 {
+    let left = 1.0 - std.f32.clamp(t, 0.0, 1.0)
+    1.0 - left * left * left
+}
+
+// Starts a frame, `dt` seconds after the one before.
+pub fn Motion.begin(mut m: Motion, dt: f32) {
+    // After a rest the time since the last frame says nothing about the movement starting now.
+    let most: f32 = if m.busy { 0.1 } else { 1.0 / 60.0 }
+    m.step(std.f32.min(dt, most))
+}
+
+pub fn Motion.step(mut m: Motion, dt: f32) {
+    m.dt = dt
+    m.busy = false
+    m.clock = std.f32.rem_euclid(m.clock + dt, 3600.0)
+    let last = m.frame
+    m.values.retain({ k, v => v.seen == last })
+    m.timers.retain({ k, t => t.seen == last })
+    m.frame += 1
+}
+
+// The value for `key` on its way to `to`. One not drawn in the previous frame starts there.
+pub fn Motion.to(mut m: Motion, key: u64, to: f32, feel: Feel) -> f32 {
+    if !m.on { return to }
+    let v = m.values.get(key) ?? Value { x: to, v: 0.0, from: to, to: to, t: 1.0, seen: m.frame }
+    v.seen = m.frame
+    if v.to != to {
+        v.from = v.x
+        v.to = to
+        v.t = 0.0
+    }
+    if v.x != to || v.v != 0.0 {
+        if feel == .Fade || feel == .Open {
+            let time: f32 = if feel == .Fade { 0.15 } else { 0.3 }
+            v.t = std.f32.min(v.t + m.dt / time, 1.0)
+            v.x = if v.t >= 1.0 { to } else { v.from + (to - v.from) * ease_out(v.t) }
+            if v.x != to { m.busy = true }
+        } else {
+            let s = spring(feel)
+            let steps = std.f32.max(std.f32.ceil(m.dt * 240.0), 1.0)
+            let h = m.dt / steps
+            for i in 0..steps.to_u64() {
+                v.v += ((to - v.x) * s.stiffness - v.v * s.damping) * h
+                v.x += v.v * h
+            }
+            if std.f32.abs(v.x - to) < s.near && std.f32.abs(v.v) < s.slow {
+                v.x = to
+                v.v = 0.0
+            } else {
+                m.busy = true
+            }
+        }
+    }
+    m.values.put(key, v)
+    v.x
+}
+
+fn spring(feel: Feel) -> Spring {
+    match feel {
+        .Snappy => Spring { stiffness: 320.0, damping: 20.0, near: 0.001, slow: 0.01 }
+        .Lead => Spring { stiffness: 520.0, damping: 34.0, near: 0.1, slow: 2.0 }
+        .Trail => Spring { stiffness: 230.0, damping: 25.0, near: 0.1, slow: 2.0 }
+        .Glide | .Fade | .Open => Spring { stiffness: 420.0, damping: 36.0, near: 0.1, slow: 2.0 }
+    }
+}
+
+// The time for something that keeps moving while it is drawn.
+pub fn Motion.flow(mut m: Motion) -> f32 {
+    if m.on { m.busy = true }
+    m.clock
+}
+
+// Where a value is now, before asking for another place.
+pub fn Motion.at(m: Motion, key: u64) -> Option<f32> {
+    if !m.on { return .None }
+    let .Some(v) = m.values.get_view(key) else { return .None }
+    .Some(v.x)
+}
+
+// Seconds since `key` was first drawn, for things that come in.
+pub fn Motion.age(mut m: Motion, key: u64) -> f32 {
+    if !m.on { return longest_age() }
+    let t = m.timers.get(key) ?? Timer { age: 0.0 - m.dt, seen: 0 }
+    t.age = std.f32.min(t.age + m.dt, longest_age())
+    t.seen = m.frame
+    if t.age < longest_age() { m.busy = true }
+    m.timers.put(key, t)
+    t.age
+}

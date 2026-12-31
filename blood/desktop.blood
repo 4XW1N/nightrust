@@ -1,0 +1,257 @@
+// The displays, what is in front of us on them, and the small things Windows keeps for us: the icon, the start
+// with Windows, and the place of the window.
+namespace nightrust.desktop
+
+pub extern service Screens {
+    fn each(dc: u64, clip: u64, f: u64, out: i64) -> i32 = "EnumDisplayMonitors"
+    fn of_window(w: u64, how: u32) -> u64 = "MonitorFromWindow"
+    fn of_rect(r: nightrust.window.Rect, how: u32) -> u64 = "MonitorFromRect"
+    // The point as one number: x, then y above it.
+    fn of_point(p: u64, how: u32) -> u64 = "MonitorFromPoint"
+    fn info(m: u64, @ptr mut into: [u32]) -> i32 = "GetMonitorInfoW"
+    fn dpi(m: u64, kind: i32, mut x: u32, mut y: u32) -> i32 = "GetDpiForMonitor"
+    fn settings(@ptr name: [u32], which: u32, @ptr mut into: [u32]) -> i32 = "EnumDisplaySettingsW"
+    fn class_name(w: u64, @ptr mut into: [u16], n: i32) -> i32 = "GetClassNameW"
+    fn free(p: u64) -> u64 = "GlobalFree"
+    fn icon(module: u64, w: i32, h: i32, planes: u8, bits: u8, @ptr mask: [u8], @ptr px: [u8]) -> u64 = "CreateIcon"
+    fn drop_icon(i: u64) -> i32 = "DestroyIcon"
+    fn read_key(root: u64, @ptr path: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut data: [u16], mut size: u32) -> i32 = "RegGetValueW"
+    fn write_key(root: u64, @ptr path: [u16], @ptr name: [u16], kind: u32, @ptr data: [u16], size: u32) -> i32 = "RegSetKeyValueW"
+    fn delete_key(root: u64, @ptr path: [u16], @ptr name: [u16]) -> i32 = "RegDeleteKeyValueW"
+    fn exe(module: u64, @ptr mut into: [u16], n: u32) -> u32 = "GetModuleFileNameW"
+}
+
+fn blank(n: u64) -> Vec<u32> {
+    let v: Vec<u32> = []
+    for _ in 0..n { v.push(0) }
+    v
+}
+
+pub fn blank_wide(n: u64) -> Vec<u16> {
+    let v: Vec<u16> = []
+    for _ in 0..n { v.push(0) }
+    v
+}
+
+/// The text in the first `n` units.
+pub fn text(w: [u16], n: u64) -> str {
+    let units: Vec<u32> = []
+    for i in 0..n { units.push(w[i].to_u32()) }
+    nightrust.winrt.from_wide(units)
+}
+
+// MONITORINFOEXW: its size, the display, the part without the taskbar, flags and the name.
+fn info(m: u64) -> Option<Vec<u32>> needs { Screens } {
+    let v = blank(26)
+    v[0] = 104
+    if m == 0 || Screens.info(m, mut v) == 0 { return .None }
+    .Some(v)
+}
+
+fn rect(v: [u32], n: u64) -> nightrust.window.Rect {
+    nightrust.window.Rect { left: v[n].to_i32(), top: v[n + 1].to_i32(), right: v[n + 2].to_i32(), bottom: v[n + 3].to_i32() }
+}
+
+/// The whole display a window is on, or nearest to.
+pub fn display_of(w: u64) -> Option<nightrust.window.Rect> needs { Screens } {
+    if info(Screens.of_window(w, 2)) is .Some(v) { return .Some(rect(v, 1)) }
+    .None
+}
+
+pub fn same_display(a: u64, b: u64) -> bool needs { Screens } { Screens.of_window(a, 2) == Screens.of_window(b, 2) }
+
+// Adds a display to the count and list behind `out`, which has room for 63.
+@c_fn("nightrust_display")
+pub fn on_display(m: u64, dc: u64, r: u64, out: i64) -> i32 {
+    provide { std.Unsafe } {
+        let list = std.ffi.MutPtr.from_raw<u64>(out.to_u64())
+        let n = list.read_at(0)
+        if n < 63 {
+            let from = std.ffi.Ptr.from_raw<u64>(r)
+            list.write_at(2 + n * 2, from.read_at(0))
+            list.write_at(3 + n * 2, from.read_at(1))
+            list.write_at(0, n + 1)
+        }
+    }
+    1
+}
+
+/// Primary first, then left to right.
+pub fn monitors() -> Vec<nightrust.window.Rect> needs { Screens, std.Unsafe, nightrust.handler.Back } {
+    let found: Vec<nightrust.window.Rect> = []
+    let list = nightrust.handler.Back.alloc(0x40, 1024)
+    if list == 0 { return found }
+    let _ = Screens.each(0, 0, nightrust.handler.Back.callback(11), list.to_i64())
+    let n = std.ffi.Ptr.from_raw<u64>(list).read_at(0)
+    for i in 0..n { found.push(std.ffi.Ptr.from_raw<nightrust.window.Rect>(list + 16).read_at(i)) }
+    let _ = Screens.free(list)
+    in_order(found)
+}
+
+pub fn in_order(found: [nightrust.window.Rect]) -> Vec<nightrust.window.Rect> {
+    let out: Vec<nightrust.window.Rect> = []
+    for r in found {
+        let at = out.len()
+        while at > 0 && before(r, out[at - 1]) { at -= 1 }
+        out.insert(at, r) ?? ()
+    }
+    out
+}
+
+fn before(a: nightrust.window.Rect, b: nightrust.window.Rect) -> bool {
+    let (first, second) = (a.left == 0 && a.top == 0, b.left == 0 && b.top == 0)
+    if first != second { return first }
+    a.left < b.left || (a.left == b.left && a.top < b.top)
+}
+
+/// The chosen display, or the first when it is gone.
+pub fn chosen(display: u32) -> Option<nightrust.window.Rect> needs { Screens, std.Unsafe, nightrust.handler.Back } {
+    let all = monitors()
+    if all.is_empty() { return .None }
+    let n = display.to_u64()
+    .Some(if n < all.len() { all[n] } else { all[0] })
+}
+
+/// How many refreshes each picture of the overlay stays up. A full-screen window redrawn 240 times a second keeps
+/// slower graphics chips so busy that the mouse stutters.
+pub fn refreshes(hz: u32) -> u32 {
+    // 59.94 Hz and its multiples are reported rounded down.
+    let n = (hz + 1) / 60
+    if n < 1 { 1 } else if n > 4 { 4 } else { n }
+}
+
+pub fn refresh_rate(display: nightrust.window.Rect) -> u32 needs { Screens } {
+    if info(Screens.of_rect(display, 2)) is .Some(v) {
+        let name: Vec<u32> = []
+        for i in 10..26 { name.push(v[i]) }
+        // DEVMODEW: its size is at byte 68 and the rate at byte 184.
+        let mode = blank(55)
+        mode[17] = 220
+        if Screens.settings(name, 0xFFFF_FFFF, mut mode) != 0 { return mode[46] }
+    }
+    60
+}
+
+/// Whether a film, game or presentation fills the display in front of everything else.
+pub fn full_screen_in_front() -> bool needs { Screens, nightrust.window.Win } {
+    let w = nightrust.window.Win.front()
+    if w == 0 { return false }
+    let class = blank_wide(32)
+    let n = Screens.class_name(w, mut class, 32)
+    let name = text(class, n.to_u64())
+    // The desktop itself also fills the display.
+    if name == "Progman" || name == "WorkerW" { return false }
+    let r = nightrust.window.Rect {}
+    if nightrust.window.Win.outer(w, mut r) == 0 { return false }
+    if display_of(w) is .Some(m) {
+        // Maximised windows keep their title bar style; full-screen ones drop it.
+        let bare = nightrust.window.Win.long(w, -16) & 0xC0_0000 != 0xC0_0000
+        return bare && r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+    }
+    false
+}
+
+/// Where a new window goes: in the middle of the display with the mouse, and the scale there.
+pub fn fresh_place() -> (nightrust.window.Rect, f32) needs { Screens, nightrust.window.Win } {
+    let p = nightrust.window.Point {}
+    let _ = nightrust.window.Win.mouse(mut p)
+    let m = Screens.of_point((p.x.to_u64() & 0xffff_ffff) | ((p.y.to_u64() & 0xffff_ffff) << 32), 1)
+    let (dx, dy): (u32, u32) = (96, 96)
+    let _ = Screens.dpi(m, 0, mut dx, mut dy)
+    let k = dx.to_f32() / 96.0
+    let work = nightrust.window.Rect { left: 0, top: 0, right: 1280, bottom: 720 }
+    if info(m) is .Some(v) { work = rect(v, 5) }
+    (middle(work, k), k)
+}
+
+pub fn middle(work: nightrust.window.Rect, k: f32) -> nightrust.window.Rect {
+    let w = std.num.min((1440.0 * k).to_i32(), work.right - work.left)
+    let h = std.num.min((860.0 * k).to_i32(), work.bottom - work.top)
+    let (x, y) = ((work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2)
+    nightrust.window.Rect { left: x, top: y, right: x + w, bottom: y + h }
+}
+
+/// A blood red crescent. 0 when Windows refuses.
+pub fn make_icon() -> u64 needs { Screens } {
+    let px: Vec<u8> = []
+    for y in 0..32 {
+        for x in 0..32 {
+            let (fx, fy) = (x.to_f32() + 0.5, y.to_f32() + 0.5)
+            let disc = part(14.0 - far(fx - 15.5, fy - 16.5))
+            let bite = part(11.5 - far(fx - 21.0, fy - 11.5))
+            px.push(0x1E)
+            px.push(0x14)
+            px.push(0xD8)
+            px.push((disc * (1.0 - bite) * 255.0).to_u8())
+        }
+    }
+    let mask: Vec<u8> = []
+    for _ in 0..128 { mask.push(0) }
+    Screens.icon(0, 32, 32, 1, 32, mask, px)
+}
+
+fn part(v: f32) -> f32 { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+fn far(x: f32, y: f32) -> f32 { std.f32.sqrt(x * x + y * y) }
+
+const USER: u64 = 0xFFFF_FFFF_8000_0001
+
+fn run_key() -> Vec<u16> { nightrust.web.wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run") }
+
+/// Whether Windows starts the program of this name when the user signs in.
+pub fn autostart(name: str) -> bool needs { Screens } {
+    let data = blank_wide(1024)
+    let size: u32 = 2048
+    Screens.read_key(USER, run_key(), nightrust.web.wide(name), 2, 0, mut data, mut size) == 0
+}
+
+pub fn set_autostart(name: str, on: bool) needs { Screens } {
+    if !on {
+        let _ = Screens.delete_key(USER, run_key(), nightrust.web.wide(name))
+        return
+    }
+    let exe = starter()
+    if exe.is_empty() { return }
+    let line = nightrust.web.wide("\"$exe\" --background")
+    let _ = Screens.write_key(USER, run_key(), nightrust.web.wide(name), 1, line, (line.len() * 2).to_u32())
+}
+
+/// Where this program is, or "" when unknown.
+pub fn our_path() -> str needs { Screens } {
+    let into = blank_wide(4096)
+    let n = Screens.exe(0, mut into, 4096)
+    if n >= 4096 { return "" }
+    text(into, n.to_u64())
+}
+
+/// The program that opens the chosen version, beside this one, or "" when unknown.
+pub fn starter() -> str needs { Screens } {
+    let own = our_path()
+    if own.is_empty() { return "" }
+    let last: u64 = 0
+    for part in own.split("\\") { last = part.len() }
+    "${own[0..own.len() - last]}nightrust.exe"
+}
+
+/// Where the window was last time.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Place { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32, pub maximized: bool }
+
+pub fn load_place(folder: str) -> Option<Place> needs { Screens, std.sys.Fs } {
+    try {
+        let p = std.json.decode<Place>(std.sys.Fs.read_text("$folder/window.json")?)?
+        let r = nightrust.window.Rect { left: p.left, top: p.top, right: p.right, bottom: p.bottom }
+        // Ignore a place on a display that is no longer connected.
+        if Screens.of_rect(r, 0) == 0 || p.right.to_i64() - p.left.to_i64() <= 200 || p.bottom.to_i64() - p.top.to_i64() <= 200 { return .None }
+        return .Some(p)
+    } catch { _ => {} }
+    .None
+}
+
+pub fn save_place(folder: str, at: nightrust.window.Placement) needs { std.sys.Fs } {
+    let r = at.normal
+    let p = Place { left: r.left, top: r.top, right: r.right, bottom: r.bottom, maximized: at.show == 3 || at.flags & 2 != 0 }
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_atomic("$folder/window.json", std.json.encode(p))?
+    } catch { _ => {} }
+}

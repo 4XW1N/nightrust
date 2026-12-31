@@ -1,0 +1,76 @@
+namespace nightrust.app
+
+test "each page has its place" {
+    assert page_kind(.Spotify, true, false) == .Behind && page_kind(.YouTubeMusic, true, false) == .Tiny
+    assert page_kind(.Spotify, false, false) == .Shown && page_kind(.YouTubeMusic, true, true) == .SignIn
+}
+
+test "keys and seeking work on whatever plays" {
+    provide { std.Unsafe, All } {
+        let folder = own_folder("keys")
+        let a = room_app(nightrust.config.Config {}, folder)?
+        let s = room_side()
+        let now = nightrust.media.seconds()
+        std.sync.Mutex.with(s.media.state, { mut m =>
+            m.seeks = true
+            m.position = 50.0
+            m.at = now
+            m.track = .Some(nightrust.lyrics.Track { title: "Song", artist: "Someone", album: "", duration: 100.0 })
+        })
+        a.shortcut(s, RIGHT)
+        assert std.sync.Mutex.with(s.media.state, { mut m => m.position }) == 55.0
+        a.shortcut(s, LEFT)
+        assert std.sync.Mutex.with(s.media.state, { mut m => m.position }) == 50.0
+        // Another app's volume is not ours to change.
+        a.shortcut(s, UP)
+        assert a.player.volume == 0.5
+        std.sync.Mutex.with(s.media.state, { mut m => m.own = true })
+        a.shortcut(s, UP)
+        assert a.player.volume > 0.54 && a.cfg.volume == a.player.volume
+        a.shortcut(s, 0x53)
+        assert a.player.shuffle
+        finish(move a, move s, folder)
+    }
+}
+
+test "what the page says changes the player" {
+    provide { std.Unsafe, All } {
+        nightrust.window.register(0)
+        let folder = own_folder("page")
+        let a = room_app(nightrust.config.Config { service: .YouTubeMusic, check_updates: false }, folder)?
+        let s = room_side()
+        assert opened(mut a, s)
+        // There is no engine beside the tests, which is told with the next pass. Showing it would wait for a click.
+        assert a.told.len() == 1 && a.told[0] is .Failed { .. }
+        a.told.clear()
+        a.web(s, .Still { on: true })
+        assert std.sync.Atomic.load(s.media.still, .Relaxed)
+        a.cfg.block_ads = true
+        a.web(s, .NoBlocker)
+        assert !a.cfg.block_ads
+        a.web(s, .Message { text: "{\"type\":\"ready\",\"signed_in\":true}" })
+        assert a.player.ready && a.player.signed_in
+        a.run_player(s)
+        assert a.told.len() == 0 && !std.sync.Atomic.load(s.media.site, .Relaxed)
+        // The first stop opens the page again, the second in a row leaves it.
+        a.web(s, .Stopped)
+        assert !a.player.ready && a.told.len() == 1 && !std.sync.Atomic.load(s.media.still, .Relaxed)
+        a.told.clear()
+        a.web(s, .Stopped)
+        assert a.told.len() == 0
+        finish(move a, move s, folder)
+    }
+}
+
+test "updates are looked for once a day" {
+    provide { std.Unsafe, All } {
+        let folder = own_folder("updates")
+        let a = room_app(nightrust.config.Config { check_updates: true }, folder)?
+        let s = room_side()
+        a.run_updates(s)
+        a.run_updates(s)
+        assert std.sync.Channel.try_recv(s.chores) is .Ok(_)
+        assert !(std.sync.Channel.try_recv(s.chores) is .Ok(_)) && !a.quit
+        finish(move a, move s, folder)
+    }
+}

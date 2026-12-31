@@ -1,0 +1,117 @@
+namespace nightrust.config
+
+test "settings survive being written and read" {
+    let c = Config { service: .Spotify, design: .Legacy, edge: .Comet, repeat: .One, style: .Code, memory_limit: 777, position: 0.3, font: "Georgia", animations: false }
+    assert parse(c.text(), true) == .Some(c.clone())
+    assert !c.text().contains("material_you")
+}
+
+test "the removed style and the old design still load" {
+    let .Some(c) = parse("{\"style\": \"Slot\", \"size\": 1.4}", true) else { assert false; return }
+    assert c.style == .Butter
+    assert c.size == 1.4
+    assert c.volume == 1.0
+    let .Some(old) = parse("{\"material_you\":true}", true) else { assert false; return }
+    assert old.design == .Expressive
+}
+
+test "values out of range are brought back" {
+    let .Some(c) = parse("{\"volume\": 7, \"memory_limit\": 1, \"sleep_minutes\": 0, \"offset\": -9}", false) else { assert false; return }
+    assert c.volume == 1.0
+    assert c.memory_limit == 400
+    assert c.sleep_minutes == 1
+    assert c.offset == -3.0
+    assert !c.animations
+}
+
+test "a file with a typo is set aside" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.write_atomic("config.json", "{\"volume\": 0.5,,}")?
+        assert load("config.json", true) == Config {}
+        assert std.sys.Fs.exists("config.json.bad")?
+        assert !std.sys.Fs.exists("config.json")?
+        let c = Config { memory_limit: 900 }
+        assert c.save("config.json")
+        assert load("config.json", true) == c
+    }
+}
+
+test "wrong kinds are refused" {
+    assert parse("{\"design\": \"Paper\"}", true) == .None
+    assert parse("{\"volume\": \"loud\"}", true) == .None
+    assert parse("{\"volume\": 0.5", true) == .None
+}
+
+test "lists and defaults agree" {
+    let c = Config {}
+    let p = presets()
+    assert p.len() == 6 && fonts().len() == 6
+    assert p[0].lyric == c.lyric_color && p[0].accent == c.accent_color && p[0].glow_a == c.glow_a && p[0].glow_b == c.glow_b
+    assert fonts()[0].family == c.font
+    for x in p {
+        for h in [x.lyric.clone(), x.accent.clone(), x.glow_a.clone(), x.glow_b.clone()] { assert nightrust.colour.hex(h) is .Some(_) }
+    }
+    for x in Style.all() { assert style_of(x.code()) == .Some(x) }
+    for x in Design.all() { assert design_of(x.code()) == .Some(x) }
+    for x in Edge.all() { assert edge_of(x.code()) == .Some(x) }
+    for x in Service.all() { assert service_of(x.code()) == .Some(x) }
+}
+
+test "settings lie in the user's folder" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("APPDATA", "C:\\made\\up"), ("TEMP", "C:\\temp")])?) } {
+        assert std.text.replace(settings(), "\\", "/") == "C:/made/up/nightrust/config.json"
+        assert base_dir("LOCALAPPDATA") == "C:\\temp"
+    }
+}
+
+test "keys tell controls apart" {
+    assert key("volume") == key("volume")
+    assert key("volume") != key("position")
+    assert key(1u64) != key(2u64)
+}
+
+test "Windows says whether it animates" {
+    provide { Desktop } {
+        // Either answer is right, but always the same one.
+        assert wanted_by_windows() == wanted_by_windows()
+    }
+}
+
+test "settings survive being read while they are saved" {
+    provide { std.Unsafe, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("nightrust-settings")?
+        let path = dir.join("config.json") ?? ""
+        let mine = Config { memory_limit: 777 }
+        assert mine.save(path)
+        let done = std.sync.Atomic.new(false)
+        let lost: u64 = 0
+        let read: u64 = 0
+        let failed: u64 = 0
+        scope {
+            let writing = fork {
+                let bad: u64 = 0
+                for _ in 0..1500 { if !mine.save(path) { bad += 1 } }
+                std.sync.Atomic.store(done, true, .Release)
+                bad
+            }
+            while !std.sync.Atomic.load(done, .Acquire) {
+                if load(path, true).memory_limit != 777 { lost += 1 }
+                read += 1
+            }
+            failed = std.tasks.Task.join_ok(move writing)
+        }
+        let _ = std.sync.Atomic.into_inner(move done)
+        let bad = std.sys.Fs.exists("$path.bad") ?? true
+        std.r#test.TempDir.close(move dir)?
+        assert lost == 0 && failed == 0 && !bad
+        assert read > 0
+    }
+}
+
+test "every start is blood red, and the colours of the Rust version are left alone" {
+    let c = Config { tint: 4, blood_match: false, lyric_color: "A9D6F5" }
+    assert c.tinted().lyric == (nightrust.colour.hex(presets()[3].lyric) ?? nightrust.colour.white())
+    let .Some(back) = parse(c.text(), true) else { assert false }
+    assert back.tint == 0 && back.tinted() == nightrust.look.blood()
+    assert !back.blood_match && back.match_album && back.lyric_color == "A9D6F5"
+}

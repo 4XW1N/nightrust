@@ -1,0 +1,27 @@
+namespace nightrust.liquid
+
+fn alpha(px: [u8], x: u64, y: u64) -> u8 { px[(y * 60 + x) * 4 + 3] }
+
+test "streams melt together, are solid inside and shine" {
+    let two: Vec<Stream> = [Stream { x: 20.0, top: 10.0, bottom: 60.0, r: 9.0 }, Stream { x: 34.0, top: 10.0, bottom: 50.0, r: 9.0 }]
+    let px = render(two, 60, 80, 9.0, 0.0)
+    assert px.len() == 60 * 80 * 4
+    assert alpha(px, 20, 40) == 255 && alpha(px, 27, 35) == 255 && alpha(px, 34, 40) == 255
+    assert alpha(px, 2, 40) == 0 && alpha(px, 20, 78) == 0
+    // Lit and shaded parts differ, and no colour is brighter than its opacity allows.
+    let (low, high): (u8, u8) = (255, 0)
+    for i in 0..60 * 80u64 {
+        let a = px[i * 4 + 3]
+        for c in 0..3u64 { assert px[i * 4 + c] <= a }
+        if a == 255 {
+            low = std.num.min(low, px[i * 4 + 2])
+            high = std.num.max(high, px[i * 4 + 2])
+        }
+    }
+    assert high - low > 80
+}
+
+test "a stream without length is not there" {
+    let none: Vec<Stream> = [Stream { x: 20.0, top: 10.0, bottom: 10.0, r: 9.0 }]
+    for v in render(none, 40, 40, 9.0, 0.0) { assert v == 0 }
+}

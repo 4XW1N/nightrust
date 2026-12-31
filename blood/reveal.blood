@@ -1,0 +1,188 @@
+// The logo reveal of a launch: a white disc closes in, a second circle cuts it into the moon, the moon makes
+// room for "Nightline". Then blood red spreads over it, and blood runs down over "line" and leaves "Blood". This is its timing and shape; the painter draws it.
+namespace nightrust.reveal
+
+// Seconds the reveal takes, and from when on the logo stands still and gives way to the interface.
+pub fn time() -> f32 { 4.3 }
+pub fn handover_at() -> f32 { 3.8 }
+pub fn name() -> str { "NightBlood" }
+// What the name says first, and how many letters of it stay.
+pub fn first() -> str { "Nightline" }
+pub fn stays() -> u64 { 5 }
+// Where the name starts, in font sizes: the moon is one wide.
+pub fn gap() -> f32 { 1.3 }
+
+// A circle that cuts the moon, in moon radii: how far right, how far up, how large.
+@derive(Copy, Eq, Show)
+pub struct Bite { pub x: f32, pub y: f32, pub r: f32 }
+pub fn bite() -> Bite { Bite { x: 0.41, y: 0.38, r: 0.84 } }
+
+// A slow start of the app must not swallow the reveal, so no picture moves it on by more than this.
+fn longest_step() -> f32 { 0.05 }
+
+fn part(t: f32, from: f32, time: f32) -> f32 { std.f32.clamp((t - from) / time, 0.0, 1.0) }
+fn mix(a: f32, b: f32, k: f32) -> f32 { a + (b - a) * k }
+fn ease(x: f32) -> f32 {
+    let left = 1.0 - x
+    1.0 - left * left * left
+}
+fn both(x: f32) -> f32 { x * x * (3.0 - 2.0 * x) }
+
+// How far the interface has taken over.
+pub fn handover(t: f32) -> f32 { both(part(t, handover_at(), time() - handover_at())) }
+
+// The moon in font sizes, from the left end of the finished logo.
+@derive(Copy, Eq, Show)
+pub struct Moon {
+    pub x: f32
+    pub r: f32
+    // The middle of the circle that cuts it, in moon radii.
+    pub bite_x: f32
+    pub bite_y: f32
+}
+
+// `far` is the disc's first radius.
+pub fn moon(t: f32, whole: f32, far: f32) -> Moon {
+    let aside = both(part(t, 0.85, 0.5))
+    let r = mix(far, mix(0.95, 0.5, aside), ease(part(t, 0.0, 0.6)))
+    let cut = ease(part(t, 0.45, 0.45))
+    // It turns as it is cut, a little too far, and settles.
+    let turn = -0.8 * (1.0 - cut) + 0.14 * std.f32.sin(part(t, 0.7, 0.55) * 3.1415927)
+    let end = bite()
+    let x = mix(2.6, end.x, cut)
+    let y = -mix(1.5, end.y, cut)
+    let sin = std.f32.sin(turn)
+    let cos = std.f32.cos(turn)
+    Moon { x: mix(whole / 2.0, 0.5, aside), r: r, bite_x: x * cos - y * sin, bite_y: x * sin + y * cos }
+}
+
+// Where the name starts: it comes out from behind the edge of the moon, never across it.
+pub fn name_at(m: Moon) -> f32 { m.x + m.r + gap() - 1.0 }
+
+// How visible a letter is, and how far right of its place it stands, in font sizes.
+@derive(Copy, Eq, Show)
+pub struct Letter { pub seen: f32, pub away: f32 }
+pub fn letter(t: f32, i: u64) -> Letter {
+    let n = i.to_f32()
+    Letter {
+        seen: both(part(t, 0.9 + n * 0.026, 0.36)),
+        away: n * 0.22 * (1.0 - ease(part(t, 0.85, 0.65))),
+    }
+}
+
+// How far the colour has taken over the white moon, once everything else has come to rest.
+pub fn taken(t: f32) -> f32 { both(part(t, 1.5, 0.85)) }
+
+// The disc of colour on the moon, in moon radii: how far right, how far down, how large. It grows from the side
+// away from the bite and always touches the moon's edge from inside, so it never leaves it.
+pub fn colour(k: f32) -> Bite {
+    let b = bite()
+    let far = std.f32.hypot(b.x, b.y)
+    Bite { x: -b.x / far * (1.0 - k), y: b.y / far * (1.0 - k), r: k }
+}
+
+// How much the logo's width has gone from the first name's to the last one's.
+pub fn swapped(t: f32) -> f32 { both(part(t, 1.6, 0.9)) }
+
+// The blood over the end of the name: streams side by side, each from `top` to `bottom`, in font sizes from the
+// middle of the line. They run down until nothing under them shows, then drain away and leave the new letters.
+@derive(Copy, Eq, Show)
+pub struct Drip { pub top: f32, pub bottom: f32 }
+pub fn drips() -> u64 { 15 }
+// When the word under the blood is exchanged: every stream is down and none has begun to drain.
+pub fn covered_at() -> f32 { 2.8 }
+pub fn drip(t: f32, i: u64) -> Drip {
+    let own = ((i * 4) % 11).to_f32() / 10.0
+    let fall = part(t, 1.5 + own * 0.4, 0.88)
+    // Uneven at the top, and every fifth stream runs on far below the others.
+    let start = -0.58 - ((i * 5) % 7).to_f32() / 6.0 * 0.2
+    let far: f32 = if i % 5 == 2 { 0.4 } else { 0.0 }
+    let bottom = start + (0.48 - start + own * 0.3 + far) * fall * fall * (2.0 - fall)
+    let drained = part(t, 2.84 + (1.0 - own) * 0.25, 0.68)
+    Drip { top: mix(start, bottom, drained * drained), bottom: bottom }
+}
+
+// Where a reveal is. It plays once: at a launch that shows the interface, with movement allowed.
+pub struct Reveal { t: f32 = 0.0 }
+
+// The time in it now, `dt` seconds after the last picture, or None once it is over.
+pub fn Reveal.step(mut r: Reveal, dt: f32) -> Option<f32> {
+    r.t = r.t + std.f32.min(dt, longest_step())
+    if r.t < time() { .Some(r.t) } else { .None }
+}
+
+// Whether this launch plays it. `forced` is for trying it out where Windows keeps movement off.
+pub fn wanted(hidden: bool, app: bool, system: bool, forced: bool) -> bool {
+    !hidden && (forced || (app && system))
+}
+
+/// The logo on black, centred at (x, y), with a name of `size` pixels. `far` is the disc's first radius in pixels.
+pub fn logo(mut p: nightrust.painter.Painter, x: f32, y: f32, size: f32, far: f32, t: f32, text: nightrust.colour.Rgb) needs { nightrust.gpu.Gpu } {
+    let old = p.run(first())
+    let run = p.run(name())
+    let whole = gap() + mix(old.w, run.w, swapped(t))
+    let left = x - whole * size / 2.0
+    let m = moon(t, whole, far / size)
+    let mx = left + m.x * size
+    let r = m.r * size
+    let k = taken(t)
+    // The last thin rim turns by itself, so no white edge is left around the colour.
+    let red = nightrust.look.moon()
+    p.circle(mx, y, r, nightrust.colour.white().mix(red, both(part(k, 0.75, 0.25))), 1.0)
+    if k > 0.0 {
+        let c = colour(k)
+        p.circle(mx + c.x * r, y + c.y * r, c.r * r, red, 1.0)
+    }
+    if t > 0.45 { p.circle(mx + m.bite_x * r, y + m.bite_y * r, bite().r * r, nightrust.colour.black(), 1.0) }
+    let at = name_at(m)
+    let top = y - size * nightrust.painter.LINE_H / 2.0
+    let covered = t >= covered_at()
+    let from: f32 = 0.0
+    let i: u64 = 0
+    for g in old.glyphs {
+        let l = letter(t, i)
+        if i == stays() { from = g.x }
+        if i < stays() || !covered {
+            p.glyph(g.text, false, left + (at + g.x + l.away) * size, top, size, 1.0, 1.0 - l.seen, text, l.seen)
+        }
+        i += 1
+    }
+    if covered {
+        i = 0
+        for g in run.glyphs {
+            if i >= stays() { p.glyph(g.text, false, left + (at + g.x) * size, top, size, 1.0, 0.0, red, 1.0) }
+            i += 1
+        }
+    }
+    if t > 1.5 && t < handover_at() {
+        blood(mut p, left + (at + from) * size, y, size, std.f32.max(old.w, run.w) - from, t)
+    }
+}
+
+// The streams as one lit, liquid surface over a word that starts at `x` and is `wide` font sizes long.
+fn blood(mut p: nightrust.painter.Painter, x: f32, y: f32, size: f32, wide: f32, t: f32) needs { nightrust.gpu.Gpu } {
+    let step = wide / drips().to_f32() * size
+    // On whole pixels, so the picture is not smeared.
+    let x0 = std.f32.floor(x - size * 0.3)
+    let y0 = std.f32.floor(y - size * 1.05)
+    let w = std.f32.ceil((wide + 0.6) * size)
+    let h = std.f32.ceil(size * 2.6)
+    let streams: Vec<nightrust.liquid.Stream> = []
+    for n in 0..drips() {
+        let d = drip(t, n)
+        if d.bottom - d.top > 0.01 {
+            let own = ((n * 7) % 5).to_f32() / 4.0
+            streams.push(nightrust.liquid.Stream {
+                x: x - x0 + (n.to_f32() + 0.5 + (own - 0.5) * 0.2) * step
+                top: y - y0 + d.top * size, bottom: y - y0 + d.bottom * size, r: step * (0.72 + own * 0.3)
+            })
+        }
+    }
+    if streams.len() == 0 { return }
+    let px = nightrust.liquid.render(streams, w.to_u64(), h.to_u64(), step * 0.8, t)
+    // Without the picture the word still changes.
+    let picture = try { p.image(w.to_u32(), h.to_u32(), px)? } catch { nightrust.gpu.Broken { .. } => 0 }
+    if picture == 0 { return }
+    p.draw_bitmap(picture, nightrust.painter.rect(x0, y0, w, h), 1.0)
+    nightrust.gpu.release(picture)
+}

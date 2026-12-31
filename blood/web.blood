@@ -1,0 +1,246 @@
+// Fetching text over HTTPS, with the encryption and certificates that Windows has.
+namespace nightrust.web
+
+@derive(Eq, Show)
+pub struct Unreachable { pub why: str }
+
+pub shareable service Web {
+    // The text at an address on `host`, or None when there is none (404). Gives up after `ms`.
+    fn get(host: str, path: str, ms: u32) -> Option<str> fails { Unreachable };
+}
+
+pub shareable extern service WinHttp {
+    fn open(@ptr agent: [u16], access: u32, proxy: u64, bypass: u64, flags: u32) -> u64 = "WinHttpOpen"
+    fn set_timeouts(at: u64, resolve: i32, connect: i32, send: i32, receive: i32) -> i32 = "WinHttpSetTimeouts"
+    fn set_option(at: u64, option: u32, mut value: u32, size: u32) -> i32 = "WinHttpSetOption"
+    fn connect(at: u64, @ptr host: [u16], port: u16, reserved: u32) -> u64 = "WinHttpConnect"
+    fn request(at: u64, @ptr verb: [u16], @ptr path: [u16], version: u64, referrer: u64, accept: u64, flags: u32) -> u64 = "WinHttpOpenRequest"
+    fn send(at: u64, headers: u64, headers_len: u32, body: u64, body_len: u32, total: u32, context: u64) -> i32 = "WinHttpSendRequest"
+    fn send_with(at: u64, @ptr headers: [u16], headers_len: u32, @ptr body: [u8], body_len: u32, total: u32, context: u64) -> i32 = "WinHttpSendRequest"
+    fn receive(at: u64, reserved: u64) -> i32 = "WinHttpReceiveResponse"
+    fn query(at: u64, what: u32, name: u64, mut value: u32, mut size: u32, index: u64) -> i32 = "WinHttpQueryHeaders"
+    fn query_text(at: u64, what: u32, name: u64, @ptr mut value: [u16], mut size: u32, mut index: u32) -> i32 = "WinHttpQueryHeaders"
+    fn read(at: u64, @ptr mut into: [u8], size: u32, mut got: u32) -> i32 = "WinHttpReadData"
+    fn close(at: u64) -> i32 = "WinHttpCloseHandle"
+}
+
+// UTF-16 with a zero at the end, as Windows wants it.
+pub fn wide(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in s.chars() {
+        let code: u32 = c
+        if code < 0x10000 {
+            out.push(code.to_u16())
+        } else {
+            let high = code - 0x10000
+            out.push((0xD800 + high / 1024).to_u16())
+            out.push((0xDC00 + high % 1024).to_u16())
+        }
+    }
+    out.push(0)
+    out
+}
+
+pub struct Pair { pub key: str, pub value: str }
+
+// "name?a=1&b=2", with every value made safe for an address.
+pub fn address(path: str, query: [Pair]) -> str {
+    let out = path.clone()
+    let by = "?"
+    for p in query {
+        out.push(by)
+        out.push(p.key)
+        out.push("=")
+        std.enc.push_percent(mut out, p.value, .Component)
+        by = "&"
+    }
+    out
+}
+
+pub layer Web.Windows: Web needs { WinHttp, std.sys.Clock } {
+    fn get(host: str, path: str, ms: u32) -> Option<str> fails { Unreachable } { fetch(host, path, ms)? }
+}
+
+fn fetch(host: str, path: str, ms: u32) -> Option<str> needs { WinHttp, std.sys.Clock } fails { Unreachable } {
+    // Lyrics are a few kilobytes; no text asked for is near this.
+    let .Some(all) = bytes(host, path, ms, 20_000_000, |n| ())? else { return .None }
+    .Some(all.into_str_lossy())
+}
+
+// The bytes at an address, `most` at the most, or None when there is none (404). `tell` hears how many are here.
+pub fn bytes(host: str, path: str, ms: u32, most: u64, tell: (u64) -> ()) -> Option<Vec<u8>> needs { WinHttp, std.sys.Clock } fails { Unreachable } {
+    let until = std.sys.Clock.now() + ms.to_u64() * 1_000_000
+    let agent = wide("nightrust/3.3.1")
+    // 4: the proxy Windows is set to.
+    let session = WinHttp.open(agent, 4, 0, 0, 0)
+    if session == 0 { fail Unreachable { why: "no session" } }
+    defer shut(session)
+    let wait = ms.to_i32()
+    let _ = WinHttp.set_timeouts(session, wait, wait, wait, wait)
+    // Compressed answers, both kinds.
+    let kinds: u32 = 3
+    let _ = WinHttp.set_option(session, 118, mut kinds, 4)
+    let name = wide(host)
+    let there = WinHttp.connect(session, name, 443, 0)
+    if there == 0 { fail Unreachable { why: "no connection" } }
+    defer shut(there)
+    let verb = wide("GET")
+    let what = wide(path)
+    // Encrypted, and the address is already escaped.
+    let ask = WinHttp.request(there, verb, what, 0, 0, 0, 0x0080_0040)
+    if ask == 0 { fail Unreachable { why: "no request" } }
+    defer shut(ask)
+    if WinHttp.send(ask, 0, 0, 0, 0, 0, 0) == 0 { fail Unreachable { why: "$host could not be reached" } }
+    if WinHttp.receive(ask, 0) == 0 { fail Unreachable { why: "$host did not answer" } }
+    let status: u32 = 0
+    let size: u32 = 4
+    if WinHttp.query(ask, 0x2000_0013, 0, mut status, mut size, 0) == 0 { fail Unreachable { why: "$host gave no status" } }
+    if status == 404 { return .None }
+    if status < 200 || status > 299 { fail Unreachable { why: "$host answered $status" } }
+    let all: Vec<u8> = []
+    let part = std.Vec.zeroed_u8(16384)
+    while true {
+        if std.sys.Clock.now() > until { fail Unreachable { why: "$host took too long" } }
+        let got: u32 = 0
+        if WinHttp.read(ask, mut part, 16384, mut got) == 0 { fail Unreachable { why: "$host stopped answering" } }
+        if got == 0 { break }
+        for i in 0..got.to_u64() { all.push(part[i]) }
+        if all.len() > most { fail Unreachable { why: "$host sent too much" } }
+        tell(all.len())
+    }
+    .Some(all)
+}
+
+fn shut(at: u64) needs { WinHttp } { let _ = WinHttp.close(at) }
+
+// "https://host/path" as its host and path, or None when it isn't one.
+pub fn split(url: str) -> Option<Place> {
+    let kind = try { std.text.split_once(url, "https://")? } catch { std.NotFound { .. } => { return .None } }
+    if !kind.before.is_empty() { return .None }
+    let rest = try { std.text.split_once(kind.after, "/")? } catch { std.NotFound { .. } => { return .None } }
+    if rest.before.is_empty() { return .None }
+    let path = "/"
+    path.push(rest.after)
+    .Some(Place { host: rest.before.clone(), path: path })
+}
+
+@derive(Eq, Show)
+pub struct Place { pub host: str, pub path: str }
+
+// ---- requests with headers, and with something to send ----
+
+pub struct Request {
+    pub host: str,
+    pub path: str,
+    pub agent: str,
+    // Added as they are; Windows adds only what every request needs.
+    pub headers: Vec<Pair> = [],
+    // Sent with POST; without it this is a GET.
+    pub body: Option<str> = .None,
+    pub ms: u32 = 20_000,
+    // The most bytes the answer may have.
+    pub most: u64 = 2_097_152,
+}
+
+pub struct Reply {
+    pub status: u32,
+    pub body: str,
+    // Every "set-cookie" line.
+    pub cookies: Vec<str> = [],
+    // Seconds the site wants to be left alone.
+    pub rest: Option<u64> = .None,
+}
+
+// Unlike `Web`, any status is an answer. Redirects are not followed, and Windows neither keeps nor adds cookies.
+pub shareable service Exchange {
+    fn send(r: Request) -> Reply fails { Unreachable };
+}
+
+pub layer Exchange.Windows: Exchange needs { WinHttp, std.sys.Clock } {
+    fn send(r: Request) -> Reply fails { Unreachable } { exchange(r)? }
+}
+
+// Text that can't end its line and start another one.
+fn one_line(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < 32 || s.byte(i) > 126 { return false } }
+    true
+}
+
+fn exchange(r: Request) -> Reply needs { WinHttp, std.sys.Clock } fails { Unreachable } {
+    let until = std.sys.Clock.now() + r.ms.to_u64() * 1_000_000
+    let host = r.host.clone()
+    let lines = ""
+    for h in r.headers {
+        // The header's name only: its value may be a secret.
+        if !one_line(h.key) || !one_line(h.value) { fail Unreachable { why: "${h.key} can't be sent" } }
+        lines.push(h.key)
+        lines.push(": ")
+        lines.push(h.value)
+        lines.push("\r\n")
+    }
+    if !one_line(r.path) || r.path.contains(" ") { fail Unreachable { why: "not an address on $host" } }
+    let agent = wide(r.agent)
+    let session = WinHttp.open(agent, 4, 0, 0, 0)
+    if session == 0 { fail Unreachable { why: "no session" } }
+    defer shut(session)
+    let wait = r.ms.to_i32()
+    let _ = WinHttp.set_timeouts(session, wait, wait, wait, wait)
+    let kinds: u32 = 3
+    let _ = WinHttp.set_option(session, 118, mut kinds, 4)
+    let name = wide(r.host)
+    let there = WinHttp.connect(session, name, 443, 0)
+    if there == 0 { fail Unreachable { why: "no connection" } }
+    defer shut(there)
+    let verb = wide(if r.body is .Some(_) { "POST" } else { "GET" })
+    let what = wide(r.path)
+    let ask = WinHttp.request(there, verb, what, 0, 0, 0, 0x0080_0040)
+    if ask == 0 { fail Unreachable { why: "no request" } }
+    defer shut(ask)
+    // No cookies (1), redirects (2) or sign-in to a proxy or site (4) of Windows' own.
+    let off: u32 = 7
+    if WinHttp.set_option(ask, 63, mut off, 4) == 0 { fail Unreachable { why: "no request" } }
+    let head = wide(lines)
+    let body = std.bytes.of_str(r.body ?? "")
+    let size = body.len().to_u32()
+    if WinHttp.send_with(ask, head, (head.len() - 1).to_u32(), body, size, size, 0) == 0 { fail Unreachable { why: "$host could not be reached" } }
+    if WinHttp.receive(ask, 0) == 0 { fail Unreachable { why: "$host did not answer" } }
+    let status: u32 = 0
+    let four: u32 = 4
+    if WinHttp.query(ask, 0x2000_0013, 0, mut status, mut four, 0) == 0 { fail Unreachable { why: "$host gave no status" } }
+    let all: Vec<u8> = []
+    let part = std.Vec.zeroed_u8(16384)
+    while true {
+        if std.sys.Clock.now() > until { fail Unreachable { why: "$host took too long" } }
+        let got: u32 = 0
+        if WinHttp.read(ask, mut part, 16384, mut got) == 0 { fail Unreachable { why: "$host stopped answering" } }
+        if got == 0 { break }
+        for i in 0..got.to_u64() { all.push(part[i]) }
+        if all.len() > r.most { fail Unreachable { why: "$host sent too much" } }
+    }
+    let rest: Option<u64> = .None
+    // 36: "retry-after", 43: "set-cookie".
+    if header(ask, 36, 0) is .Some(t) {
+        rest = try { .Some(std.num.parse_u64(t)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+    }
+    let cookies: Vec<str> = []
+    for n in 0..100u32 {
+        let .Some(c) = header(ask, 43, n) else { break }
+        cookies.push(c.clone())
+    }
+    let text = try { std.text.from_utf8(all)? } catch { std.Malformed { .. } => { fail Unreachable { why: "$host sent something that isn't text" } } }
+    Reply { status: status, body: text, cookies: cookies, rest: rest }
+}
+
+// The header line `what`, counted from 0 where there are more of them. Empty when it isn't plain text.
+fn header(ask: u64, what: u32, nth: u32) -> Option<str> needs { WinHttp } {
+    let units = std.Vec.filled<u16>(8192, 0)
+    // In bytes, both ways.
+    let size: u32 = 16384
+    let index = nth
+    if WinHttp.query_text(ask, what, 0, mut units, mut size, mut index) == 0 { return .None }
+    let out: Vec<u8> = []
+    for i in 0..(size / 2).to_u64() {
+        if units[i] > 0 && units[i] < 128 { out.push(units[i].to_u8()) } else { return .Some("") }
+    }
+    .Some(out.into_str_lossy())
+}

@@ -435,7 +435,7 @@ impl Player {
         }
         match &*self.update.lock().unwrap() {
             update::State::Available(r) if !std::mem::replace(&mut self.update_told, true) => {
-                format!("NightRust {} is ready, see the settings", r.version)
+                format!("Nightline {} is ready, see the settings", r.version)
             }
             _ => String::new(),
         }

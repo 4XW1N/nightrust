@@ -1,0 +1,111 @@
+// Word -> emoji. Emoji are tinted to the lyric colours when drawn, so they read as one icon set.
+namespace nightrust.icons
+
+struct Row { icon: str, words: str }
+
+fn rows() -> Vec<Row> {
+    [
+        Row { icon: "❌", words: " lose lost losing never wrong no nothing none cancel quit " },
+        Row { icon: "🌙", words: " moon night tonight midnight sleep dream dreaming lullaby bed asleep " },
+        Row { icon: "⭐", words: " star famous shine " },
+        Row { icon: "❤️", words: " love heart lover darling loving " },
+        Row { icon: "💔", words: " heartbreak heartbroken broken breakup hurt " },
+        Row { icon: "🔥", words: " fire burn flame hot burning lit heat " },
+        Row { icon: "☀️", words: " sun sunshine sunny morning day daylight summer sunlight " },
+        Row { icon: "🌧️", words: " rain raining rainy storm " },
+        Row { icon: "☁️", words: " cloud sky heaven " },
+        Row { icon: "⚡", words: " lightning electric power energy thunder " },
+        Row { icon: "❄️", words: " snow cold winter ice frozen freeze " },
+        Row { icon: "🌊", words: " ocean sea wave water swim drown river tide " },
+        Row { icon: "🌍", words: " world earth planet " },
+        Row { icon: "💵", words: " money dollar cash rich pay paid buy bill " },
+        Row { icon: "💎", words: " diamond gem jewel " },
+        Row { icon: "👑", words: " king queen crown royal " },
+        Row { icon: "🚗", words: " car drive driving ride road highway " },
+        Row { icon: "✈️", words: " fly plane flight flying airplane " },
+        Row { icon: "🚀", words: " rocket space " },
+        Row { icon: "🏠", words: " home house " },
+        Row { icon: "🚪", words: " door leave leaving " },
+        Row { icon: "🔑", words: " key secret unlock " },
+        Row { icon: "🔒", words: " lock locked " },
+        Row { icon: "⏰", words: " time clock hour minute late wake " },
+        Row { icon: "📞", words: " call phone calling ring telephone " },
+        Row { icon: "💬", words: " say said talk talking tell told speak words word " },
+        Row { icon: "👀", words: " see look eyes eye watch watching looking seen saw " },
+        Row { icon: "👂", words: " hear listen hearing " },
+        Row { icon: "🎵", words: " song music sing singing melody radio " },
+        Row { icon: "🎸", words: " guitar " },
+        Row { icon: "🥁", words: " drum beat " },
+        Row { icon: "💃", words: " dance dancing " },
+        Row { icon: "🎉", words: " party celebrate " },
+        Row { icon: "😢", words: " cry tear crying tears sad " },
+        Row { icon: "😊", words: " smile happy laugh smiling " },
+        Row { icon: "💋", words: " kiss lips kissing " },
+        Row { icon: "👻", words: " ghost haunt haunted " },
+        Row { icon: "😈", words: " devil demon evil hell " },
+        Row { icon: "👼", words: " angel " },
+        Row { icon: "💀", words: " dead die death kill dying kills skull " },
+        Row { icon: "🙏", words: " pray prayer praying please " },
+        Row { icon: "✋", words: " hand hands stop hold " },
+        Row { icon: "🏃", words: " run running chase " },
+        Row { icon: "👣", words: " walk walking step " },
+        Row { icon: "⛰️", words: " mountain hill climb " },
+        Row { icon: "🌹", words: " rose flower roses " },
+        Row { icon: "🌳", words: " tree garden forest " },
+        Row { icon: "🍷", words: " wine drunk drink drinking " },
+        Row { icon: "☕", words: " coffee " },
+        Row { icon: "🍯", words: " honey sweet sugar " },
+        Row { icon: "💡", words: " light idea lights bright " },
+        Row { icon: "🧠", words: " mind brain think thinking " },
+        Row { icon: "🎯", words: " aim target " },
+        Row { icon: "🎲", words: " game play dice luck lucky " },
+        Row { icon: "🏆", words: " win winner winning champion " },
+        Row { icon: "💣", words: " bomb explode " },
+        Row { icon: "🔫", words: " gun shoot shot bullet " },
+        Row { icon: "🗡️", words: " knife blade sword cut " },
+        Row { icon: "🌈", words: " rainbow colour color " },
+        Row { icon: "🦋", words: " butterfly " },
+        Row { icon: "🐺", words: " wolf wolves " },
+        Row { icon: "🐍", words: " snake " },
+        Row { icon: "🐦", words: " bird wing wings " },
+        Row { icon: "📷", words: " picture photo camera " },
+        Row { icon: "✉️", words: " letter message " },
+        Row { icon: "🪞", words: " mirror " },
+        Row { icon: "🌃", words: " city town street " },
+        Row { icon: "🎁", words: " gift " },
+        Row { icon: "🎄", words: " christmas " },
+        Row { icon: "👶", words: " baby child " },
+        Row { icon: "💯", words: " hundred perfect " },
+        Row { icon: "⬆️", words: " up rise higher high " },
+        Row { icon: "⬇️", words: " down fall falling low " },
+    ]
+}
+
+fn find(s: str) -> Option<str> {
+    if s.is_empty() { return .None }
+    for r in rows() {
+        if r.words.contains(" $s ") { return .Some(r.icon.clone()) }
+    }
+    .None
+}
+
+pub fn for_word(word: str) -> Option<str> {
+    let w = std.text.lower(word).replace("’", "'")
+    if w.ends_with("in'") { w = "${w[0..w.len() - 1]}g" }
+    let plain = ""
+    let at: u64 = 0
+    for c in w.chars() {
+        let code: u32 = c
+        let next = at + size(code)
+        if std.text.is_alphabetic(c) { plain.push(w[at..next]) }
+        at = next
+    }
+    if find(plain) is .Some(i) { return .Some(i) }
+    if plain.len() > 3 && plain.ends_with("s") { return find(plain[0..plain.len() - 1]) }
+    .None
+}
+
+// How many bytes a character takes.
+pub fn size(code: u32) -> u64 {
+    if code < 0x80 { 1 } else if code < 0x800 { 2 } else if code < 0x10000 { 3 } else { 4 }
+}

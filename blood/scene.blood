@@ -1,0 +1,272 @@
+/// Whole-screen pictures: edge glow, night screen, and the album-art player.
+namespace nightrust.scene
+
+pub extern service Local {
+    fn date(place: u64, flags: u32, when: u64, @ptr form: [u16], @ptr mut into: [u16], len: i32, calendar: u64) -> i32 = "GetDateFormatEx"
+    fn time(place: u64, flags: u32, when: u64, form: u64, @ptr mut into: [u16], len: i32) -> i32 = "GetTimeFormatEx"
+}
+
+fn rect(x: f32, y: f32, w: f32, h: f32) -> nightrust.gpu.Rect { nightrust.painter.rect(x, y, w, h) }
+fn point(x: f32, y: f32) -> nightrust.painter.Point { nightrust.painter.point(x, y) }
+fn dark(at: f32, a: f32) -> nightrust.painter.Stop { nightrust.painter.stop(at, nightrust.colour.black(), a) }
+
+/// The logo reveal `t` seconds in, over everything, on a display scaled by `k`.
+pub fn reveal(mut p: nightrust.painter.Painter, w: f32, h: f32, k: f32, t: f32) needs { nightrust.gpu.Gpu } {
+    p.fade(1.0 - nightrust.reveal.handover(t))
+    p.fill(rect(0.0, 0.0, w, h), 0.0, nightrust.colour.black(), 1.0)
+    let short = std.f32.min(w, h)
+    // In steps of four pixels, for which the letters are drawn at their very size.
+    let size = std.f32.round(std.f32.clamp(short * 0.09, 40.0 * k, 96.0 * k) / 4.0) * 4.0
+    nightrust.reveal.logo(mut p, w / 2.0, h / 2.0, size, short * 0.62, t, nightrust.look.text())
+    p.unfade()
+}
+
+fn ui() -> str { "Segoe UI Variable Display" }
+pub fn icons() -> str { "Segoe Fluent Icons" }
+fn clock_colour() -> nightrust.colour.Rgb { nightrust.colour.rgb(0.60, 0.575, 0.535) }
+
+/// Light around the screen border, moving as `edge` says. `level` (0..1) is the current loudness.
+pub fn glow(mut p: nightrust.painter.Painter, w: f32, h: f32, t: f32, level: f32, thickness: f32, reach: f32, edge: nightrust.config.Edge, pal: nightrust.colour.Palette, alpha: f32) needs { nightrust.gpu.Gpu } {
+    let unit = h / 1080.0
+    glow_in(mut p, rect(0.0, 0.0, w, h), t, level, (1.0 + thickness * 9.0) * unit, (20.0 + reach * 130.0) * unit, edge, pal, alpha)
+}
+
+@derive(Copy)
+struct Side { len: f32, from: f32, m: nightrust.gpu.Matrix }
+
+/// The same light inside any box, with its bright line `core` wide and fading over `fall`.
+pub fn glow_in(mut p: nightrust.painter.Painter, area: nightrust.gpu.Rect, t: f32, level: f32, core: f32, fall: f32, edge: nightrust.config.Edge, pal: nightrust.colour.Palette, alpha: f32) needs { nightrust.gpu.Gpu } {
+    let w = area.right - area.left
+    let h = area.bottom - area.top
+    let total = 2.0 * (w + h)
+    // Each edge is drawn along +x with the glow falling inwards; the walk is clockwise.
+    let sides: Vec<Side> = [
+        Side { len: w, from: 0.0, m: nightrust.gpu.Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, x: area.left, y: area.top } },
+        Side { len: h, from: w, m: nightrust.gpu.Matrix { a: 0.0, b: 1.0, c: -1.0, d: 0.0, x: area.left + w, y: area.top } },
+        Side { len: w, from: w + h, m: nightrust.gpu.Matrix { a: -1.0, b: 0.0, c: 0.0, d: -1.0, x: area.left + w, y: area.top + h } },
+        Side { len: h, from: 2.0 * w + h, m: nightrust.gpu.Matrix { a: 0.0, b: -1.0, c: 1.0, d: 0.0, x: area.left, y: area.top + h } }
+    ]
+    let steps = nightrust.look.edge_steps()
+    for s in sides {
+        let stops: Vec<nightrust.painter.Stop> = []
+        for i in 0..steps + 1 {
+            let u = i.to_f32() / steps.to_f32()
+            let l = nightrust.look.edge_light(edge, (s.from + u * s.len) / total, t, level)
+            stops.push(nightrust.painter.stop(u, pal.glow_a.mix(pal.glow_b, l.mix), l.on * alpha))
+        }
+        p.transform(s.m)
+        p.glow_edge(s.len, core, fall, stops)
+    }
+    p.reset()
+}
+
+// Windows' text as ours; half a pair on its own becomes the replacement character.
+fn plain(from: [u16], n: u64) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        let c = from[i].to_u32()
+        i += 1
+        if c >= 0xD800 && c < 0xDC00 && i < n && from[i] >= 0xDC00 && from[i] < 0xE000 {
+            c = 0x10000 + (c - 0xD800) * 1024 + (from[i].to_u32() - 0xDC00)
+            i += 1
+        } else if c >= 0xD800 && c < 0xE000 { c = 0xFFFD }
+        if c < 0x80 { out.push(c.to_u8()) }
+        else if c < 0x800 { out.push((0xC0 + c / 64).to_u8()); out.push((0x80 + c % 64).to_u8()) }
+        else if c < 0x10000 { out.push((0xE0 + c / 4096).to_u8()); out.push((0x80 + c / 64 % 64).to_u8()); out.push((0x80 + c % 64).to_u8()) }
+        else { out.push((0xF0 + c / 262144).to_u8()); out.push((0x80 + c / 4096 % 64).to_u8()); out.push((0x80 + c / 64 % 64).to_u8()); out.push((0x80 + c % 64).to_u8()) }
+    }
+    out.into_str_lossy()
+}
+
+fn now(date: bool) -> str needs { Local } {
+    let buf: Vec<u16> = Vec.filled(64, 0)
+    // The time follows the 12/24-hour preference; the marker is dropped as on a lock screen.
+    let n = if date { Local.date(0, 0, 0, nightrust.web.wide("ddd MMM d"), mut buf, 64, 0) } else { Local.time(0, 6, 0, 0, mut buf, 64) }
+    if n < 2 { return "" }
+    let s = plain(buf, (n - 1).to_u64())
+    std.text.trim(s).clone()
+}
+
+/// Black, with a clock like a lock screen. Lyrics go on top at `night_lyrics`.
+pub fn night(mut p: nightrust.painter.Painter, w: f32, h: f32, alpha: f32, hint: f32) needs { nightrust.gpu.Gpu, Local } {
+    let c = clock_colour()
+    p.fill(rect(0.0, 0.0, w, h), 0.0, nightrust.colour.black(), alpha)
+    p.text(now(true), ui(), w / 2.0, h * 0.095, h * 0.026, 600, .Center, c, alpha)
+    p.text(now(false), ui(), w / 2.0, h * 0.112, h * 0.125, 600, .Center, c, alpha)
+    p.text("Esc to leave", ui(), w / 2.0, h * 0.93, h * 0.016, 500, .Center, c, alpha * hint)
+}
+pub fn night_lyrics() -> f32 { 0.55 }
+
+/// Two pictures of the painter; whoever made them releases them.
+@derive(Copy)
+pub struct CoverArt { pub sharp: u64, pub soft: u64 }
+
+@derive(Copy, Eq)
+pub enum Button { Previous, Toggle, Next, Shuffle, Repeat, Night, Close }
+
+@derive(Copy)
+pub struct Modes { pub shuffle: bool, pub again: nightrust.config.Repeat }
+
+/// What the buttons and the progress bar of the full-screen player show.
+@derive(Copy)
+pub struct Controls {
+    pub playing: bool
+    /// Shuffle and repeat, which only our own player has.
+    pub modes: Option<Modes>
+    pub at: f32
+    /// Zero while it is not known; then there is no bar.
+    pub length: f32
+    pub seeks: bool
+    /// The bar is being dragged.
+    pub held: bool
+}
+
+/// The progress bar of the full-screen player: its left end, its middle line, and its width.
+@derive(Copy)
+pub struct Bar { pub left: f32, pub mid: f32, pub wide: f32 }
+pub fn progress(w: f32, h: f32) -> Bar {
+    let wide = std.f32.min(w, h) * 0.62
+    Bar { left: (w - wide) / 2.0, mid: h * 0.932, wide: wide }
+}
+/// How far along the bar this point is, 0..1, if it is on it.
+pub fn on_progress(w: f32, h: f32, x: f32, y: f32) -> Option<f32> {
+    let b = progress(w, h)
+    let near = h * 0.016
+    if std.f32.abs(y - b.mid) < near && x > b.left - near && x < b.left + b.wide + near { .Some(std.f32.clamp((x - b.left) / b.wide, 0.0, 1.0)) } else { .None }
+}
+
+@derive(Copy)
+pub struct Spot { pub button: Button, pub x: f32, pub y: f32, pub r: f32 }
+
+pub fn buttons(w: f32, h: f32, modes: bool) -> Vec<Spot> {
+    let cx = w / 2.0
+    let y = h * 0.86
+    let r = std.f32.min(w, h) * 0.03
+    let all: Vec<Spot> = [
+        Spot { button: .Previous, x: cx - r * 3.0, y: y, r: r },
+        Spot { button: .Toggle, x: cx, y: y, r: r * 1.25 },
+        Spot { button: .Next, x: cx + r * 3.0, y: y, r: r },
+        Spot { button: .Night, x: w - r * 5.0, y: y, r: r },
+        Spot { button: .Close, x: w - r * 2.4, y: y, r: r }
+    ]
+    if modes {
+        all.push(Spot { button: .Shuffle, x: cx - r * 5.6, y: y, r: r })
+        all.push(Spot { button: .Repeat, x: cx + r * 5.6, y: y, r: r })
+    }
+    all
+}
+
+/// Where lyrics go in the player: on the cover, clear of the title below.
+pub fn player_view(w: f32, h: f32, scale: f32, icons: bool, alpha: f32) -> nightrust.styles.View {
+    nightrust.styles.View { cx: w / 2.0, cy: h * 0.38, w: std.f32.min(w, h) * 0.94, h: h * 0.66, size: h * 0.07 * scale, alpha: alpha, icons: icons, shadow: true }
+}
+/// Lyrics are cut off here so large text never covers the title.
+pub fn player_lyrics_end() -> f32 { 0.72 }
+
+fn cover_art(mut p: nightrust.painter.Painter, w: f32, h: f32, c: CoverArt, veil: f32, alpha: f32) needs { nightrust.gpu.Gpu } {
+    let s = nightrust.painter.size_of(c.sharp)
+    // Video thumbnails are wide; crop them to a square by drawing past the clip.
+    let k = h / std.num.min(s.w, s.h).to_f32()
+    let iw = s.w.to_f32() * k
+    let ih = s.h.to_f32() * k
+    let side = std.f32.min(h, w)
+    let x0 = (w - side) / 2.0
+    let area = rect(x0 + (side - iw) / 2.0, (h - ih) / 2.0, iw, ih)
+    for right in [false, true] {
+        let mirror = if right { x0 + side } else { x0 }
+        p.clip(if right { rect(x0 + side, 0.0, w - x0 - side, h) } else { rect(0.0, 0.0, x0, h) })
+        p.transform(nightrust.gpu.Matrix { a: -1.0, b: 0.0, c: 0.0, d: 1.0, x: 2.0 * mirror, y: 0.0 })
+        p.draw_bitmap(c.soft, area, alpha)
+        p.reset()
+        p.unclip()
+    }
+    p.clip(rect(x0, 0.0, side, h))
+    p.draw_bitmap(c.sharp, area, alpha)
+    p.unclip()
+    p.fill(rect(0.0, 0.0, w, h), 0.0, nightrust.colour.black(), 0.5 * veil * alpha)
+    p.fill_gradient(rect(0.0, 0.0, x0, h), point(0.0, 0.0), point(x0, 0.0), [dark(0.0, alpha), dark(0.35, 0.8 * alpha), dark(1.0, 0.25 * alpha)])
+    p.fill_gradient(rect(x0 + side, 0.0, x0, h), point(w, 0.0), point(w - x0, 0.0), [dark(0.0, alpha), dark(0.35, 0.8 * alpha), dark(1.0, 0.25 * alpha)])
+    p.fill_gradient(rect(0.0, h * 0.5, w, h * 0.5), point(0.0, h * 0.5), point(0.0, h), [dark(0.0, 0.0), dark(0.55, 0.6 * alpha), dark(1.0, 0.92 * alpha)])
+}
+
+/// The cover filling the height, its reflection dissolving to either side. `veil` (0..1) darkens
+/// the cover so lyrics on top of it stay readable.
+pub fn player(mut p: nightrust.painter.Painter, w: f32, h: f32, cover: Option<CoverArt>, title: str, artist: str, now: Controls, mouse: nightrust.painter.Point, veil: f32, look: nightrust.look.Look, alpha: f32) needs { nightrust.gpu.Gpu } {
+    let white = nightrust.colour.white()
+    p.fill(rect(0.0, 0.0, w, h), 0.0, nightrust.colour.black(), alpha)
+    if cover is .Some(c) { cover_art(mut p, w, h, c, veil, alpha) }
+    let shown = if title.len() == 0 { "Nothing playing" } else { title.clone() }
+    let big = h * 0.034
+    let size = std.f32.min(big, big * w * 0.8 / std.f32.max(p.text_width(shown, ui(), big, 700), 1.0))
+    p.text(shown, ui(), w / 2.0, h * 0.735, size, 700, .Center, white, alpha)
+    p.text(artist, ui(), w / 2.0, h * 0.778, h * 0.02, 500, .Center, white, 0.72 * alpha)
+    let most = std.f32.min(w, h) * 0.03 * 1.25
+    if !look.you && !look.flat {
+        p.light(mouse, w, h, std.f32.max(h / 1080.0, 1.0))
+        p.behind(rect(0.0, h * 0.86 - most * 2.0, w, most * 4.0))
+    }
+    let shuffled = false
+    let again: nightrust.config.Repeat = .Off
+    let modes = false
+    if now.modes is .Some(m) { modes = true; shuffled = m.shuffle; again = m.again }
+    for s in buttons(w, h, modes) { button(mut p, s, now.playing, shuffled, again, mouse, look, alpha) }
+    if now.length > 0.0 { bar(mut p, w, h, now, mouse, look, alpha) }
+}
+
+fn button(mut p: nightrust.painter.Painter, b: Spot, playing: bool, shuffled: bool, again: nightrust.config.Repeat, mouse: nightrust.painter.Point, look: nightrust.look.Look, alpha: f32) needs { nightrust.gpu.Gpu } {
+    let r = b.r
+    let over = std.f32.hypot(mouse.x - b.x, mouse.y - b.y) < r
+    let area = rect(b.x - r, b.y - r, r * 2.0, r * 2.0)
+    let ground = nightrust.colour.rgb(0.09, 0.085, 0.08)
+    let main = b.button == .Toggle
+    // Expressive's play button is squarer while a song plays.
+    let corner = if look.you && main && playing { r * 0.56 } else { r }
+    let lit = (b.button == .Shuffle && shuffled) || (b.button == .Repeat && again != .Off)
+    let ink = if look.you { if main || lit { look.on_main } else { look.on_pick } } else if lit { look.accent } else { nightrust.colour.white() }
+    if look.you { p.fill(area, corner, if main || lit { look.main } else { look.pick }, alpha) }
+    else if look.flat { p.circle(b.x, b.y, r, ground, 0.72 * alpha) }
+    else { p.pane(area, r, ground, 0.35, alpha) }
+    if over { p.fill(area, corner, ink, 0.14 * alpha) }
+    let icon = match b.button {
+        .Previous => "\u{E892}"
+        .Next => "\u{E893}"
+        .Toggle => if playing { "\u{E769}" } else { "\u{E768}" }
+        .Shuffle => "\u{E8B1}"
+        .Repeat => if again == .One { "\u{E8ED}" } else { "\u{E8EE}" }
+        .Night => "\u{E708}"
+        .Close => "\u{E711}"
+    }
+    let s = r * 0.8
+    // Icon glyphs span the em box: baseline sits at 1.02 em, their middle half an em above.
+    p.text(icon, icons(), b.x, b.y - s * 0.52, s, 400, .Center, ink, 0.95 * alpha)
+    if lit { p.circle(b.x, b.y + r * 0.68, r * 0.07, ink, 0.95 * alpha) }
+}
+
+fn bar(mut p: nightrust.painter.Painter, w: f32, h: f32, now: Controls, mouse: nightrust.painter.Point, look: nightrust.look.Look, alpha: f32) needs { nightrust.gpu.Gpu } {
+    let white = nightrust.colour.white()
+    let b = progress(w, h)
+    let done = std.f32.clamp(now.at / now.length, 0.0, 1.0)
+    let near = now.seeks && (now.held || on_progress(w, h, mouse.x, mouse.y).is_some())
+    let thick = h * if near { 0.0065 } else { 0.0045 }
+    let color = if look.you { look.main } else { white }
+    p.fill(rect(b.left, b.mid - thick / 2.0, b.wide, thick), thick / 2.0, white, 0.24 * alpha)
+    p.fill(rect(b.left, b.mid - thick / 2.0, std.f32.max(b.wide * done, thick), thick), thick / 2.0, color, 0.95 * alpha)
+    if near { p.circle(b.left + b.wide * done, b.mid, h * 0.0085, color, alpha) }
+    let size = h * 0.0155
+    let y = b.mid - size * 0.68
+    p.text(clock(std.f32.min(now.at, now.length)), ui(), b.left - size, y, size, 500, .Right, white, 0.72 * alpha)
+    p.text(clock(now.length), ui(), b.left + b.wide + size, y, size, 500, .Left, white, 0.72 * alpha)
+}
+
+fn two(n: u32) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// A place in a song, as minutes and seconds.
+pub fn clock(at: f32) -> str {
+    let s = std.f32.max(at, 0.0).to_u32()
+    let low = two(s % 60)
+    if s >= 3600 {
+        let mid = two(s / 60 % 60)
+        "${s / 3600}:$mid:$low"
+    } else { "${s / 60}:$low" }
+}

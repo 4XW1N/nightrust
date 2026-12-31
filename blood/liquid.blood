@@ -1,0 +1,80 @@
+// Running blood as a lit surface: streams melt into one another, bulge at their heads and shine where they are wet.
+// Pure arithmetic on pixels, so it can be tested without a screen.
+namespace nightrust.liquid
+
+// One stream in pixels: its middle, where it starts and ends, and half its width.
+@derive(Copy, Eq, Show)
+pub struct Stream { pub x: f32, pub top: f32, pub bottom: f32, pub r: f32 }
+
+fn mix(a: f32, b: f32, k: f32) -> f32 { a + (b - a) * k }
+
+// How far a place is outside of all streams; below zero is inside. Streams that come close pull together.
+pub fn outside(streams: [Stream], x: f32, y: f32, melt: f32) -> f32 {
+    let d: f32 = 1000.0
+    for s in streams {
+        let dx = std.f32.abs(x - s.x)
+        if dx < s.r * 1.3 + melt + 2.0 {
+            // Thin where it has run on, heavy at the head.
+            let head = std.f32.clamp(1.0 - (s.bottom - y) / (s.r * 5.0), 0.0, 1.0)
+            let r = std.f32.min(s.r * mix(0.85, 1.18, head * head), s.bottom - s.top)
+            if r > 0.05 {
+                let away = std.f32.hypot(dx, y - std.f32.clamp(y, s.top, s.bottom)) - r
+                let near = std.f32.max(melt - std.f32.abs(d - away), 0.0) / melt
+                d = std.f32.min(d, away) - near * near * melt * 0.25
+            }
+        }
+    }
+    d
+}
+
+// The streams in a picture of w by h pixels, as BGRA with its opacity already in the colours. `t` moves the ripples.
+pub fn render(streams: [Stream], w: u64, h: u64, deep: f32, t: f32) -> Vec<u8> {
+    let far: Vec<f32> = Vec.filled(w * h, 1000.0)
+    let high: Vec<f32> = Vec.filled(w * h, 0.0)
+    for y in 0..h {
+        for x in 0..w {
+            let (px, py) = (x.to_f32() + 0.5, y.to_f32() + 0.5)
+            let d = outside(streams, px, py, deep * 0.7)
+            far[y * w + x] = d
+            if d < 0.0 {
+                let u = 1.0 - std.f32.min(-d / deep, 1.0)
+                let ripple = 1.0 + 0.07 * std.f32.sin(py / deep * 1.5 - t * 11.0 + px / deep * 0.6)
+                high[y * w + x] = deep * std.f32.sqrt(1.0 - u * u) * ripple
+            }
+        }
+    }
+    let out: Vec<u8> = Vec.filled(w * h * 4, 0)
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x
+            let a = std.f32.clamp(0.5 - far[i], 0.0, 1.0)
+            if a > 0.0 {
+                let left = high[if x > 0 { i - 1 } else { i }]
+                let right = high[if x + 1 < w { i + 1 } else { i }]
+                let up = high[if y > 0 { i - w } else { i }]
+                let down = high[if y + 1 < h { i + w } else { i }]
+                let gx = (left - right) * 0.5
+                let gy = (up - down) * 0.5
+                let nz = 1.0 / std.f32.sqrt(gx * gx + gy * gy + 1.0)
+                let nx = gx * nz
+                let ny = gy * nz
+                // Light from the upper left, and a faint one from below right that glows through the edge.
+                let lit = std.f32.max(nz * 0.62 - nx * 0.45 - ny * 0.64, 0.0)
+                let shine = std.f32.max(nz * 0.90 - nx * 0.25 - ny * 0.36, 0.0)
+                let wet = std.f32.pow(shine, 70.0) * 0.85 + std.f32.pow(shine, 14.0) * 0.10
+                let back = std.f32.max(nx * 0.65 + ny * 0.65, 0.0)
+                let glow = back * back * back * 0.22
+                let k = 0.12 + 0.88 * lit
+                let red = mix(0.13, 0.70, k) + glow + wet
+                let green = mix(0.0, 0.025, k) + wet * 0.82
+                let blue = mix(0.005, 0.04, k) + wet * 0.80
+                out[i * 4] = byte(blue * a)
+                out[i * 4 + 1] = byte(green * a)
+                out[i * 4 + 2] = byte(std.f32.min(red, 1.0) * a)
+                out[i * 4 + 3] = byte(a)
+            }
+        }
+    }
+    out
+}
+fn byte(v: f32) -> u8 { std.f32.round(std.f32.clamp(v, 0.0, 1.0) * 255.0).to_u8() }

@@ -1,0 +1,8 @@
+namespace nightrust.swap
+
+test "a program is started, and one that is missing is noticed" {
+    provide { std.Unsafe, Start, nightrust.start.Single } {
+        assert start("cmd.exe /c exit 0", 0x0800_0000)
+        assert !start("\"C:\\nightrust-is-not-here\\nightrust.exe\"", 0)
+    }
+}

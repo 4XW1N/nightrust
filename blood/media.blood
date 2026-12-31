@@ -1,0 +1,636 @@
+// Watches whatever Windows says is playing (Spotify, Apple Music, browsers, ...).
+namespace nightrust.media
+
+pub struct State {
+    pub track: Option<nightrust.lyrics.Track> = .None,
+    pub playing: bool = false,
+    // Song position in seconds as of `at`, itself in seconds of the clock.
+    pub position: f32 = 0.0,
+    pub at: f64 = 0.0,
+    pub song: Option<nightrust.lyrics.Song> = .None,
+    pub status: nightrust.lyrics.Status = .Idle,
+    pub cover: Option<Cover> = .None,
+    pub palette: Option<nightrust.colour.Palette> = .None,
+    // Counts up with every other song text or cover, so nobody has to copy them to see a change.
+    pub songs: u64 = 0,
+    pub covers: u64 = 0,
+    // This is our own YouTube Music player, which takes its commands directly.
+    pub own: bool = false,
+    // Whether it can jump to another place in the song.
+    pub seeks: bool = false,
+}
+
+// What our own YouTube Music player is doing.
+pub struct Own {
+    pub track: nightrust.lyrics.Track,
+    pub playing: bool,
+    pub position: f32,
+    pub at: f64,
+    // Address of the cover.
+    pub art: str,
+}
+
+enum Picture {
+    // The cover our own player names.
+    Named { track: nightrust.lyrics.Track, art: str },
+    // A larger one than the player's small cover, if it has any.
+    Larger { track: nightrust.lyrics.Track, small: Option<Cover> },
+}
+
+pub struct Media {
+    pub state: std.sync.Mutex<State>,
+    pub own: std.sync.Mutex<Option<Own>>,
+    pub commands: std.sync.Channel<nightrust.music.Command>,
+    texts: std.sync.Channel<nightrust.lyrics.Track>,
+    pictures: std.sync.Channel<Picture>,
+    // Whether to follow players other than the one in our own window.
+    pub others: std.sync.Atomic<bool>,
+    // Whether our window shows a music site that reports to Windows by itself.
+    pub site: std.sync.Atomic<bool>,
+    // Whether that site's sound is stuck, which Windows does not notice.
+    pub still: std.sync.Atomic<bool>,
+}
+
+pub fn media(others: bool) -> Media {
+    Media {
+        state: std.sync.Mutex.new(State {})
+        own: std.sync.Mutex.new(.None)
+        commands: std.sync.Channel.unbounded()
+        texts: std.sync.Channel.unbounded()
+        pictures: std.sync.Channel.unbounded()
+        others: std.sync.Atomic.new(others)
+        site: std.sync.Atomic.new(true)
+        still: std.sync.Atomic.new(false)
+    }
+}
+
+// Ends the watcher and its helpers, once they are done with what they are at.
+pub fn Media.stop(m: Media) {
+    std.sync.Channel.close(m.commands)
+    std.sync.Channel.close(m.texts)
+    std.sync.Channel.close(m.pictures)
+}
+
+pub fn Media.free(move m: Media) {
+    let Media { state, own, commands, texts, pictures, others, site, still } = move m
+    let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move own)
+    std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move texts)
+    std.sync.Channel.release(move pictures)
+    let _ = std.sync.Atomic.into_inner(move others)
+    let _ = std.sync.Atomic.into_inner(move site)
+    let _ = std.sync.Atomic.into_inner(move still)
+}
+
+pub fn seconds() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1e9 }
+
+struct Watcher {
+    manager: u64 = 0,
+    // Time spent playing this track, for players that report no position.
+    played: f32 = 0.0,
+    last: f64,
+    cover_tries: u32 = 0,
+    stall: Stall = Stall {},
+}
+
+// Song time that passed on the clock but was never heard.
+struct Stall {
+    // When the player last reported its position. A new report is right again by itself.
+    stamp: i64 = 0,
+    lost: f32 = 0.0,
+    still: bool = false,
+}
+
+// How long the page waits before it calls the sound stuck; the same as in sound.js.
+fn still_after() -> f32 { 1.5 }
+
+// Seconds to take off a position worked out from the report at `stamp`.
+fn Stall.off(mut s: Stall, stamp: i64, playing: bool, still: bool, dt: f32) -> f32 {
+    let began = still && !s.still
+    s.still = still
+    if stamp != s.stamp {
+        s.stamp = stamp
+        s.lost = 0.0
+    } else if playing && still {
+        // It had already been stuck for a while when it was noticed.
+        s.lost += if began { still_after() } else { std.f32.min(dt, 5.0) }
+    }
+    s.lost
+}
+
+// Follows the players until `stop`. Runs on a thread of its own.
+pub fn Media.watch(m: Media) needs { std.sys.Clock, Pictures, nightrust.gpu.Gpu, nightrust.winrt.Rt } {
+    com_init()
+    let w = Watcher { last: seconds() }
+    while true {
+        // Waking early for a command keeps the buttons responsive.
+        let command: Option<nightrust.music.Command> = match std.sync.Channel.recv_timeout(m.commands, 250_000_000) {
+            .Ok(c) => .Some(c)
+            .Err(.Closed) => { break }
+            .Err(_) => .None
+        }
+        try { w.poll(m, command)? } catch {
+            // The session went away mid-call, or the media service restarted.
+            nightrust.gpu.Broken { .. } => {
+                nightrust.gpu.release(w.manager)
+                w.manager = 0
+                m.clear()
+            }
+        }
+    }
+    nightrust.gpu.release(w.manager)
+}
+
+fn Media.clear(m: Media) {
+    std.sync.Mutex.with(m.state, { mut s =>
+        s.track = .None
+        s.playing = false
+        s.song = .None
+        s.cover = .None
+        s.palette = .None
+        s.status = .Idle
+        s.own = false
+        s.seeks = false
+        s.songs += 1
+        s.covers += 1
+    })
+}
+
+fn playing(session: u64) -> bool needs { nightrust.winrt.Rt, nightrust.gpu.Gpu } {
+    try {
+        let info = nightrust.winrt.given(session, 9)?
+        defer nightrust.gpu.release(info)
+        nightrust.winrt.whole(info, 7)? == 4
+    } catch { nightrust.gpu.Broken { .. } => false }
+}
+
+fn properties(session: u64) -> u64 needs { nightrust.winrt.Rt, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    nightrust.winrt.result(nightrust.winrt.given(session, 7)?)?
+}
+
+// How much a session deserves to be followed.
+fn rank(session: u64, site: bool) -> u32 needs { nightrust.winrt.Rt, nightrust.gpu.Gpu } {
+    let music: u32 = match session_kind(session, site) {
+        .Browser => {
+            try {
+                let p = properties(session)?
+                defer nightrust.gpu.release(p)
+                if nightrust.winrt.text(p, 10)?.is_empty() { 0 } else { 1 }
+            } catch { nightrust.gpu.Broken { .. } => 0 }
+        }
+        .Own => 4
+        .Spotify => 3
+        .YouTubeMusic => 3
+        _ => 2
+    }
+    if playing(session) { music + 10 } else { music }
+}
+
+// The session to follow, or 0: playing beats paused, then our own player, then music apps beat browser tabs, and tabs that
+// name an album beat plain videos. Ties go to the one Windows calls current.
+fn Watcher.session(mut w: Watcher, m: Media) -> u64 needs { nightrust.winrt.Rt, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    if w.manager == 0 {
+        let statics = nightrust.winrt.factory("Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager", "2050c4ee-11a0-57de-aed7-c97c70338245")?
+        defer nightrust.gpu.release(statics)
+        w.manager = nightrust.winrt.result(nightrust.winrt.given(statics, 6)?)?
+    }
+    let others = std.sync.Atomic.load(m.others, .Relaxed)
+    let site = std.sync.Atomic.load(m.site, .Relaxed)
+    let all: Vec<u64> = []
+    let current = try { nightrust.winrt.object(w.manager, 6)? } catch { nightrust.gpu.Broken { .. } => 0 }
+    if current != 0 { all.push(current) }
+    let list = try { nightrust.winrt.given(w.manager, 7)? } catch { e => {
+        nightrust.gpu.release(current)
+        fail e
+    } }
+    let n = try { nightrust.winrt.whole(list, 7)? } catch { nightrust.gpu.Broken { .. } => 0 }
+    for i in 0..n {
+        let s: u64 = 0
+        if nightrust.winrt.Rt.nth(nightrust.gpu.at(list, 6), list, i, mut s) >= 0 && s != 0 { all.push(s) }
+    }
+    nightrust.gpu.release(list)
+
+    let kept: Vec<u64> = []
+    for s in all {
+        let keep = match session_kind(s, site) {
+            // What we tell Windows ourselves is no news.
+            .Nightrust => false
+            .Own => true
+            _ => others
+        }
+        if keep { kept.push(s) } else { nightrust.gpu.release(s) }
+    }
+    if kept.len() < 2 { return if kept.is_empty() { 0 } else { kept[0] } }
+    let best: u64 = 0
+    let most: u32 = 0
+    for s in kept {
+        let r = rank(s, site)
+        // Only a better one replaces the first.
+        if best == 0 || r > most {
+            nightrust.gpu.release(best)
+            best = s
+            most = r
+        } else {
+            nightrust.gpu.release(s)
+        }
+    }
+    best
+}
+
+fn Watcher.poll(mut w: Watcher, m: Media, command: Option<nightrust.music.Command>) needs { std.sys.Clock, Pictures, nightrust.winrt.Rt, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    // Our own player comes first, unless it is paused and something else plays.
+    let own = std.sync.Mutex.with(m.own, { mut o => o.clone() })
+    if own is .Some(o) {
+        if o.playing {
+            w.follow_own(m, o)
+            return
+        }
+    }
+    let session = try { w.session(m)? } catch { e => {
+        if own is .None { fail e }
+        nightrust.gpu.release(w.manager)
+        w.manager = 0
+        0
+    } }
+    if own is .Some(o) {
+        if session == 0 || !playing(session) {
+            nightrust.gpu.release(session)
+            w.follow_own(m, o)
+            return
+        }
+    }
+    if session == 0 {
+        m.clear()
+        return
+    }
+    defer nightrust.gpu.release(session)
+    if command is .Some(c) {
+        // A player that refuses is left alone.
+        try { obey(session, c)? } catch { nightrust.gpu.Broken { .. } => () }
+    }
+    w.follow(m, session)?
+}
+
+fn obey(session: u64, c: nightrust.music.Command) needs { nightrust.winrt.Rt, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let op = match c {
+        .Toggle => nightrust.winrt.given(session, 20)?
+        .Next => nightrust.winrt.given(session, 16)?
+        .Previous => nightrust.winrt.given(session, 17)?
+        .Seek { to } => {
+            let line = nightrust.winrt.given(session, 8)?
+            defer nightrust.gpu.release(line)
+            let start = nightrust.winrt.long(line, 6)?
+            let out: u64 = 0
+            let place = start + (std.f64.max(to.to_f64(), 0.0) * 1e7).to_i64()
+            nightrust.gpu.ok(nightrust.winrt.Rt.move_to(nightrust.gpu.at(session, 24), session, place, mut out))?
+            out
+        }
+    }
+    nightrust.winrt.finish(op)?
+}
+
+fn Watcher.follow(mut w: Watcher, m: Media, session: u64) needs { std.sys.Clock, Pictures, nightrust.winrt.Rt, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let props = properties(session)?
+    defer nightrust.gpu.release(props)
+    let line = nightrust.winrt.given(session, 8)?
+    defer nightrust.gpu.release(line)
+    let info = nightrust.winrt.given(session, 9)?
+    defer nightrust.gpu.release(info)
+    let plays = nightrust.winrt.whole(info, 7)? == 4
+    let start = nightrust.winrt.long(line, 6)?
+    let duration = secs(nightrust.winrt.long(line, 7)? - start)
+    let track = nightrust.lyrics.Track {
+        title: nightrust.winrt.text(props, 6)?
+        artist: nightrust.winrt.text(props, 9)?
+        album: nightrust.winrt.text(props, 10)?
+        duration: duration.to_f32()
+    }
+    if track.title.is_empty() {
+        m.clear()
+        return
+    }
+
+    let now = seconds()
+    let dt = (now - w.last).to_f32()
+    let ours = session_kind(session, std.sync.Atomic.load(m.site, .Relaxed)) is .Own
+    let still = ours && std.sync.Atomic.load(m.still, .Relaxed)
+    let changed = m.change(track)
+    if changed is .Track {
+        w.played = 0.0
+        w.cover_tries = 0
+    }
+
+    // Players report position only now and then, stamped with when it was true.
+    let position: f64 = 0.0
+    if duration > 0.0 {
+        position = secs(nightrust.winrt.long(line, 10)? - start)
+        if plays {
+            let stamp = nightrust.winrt.long(line, 11)?
+            let lost = w.stall.off(stamp, plays, still, dt).to_f64()
+            let age = std.f64.max(secs(nightrust.winrt.clock() - stamp) - lost, 0.0)
+            if age < duration { position += age * rate(info) }
+        }
+        position = std.f64.min(position, duration)
+    } else {
+        // No timeline at all: assume the song started when it first showed up.
+        if plays && !still { w.played += dt }
+        position = w.played.to_f64()
+    }
+    w.last = now
+
+    let seeks = duration > 0.0 && can_seek(info)
+    std.sync.Mutex.with(m.state, { mut s => s.seeks = seeks })
+    m.report(track, plays && !still, position.to_f32(), now, false, changed)
+
+    // Cover art also tends to lag behind the title.
+    let missing = std.sync.Mutex.with(m.state, { mut s => s.cover is .None })
+    if missing && w.cover_tries < 20 {
+        w.cover_tries += 1
+        let small: Option<Cover> = try { .Some(read_cover(props)?) } catch { nightrust.gpu.Broken { .. } => .None }
+        if small is .Some(c) {
+            m.show(c, true)
+            let _ = std.sync.Channel.send(m.pictures, .Larger { track: track.clone(), small: .Some(c.clone()) })
+        } else if w.cover_tries == 20 {
+            let _ = std.sync.Channel.send(m.pictures, .Larger { track: track.clone(), small: .None })
+        }
+    }
+}
+
+fn secs(d: i64) -> f64 { d.to_f64() / 1e7 }
+
+// How fast it plays; players may leave it out.
+fn rate(info: u64) -> f64 needs { nightrust.winrt.Rt, nightrust.gpu.Gpu } {
+    try {
+        let r = nightrust.winrt.given(info, 10)?
+        defer nightrust.gpu.release(r)
+        let v: f64 = 1.0
+        nightrust.gpu.ok(nightrust.winrt.Rt.real(nightrust.gpu.at(r, 6), r, mut v))?
+        v
+    } catch { nightrust.gpu.Broken { .. } => 1.0 }
+}
+
+fn can_seek(info: u64) -> bool needs { nightrust.winrt.Rt, nightrust.gpu.Gpu } {
+    try {
+        let c = nightrust.winrt.given(info, 6)?
+        defer nightrust.gpu.release(c)
+        nightrust.winrt.flag(c, 20)?
+    } catch { nightrust.gpu.Broken { .. } => false }
+}
+
+// The small picture a player hands to Windows.
+fn read_cover(props: u64) -> Cover needs { Pictures, nightrust.winrt.Rt, nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let thumb = nightrust.winrt.given(props, 15)?
+    defer nightrust.gpu.release(thumb)
+    let opened = nightrust.winrt.result(nightrust.winrt.given(thumb, 6)?)?
+    defer nightrust.gpu.release(opened)
+    let stream = nightrust.gpu.ask(opened, "905a0fe1-bc53-11df-8c49-001e4fc686da")?
+    defer nightrust.gpu.release(stream)
+    let size = nightrust.winrt.object(stream, 6)?
+    if size == 0 || size > 50_000_000 { fail nightrust.gpu.Broken { code: -3 } }
+    let input = nightrust.gpu.ask(opened, "905a0fe2-bc53-11df-8c49-001e4fc686da")?
+    defer nightrust.gpu.release(input)
+    let readers = nightrust.winrt.factory("Windows.Storage.Streams.DataReader", "d7527847-57da-4e15-914c-06806699a098")?
+    defer nightrust.gpu.release(readers)
+    let reader: u64 = 0
+    nightrust.gpu.ok(nightrust.winrt.Rt.from_object(nightrust.gpu.at(readers, 6), readers, input, mut reader))?
+    defer nightrust.gpu.release(reader)
+    let op: u64 = 0
+    nightrust.gpu.ok(nightrust.winrt.Rt.nth(nightrust.gpu.at(reader, 29), reader, size.to_u32(), mut op))?
+    nightrust.winrt.finish(op)?
+    let bytes = std.Vec.zeroed_u8(size)
+    nightrust.gpu.ok(nightrust.winrt.Rt.bytes(nightrust.gpu.at(reader, 14), reader, size.to_u32(), mut bytes))?
+    decode(bytes)?
+}
+
+enum Change { None, Duration, Track }
+
+fn same_song(a: nightrust.lyrics.Track, b: nightrust.lyrics.Track) -> bool { a.title == b.title && a.artist == b.artist }
+
+fn Media.change(m: Media, track: nightrust.lyrics.Track) -> Change {
+    // The duration often arrives a moment after the title, so it alone must not restart the
+    // position clock, but it does deserve a better-informed lyrics search.
+    std.sync.Mutex.with(m.state, { mut s =>
+        if s.track is .Some(t) {
+            if !same_song(t, track) { .Track } else if std.f32.abs(t.duration - track.duration) > 1.0 { .Duration } else { .None }
+        } else { .Track }
+    })
+}
+
+// Passes on what is playing, and looks for lyrics when that is something new.
+fn Media.report(m: Media, track: nightrust.lyrics.Track, playing: bool, position: f32, at: f64, own: bool, changed: Change) {
+    std.sync.Mutex.with(m.state, { mut s =>
+        s.playing = playing
+        s.position = position
+        s.at = at
+        s.own = own
+        if own { s.seeks = true }
+        if !(changed is .None) {
+            s.track = .Some(track.clone())
+            s.song = .None
+            s.songs += 1
+            s.status = .Searching
+        }
+        if changed is .Track {
+            s.cover = .None
+            s.palette = .None
+            s.covers += 1
+        }
+    })
+    if !(changed is .None) { let _ = std.sync.Channel.send(m.texts, track.clone()) }
+}
+
+// Shows a cover, with its colours too when asked or when there are none yet.
+fn Media.show(m: Media, c: Cover, colours: bool) {
+    let p = nightrust.colour.from_cover(c.bgra)
+    std.sync.Mutex.with(m.state, { mut s =>
+        if colours || s.palette is .None { s.palette = .Some(p) }
+        s.cover = .Some(c.clone())
+        s.covers += 1
+    })
+}
+
+fn Watcher.follow_own(mut w: Watcher, m: Media, o: Own) needs { std.sys.Clock } {
+    w.last = seconds()
+    let changed = m.change(o.track)
+    m.report(o.track, o.playing, o.position, o.at, true, changed)
+    if changed is .Track { let _ = std.sync.Channel.send(m.pictures, .Named { track: o.track.clone(), art: o.art.clone() }) }
+}
+
+// Whether this is still the song being played.
+fn Media.current(m: Media, t: nightrust.lyrics.Track) -> bool {
+    std.sync.Mutex.with(m.state, { mut s => if s.track is .Some(now) { same_song(now, t) } else { false } })
+}
+
+// Finds lyrics for whatever `watch` comes across, until `stop`. A few of these run side by side, so one slow search
+// doesn't hold up the next song.
+pub fn Media.find_texts(m: Media, dir: str) needs { nightrust.web.Web, std.sys.Fs, nightrust.segment.Icu } {
+    let job: Option<nightrust.lyrics.Track> = .None
+    let tries: u64 = 0
+    while true {
+        let track = if job is .Some(t) { t.clone() } else {
+            tries = 0
+            try { std.sync.Channel.recv(m.texts)? } catch { std.sync.ChannelClosed { .. } => { return } }
+        }
+        job = .None
+        let current = std.sync.Mutex.with(m.state, { mut s => s.track == .Some(track.clone()) })
+        // Skipped to another song meanwhile.
+        if !current { continue }
+        let found: Option<nightrust.lyrics.Song> = .None
+        let offline = false
+        try { found = nightrust.lyrics.fetch(track, dir)? } catch { nightrust.web.Unreachable { .. } => { offline = true } }
+        std.sync.Mutex.with(m.state, { mut s =>
+            if s.track == .Some(track.clone()) {
+                if offline {
+                    s.status = .Offline
+                } else if found is .Some(g) {
+                    s.status = .Found { word_sync: g.word_sync, loose: g.loose }
+                    s.song = .Some(g.clone())
+                    s.songs += 1
+                } else {
+                    s.status = .Missing
+                }
+            }
+        })
+        if !offline || tries >= 3 { continue }
+        // Another try later, unless there is another song by then.
+        match std.sync.Channel.recv_timeout(m.texts, 3_000_000_000 << tries) {
+            .Ok(next) => {
+                job = .Some(next.clone())
+                tries = 0
+            }
+            .Err(.Closed) => { return }
+            .Err(_) => {
+                job = .Some(track.clone())
+                tries += 1
+            }
+        }
+    }
+}
+
+// The same for covers.
+pub fn Media.find_pictures(m: Media) needs { nightrust.web.Web, nightrust.web.WinHttp, std.sys.Clock, Pictures, nightrust.gpu.Gpu, std.tasks.Tasks } {
+    com_init()
+    let job: Option<Picture> = .None
+    let tries: u64 = 0
+    while true {
+        let p = if job is .Some(j) { j.clone() } else {
+            tries = 0
+            try { std.sync.Channel.recv(m.pictures)? } catch { std.sync.ChannelClosed { .. } => { return } }
+        }
+        job = .None
+        let again = match p {
+            .Named { track, art } => {
+                m.named(track, art)
+                false
+            }
+            .Larger { track, small } => m.larger(track, small)
+        }
+        if !again || tries >= 2 { continue }
+        match std.sync.Channel.recv_timeout(m.pictures, 4_000_000_000 << tries) {
+            .Ok(next) => {
+                job = .Some(next.clone())
+                tries = 0
+            }
+            .Err(.Closed) => { return }
+            .Err(_) => {
+                job = .Some(p.clone())
+                tries += 1
+            }
+        }
+    }
+}
+
+fn Media.named(m: Media, track: nightrust.lyrics.Track, art: str) needs { nightrust.web.Web, nightrust.web.WinHttp, std.sys.Clock, Pictures, nightrust.gpu.Gpu, std.tasks.Tasks } {
+    if !m.current(track) { return }
+    let cover: Option<Cover> = try { .Some(nightrust.artwork.download(nightrust.library.sized(art, 1000))?) } catch { nightrust.web.Unreachable { .. } => .None }
+    // Videos only have a still, so the song's real cover is worth a look.
+    let good = if cover is .Some(c) { c.w == c.h && c.w >= 400 } else { false }
+    if !good && m.current(track) {
+        let real: Option<Cover> = try { nightrust.artwork.fetch(track, cover)? } catch { nightrust.web.Unreachable { .. } => .None }
+        if real is .Some(_) { cover = real }
+    }
+    if cover is .Some(c) { if m.current(track) { m.show(c, true) } }
+}
+
+// Swaps the player's small cover for a large one once it is found. Colours stay as they were. True asks for another try.
+fn Media.larger(m: Media, first: nightrust.lyrics.Track, small: Option<Cover>) -> bool needs { nightrust.web.Web, nightrust.web.WinHttp, std.sys.Clock, Pictures, nightrust.gpu.Gpu, std.tasks.Tasks } {
+    if !m.current(first) { return false }
+    // The title and artist, as the reported length can still change.
+    let track = std.sync.Mutex.with(m.state, { mut s => s.track.clone() }) ?? first.clone()
+    let big: Option<Cover> = .None
+    try { big = nightrust.artwork.fetch(track, small)? } catch { nightrust.web.Unreachable { .. } => { return m.current(first) } }
+    if big is .Some(c) { if m.current(first) { m.show(c, false) } }
+    false
+}
+
+@derive(Eq, Show)
+enum Kind {
+    // The music site in our own window.
+    Own,
+    // Our own YouTube Music player, followed without going through Windows.
+    Nightrust,
+    Spotify,
+    YouTubeMusic,
+    Browser,
+    Other,
+}
+
+// Windows names every app built on WebView2 "msedgewebview2.exe", our own window
+// included, so that name only counts as music while the window is open.
+fn session_kind(session: u64, site: bool) -> Kind needs { nightrust.winrt.Rt, nightrust.gpu.Gpu } {
+    let id = try { nightrust.winrt.text(session, 6)? } catch { nightrust.gpu.Broken { .. } => { return .Other } }
+    if site && std.text.ascii_lower_str(id) == "msedgewebview2.exe" && nightrust.winrt.Rt.window(nightrust.web.wide("nightrust-window"), 0) != 0 { return .Own }
+    kind(id)
+}
+
+// Recognises a player from the app id Windows gives it.
+fn kind(name: str) -> Kind {
+    let id = std.text.lower(name)
+    // The installed web app keeps its long id in Chrome, Edge and Brave.
+    if id.contains("nightrust") { return .Nightrust }
+    if id.contains("youtube-music") || id.contains("youtubemusic") || id.contains("cinhimbnkkaeohfgghhklpknlkffjgod") { return .YouTubeMusic }
+    if id.contains("spotify") { return .Spotify }
+    for b in ["chrome", "edge", "firefox", "308046b0af4a39cb", "brave", "opera", "vivaldi", "zen", "chromium"] {
+        if id.contains(b) { return .Browser }
+    }
+    .Other
+}
+
+// What is detected, on one line, for checking a player.
+pub fn State.line(s: State, now: f64) -> str {
+    let t = s.position + if s.playing { (now - s.at).to_f32() } else { 0.0 }
+    let word = ""
+    if s.song is .Some(g) { for w in g.words { if w.start <= t { word = w.text.clone() } } }
+    let cover = if s.cover is .Some(c) { "${c.w}x${c.h}" } else { "none" }
+    let track = s.track ?? nightrust.lyrics.Track {}
+    let status = match s.status {
+        .Idle => "Idle"
+        .Searching => "Searching"
+        .Found { word_sync, loose } => "Found(words $word_sync, loose $loose)"
+        .Missing => "Missing"
+        .Offline => "Offline"
+    }
+    "t=$t playing=${s.playing} cover=$cover $status | ${track.title} | ${track.artist} | ${track.duration} | $word"
+}
+
+// Prints what is detected twice a second, for checking a player from the command line. `dir` keeps the lyrics.
+pub fn report(seconds: u32, others: bool, dir: str) needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs, Pictures, nightrust.gpu.Gpu, nightrust.winrt.Rt, nightrust.web.Web, nightrust.web.WinHttp, nightrust.segment.Icu, std.tasks.Tasks } {
+    let m = media(others)
+    scope {
+        let watching = fork { m.watch() }
+        let texts = fork { m.find_texts(dir) }
+        let pictures = fork { m.find_pictures() }
+        for _ in 0..seconds * 2 {
+            std.sys.Clock.sleep(std.time.millis(500))
+            let unix = nightrust.winrt.clock().to_f64() / 1e7 - 11644473600.0
+            let line = std.sync.Mutex.with(m.state, { mut s => s.clone() }).line(nightrust.media.seconds())
+            std.sys.Stdio.write_out("$unix $line\n") ?? ()
+        }
+        m.stop()
+        std.tasks.Task.join_ok(move watching)
+        std.tasks.Task.join_ok(move texts)
+        std.tasks.Task.join_ok(move pictures)
+    }
+    Media.free(move m)
+}

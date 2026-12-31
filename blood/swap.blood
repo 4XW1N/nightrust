@@ -1,0 +1,49 @@
+// NightRust is installed twice: written in Rust and written in Blood. The settings switch between them.
+//
+// nightrust.exe, the one written in Rust, is always the one that is started. It opens this one when Blood is
+// chosen, so shortcuts, starting with Windows and updates never need to know which is in use.
+namespace nightrust.swap
+
+pub extern service Start {
+    fn run(name: u64, @ptr mut line: [u16], own: u64, thread: u64, inherit: i32, flags: u32, env: u64, folder: u64, @ptr how: [u64], @ptr mut made: [u64]) -> i32 = "CreateProcessW"
+    fn set_job(job: u64, what: i32, @ptr from: [u64], size: u32) -> i32 = "SetInformationJobObject"
+}
+
+fn zeros(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _i in 0..n { out.push(0) }
+    out
+}
+
+/// Starts a program and does not wait for it. False when Windows refuses.
+pub fn start(line: str, flags: u32) -> bool needs { Start, nightrust.start.Single } {
+    let wide = nightrust.web.wide(line)
+    let how = zeros(13)
+    how[0] = 104
+    let made = zeros(3)
+    if Start.run(0, mut wide, 0, 0, 0, flags, 0, 0, how, mut made) == 0 { return false }
+    let _ = nightrust.start.Single.close(made[0])
+    let _ = nightrust.start.Single.close(made[1])
+    true
+}
+
+// Whether a program may be started outside the group whose memory is limited, if it asks for that.
+fn let_go(job: u64, on: bool) needs { Start } {
+    if job == 0 { return }
+    let info = zeros(18)
+    if on { info[2] = 0x800 }
+    let _ = Start.set_job(job, 9, info, 144)
+}
+
+/// Starts nightrust.exe. It opens the version chosen in the saved settings once this one has ended.
+/// `job` is the group of `nightrust.limit.begin`.
+pub fn restart(job: u64) -> bool needs { Start, nightrust.start.Single, nightrust.desktop.Screens, nightrust.limit.Processes } {
+    let exe = nightrust.desktop.starter()
+    if exe.is_empty() { return false }
+    let line = "\"$exe\" --after ${nightrust.limit.Processes.my_id()}"
+    // Outside the group, or every switch would put a group inside the last one.
+    let_go(job, true)
+    let done = start(line, 0x0100_0000) || start(line, 0)
+    let_go(job, false)
+    done
+}

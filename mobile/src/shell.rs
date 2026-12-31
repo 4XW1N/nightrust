@@ -365,7 +365,7 @@ impl Player {
         let (text, buttons): (&[&str], _) = if self.access == Access::Denied {
             (
                 &[
-                    "To show lyrics, NightRust needs to see which",
+                    "To show lyrics, Nightline needs to see which",
                     "song is playing. Android calls this",
                     "“notification access”. Nothing is sent anywhere",
                     "except the song’s name, to find its lyrics.",
@@ -597,7 +597,7 @@ mod tests {
                 (p.access, p.size) = (Access::Nothing, (w, h));
                 p
             };
-            for at in [0.0, 1.0, 2.0] {
+            for at in [0.0, 1.0, 2.0, 2.9] {
                 let mut p = fresh();
                 p.introduce();
                 p.shell.intro = at;
@@ -613,7 +613,7 @@ mod tests {
             while p.shell.step(0.02) {
                 p.frame(w, h, 0.0, false);
                 n += 1;
-                assert!(n < 120);
+                assert!(n < 160);
             }
             assert!(n > 20 && !p.shell.step(0.02));
             p.introduce();

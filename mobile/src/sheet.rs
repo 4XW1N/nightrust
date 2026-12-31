@@ -462,7 +462,7 @@ impl Player {
             }
             Part::News => {
                 let s = match &*self.update.lock().unwrap() {
-                    State::Available(r) => format!("Update to NightRust {}", r.version),
+                    State::Available(r) => format!("Update to Nightline {}", r.version),
                     State::Downloading(k) => format!("Downloading… {:.0}%", k * 100.0),
                     _ => "Install the update".into(),
                 };

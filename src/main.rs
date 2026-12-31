@@ -22,6 +22,7 @@ mod scene;
 mod session;
 mod shot;
 mod styles;
+mod swap;
 mod update;
 mod web;
 
@@ -620,6 +621,8 @@ struct App {
     awake: bool,
     autostart: bool,
     quit: bool,
+    /// Why the Blood version cannot be chosen, shown under its switch.
+    no_blood: Option<&'static str>,
 }
 
 fn create_window(class: PCWSTR, title: PCWSTR, ex: WINDOW_EX_STYLE, style: WINDOW_STYLE, parent: Option<HWND>, r: RECT) -> Result<HWND> {
@@ -726,6 +729,7 @@ impl App {
                 awake: false,
                 autostart: autostart(),
                 quit: false,
+                no_blood: None,
             };
             app.tray(NIM_ADD);
             Ok(app)
@@ -1060,7 +1064,9 @@ impl App {
             };
             PANEL_HWND.set(panel);
             LIBRARY_HWND.set(library);
-            self.window = Some(Window { main, panel, shown: true, drawing: true, border: DWMWA_COLOR_DEFAULT, surface: None, scale, ui: Panel::default(), library, library_surface: None, library_ui: Library::default(), library_drawn: None, library_dirty: false });
+            let mut ui = Panel::default();
+            ui.no_blood = self.no_blood;
+            self.window = Some(Window { main, panel, shown: true, drawing: true, border: DWMWA_COLOR_DEFAULT, surface: None, scale, ui, library, library_surface: None, library_ui: Library::default(), library_drawn: None, library_dirty: false });
             if std::mem::take(&mut self.launch) {
                 self.reveal = Some((Reveal::new(), None));
                 REVEALING.set(true);
@@ -1497,6 +1503,14 @@ impl App {
         }
     }
 
+    /// Says below the choice why Blood can't be used.
+    fn no_blood(&mut self, why: &'static str) {
+        self.no_blood = Some(why);
+        if let Some(w) = &mut self.window {
+            w.ui.no_blood = Some(why);
+        }
+    }
+
     fn run_updates(&mut self) {
         if self.cfg.check_updates && self.update_checked.is_none_or(|t| t.elapsed() > DAY) {
             self.update_checked = Some(Instant::now());
@@ -1769,6 +1783,17 @@ impl App {
                 }
                 Action::CheckUpdate => update::check(&self.update),
                 Action::InstallUpdate => update::install(&self.update),
+                Action::Blood => {
+                    self.cfg.blood = true;
+                    self.cfg.save();
+                    if swap::restart().is_ok() {
+                        self.quit = true;
+                    } else {
+                        self.cfg.blood = false;
+                        self.cfg.save();
+                        self.no_blood("NightRust could not start again");
+                    }
+                }
                 Action::SpotifyCheck => self.reopen_web(),
                 Action::BlockAds if self.cfg.built_in() => self.reopen_web(),
                 Action::BlockAds => web::block_ads(self.cfg.block_ads, |n| push(Event::Web(n))),
@@ -1869,6 +1894,12 @@ fn main() {
     if args.first().is_some_and(|a| a == "--now") {
         return media::report(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(10));
     }
+    let args = swap::wait(args);
+    let mut cfg = Config::load();
+    let wanted_blood = cfg.blood;
+    if swap::handed_over(&mut cfg, &args) {
+        return;
+    }
     unsafe {
         // For trying the reveal out where Windows keeps movement off, beside a NightRust that is open.
         let trying = std::env::var_os("NIGHTRUST_REVEAL").is_some();
@@ -1882,10 +1913,10 @@ fn main() {
             return;
         }
         update::tidy();
-        let cfg = Config::load();
         limit::start(cfg.memory_limit);
         match App::new(cfg) {
             Ok(mut app) => {
+                app.no_blood = swap::missing().or(wanted_blood.then_some("The Blood version could not start"));
                 let hidden = args.iter().any(|a| a == "--background");
                 app.launch = reveal::wanted(hidden, app.cfg.animations, motion::wanted_by_windows(), trying);
                 if !hidden {

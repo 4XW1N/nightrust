@@ -1,0 +1,165 @@
+namespace nightrust.update
+
+fn reply(tag: str, url: str, digest: str) -> str {
+    let q = "\""
+    let out = "{\"tag_name\":\""
+    out.push(tag)
+    out.push("\",\"assets\":[{\"name\":\"other.zip\",\"browser_download_url\":\"\",\"size\":1,\"digest\":null},{\"name\":\"nightrust-setup-9.exe\",\"browser_download_url\":\"")
+    out.push(url)
+    out.push("\",\"size\":5,\"digest\":")
+    if digest == "null" { out.push("null") } else {
+        out.push(q)
+        out.push(digest)
+        out.push(q)
+    }
+    out.push("}]}")
+    out
+}
+
+fn refused(json: str) -> bool {
+    try {
+        let _ = newer(json, "1.0.0")?
+        false
+    } catch { Problem { .. } => true }
+}
+
+fn there(tag: str) -> str { "${files()}$tag/nightrust-setup-9.exe" }
+
+test "only newer versions are offered" {
+    let json = reply("v1.10", there("v1.10"), "sha256:AB")
+    let .Some(r) = newer(json, "1.9.3")? else { assert false }
+    assert r.version == "1.10"
+    assert r.sha256 == "ab"
+    assert newer(json, "1.10.0")? == .None
+    assert newer(json, "2.0.0")? == .None
+    assert refused(reply("next", there("next"), "sha256:AB"))
+}
+
+test "both names are accepted" {
+    let old = reply("v9", there("v9"), "sha256:AB")
+    assert newer(old, "1.0.0")? != .None
+    let now = std.text.replace(old, "nightrust-setup-", "nightline-setup-")
+    assert now != old && newer(now, "1.0.0")? != .None
+    assert refused(std.text.replace(old, "nightrust-setup-", "someone-"))
+}
+
+test "version numbers" {
+    assert number("v1.2") == number("1.2.0")
+    assert number("1.2.3.4") == .None
+    assert number("1..2") == .None
+    assert number("") == .None
+    assert number("99999999999999999999") == .None
+}
+
+test "setups without a checksum or from elsewhere are refused" {
+    assert refused(reply("v9", there("v9"), "null"))
+    assert refused(reply("v9", there("v9"), "md5:AB"))
+    assert refused(reply("v9", "https://example.com/x.exe", "sha256:AB"))
+}
+
+test "checksums" {
+    provide { std.Unsafe, System } {
+        let abc = std.bytes.of_str("abc")
+        assert sha256(abc.view_of()) == .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        let r = Release { version: "9", url: there("v9"), size: 3, sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" }
+        assert right(r, abc.view_of())
+        let abd = std.bytes.of_str("abd")
+        assert !right(r, abd.view_of())
+        let longer = std.bytes.of_str("abcd")
+        assert !right(r, longer.view_of())
+    }
+}
+
+test "damaged answers are never installed" {
+    let good = reply("v9.9", there("v9.9"), "sha256:AB")
+    let with: Vec<str> = ["", "\"", "}", "0", "-", "é", "null", "../"]
+    let offered: u32 = 0
+    for at in 0..good.len() {
+        for w in with {
+            let t = good[0..at].clone()
+            t.push(w)
+            t.push(good[at + 1..good.len()])
+            let found: Option<Release> = try { newer(t, "1.0.0")? } catch { Problem { .. } => .None }
+            if found is .Some(r) {
+                offered += 1
+                assert r.url.starts_with(files()) && r.size <= most()
+            }
+        }
+    }
+    assert offered > 0
+}
+
+test "online: GitHub is asked for the newest version" {
+    provide { std.Unsafe, std.sys.Clock.Live, nightrust.web.WinHttp, nightrust.web.Web.Windows } {
+        let ok = match check() {
+            .Current => true
+            .Available { .. } => true
+            _ => false
+        }
+        assert ok
+    }
+}
+
+layer Answers(text: str): nightrust.web.Web {
+    fn get(host: str, path: str, ms: u32) -> Option<str> fails { nightrust.web.Unreachable } { .Some(text.clone()) }
+}
+
+fn made_up() -> Release {
+    Release { version: "9", url: there("v9"), size: 3, sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" }
+}
+
+test "nothing is started twice" {
+    provide { Answers(reply("v99.0", there("v99.0"), "sha256:AB")) } {
+        let u = updates()
+        assert u.now() == .Unknown
+        // Nothing to install yet.
+        assert u.may_install() == .None && u.now() == .Unknown
+        for busy in [State.Checking, State.Downloading { share: 0.5 }, State.Installing] {
+            u.set(busy)
+            u.check()
+            assert u.now() == busy
+            assert u.may_install() == .None && u.now() == busy
+        }
+        for idle in [State.Unknown, State.Current, State.Failed { why: "x" }] {
+            u.set(idle)
+            u.check()
+            assert u.now() is .Available { .. }
+        }
+        assert u.may_install() is .Some(_)
+        assert u.now() == State.Downloading { share: 0.0 }
+        assert u.may_install() == .None
+        u.free()
+    }
+}
+
+test "the setup is kept until it is tidied up" {
+    provide { std.Unsafe, System, std.sys.MemFs } {
+        let abc = std.bytes.of_str("abc")
+        let abd = std.bytes.of_str("abd")
+        // No folder yet.
+        tidy("/new/update")
+        let refused = try {
+            let _ = keep(made_up(), abd.view_of(), "/new/update")?
+            false
+        } catch { Problem { why } => why == "The download is damaged. Try again." }
+        assert refused && !std.sys.Fs.exists(setup("/new/update"))?
+        let file = keep(made_up(), abc.view_of(), "/new/update")?
+        assert file == setup("/new/update") && std.sys.Fs.exists(file)?
+        std.sys.Fs.write_atomic("/new/update/other.exe", "x")?
+        tidy("/new/update")
+        assert !std.sys.Fs.exists(file)?
+        assert std.sys.Fs.exists("/new/update/other.exe")?
+    }
+}
+
+test "where updates lie" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("LOCALAPPDATA", "C:\\local")])?) } {
+        assert std.text.replace(file(), "\\", "/") == "C:/local/nightrust/update/nightline-setup-update.exe"
+    }
+}
+
+test "lost downloads say why" {
+    assert lost("github.com sent too much") == "The download is not the right file"
+    assert lost("github.com took too long") == "The download was interrupted"
+    assert lost("github.com answered 500") == "Can't reach GitHub"
+}

@@ -1,0 +1,555 @@
+// Settings and where they live on disk. The file is the one the Rust version writes.
+namespace nightrust.config
+
+// The most minutes the sleep timer can run: a whole day.
+pub fn longest() -> u32 { 1440 }
+// NightRust cannot play with less memory than this, in MB.
+pub fn least_memory() -> u32 { 400 }
+
+@derive(Copy, Eq)
+pub enum Style {
+    Butter
+    Silk
+    Fisheye
+    Wall
+    Constellation
+    Code
+}
+pub fn Style.all() -> Vec<Style> { [.Butter, .Silk, .Fisheye, .Wall, .Constellation, .Code] }
+pub fn Style.name(x: Style) -> str {
+    match x {
+        .Butter => "Butter"
+        .Silk => "Silk"
+        .Fisheye => "Fisheye"
+        .Wall => "Wall"
+        .Constellation => "Constellation"
+        .Code => "Code"
+    }
+}
+// As written in the settings file.
+fn Style.code(x: Style) -> str {
+    match x {
+        .Butter => "Butter"
+        .Silk => "Silk"
+        .Fisheye => "Fisheye"
+        .Wall => "Wall"
+        .Constellation => "Constellation"
+        .Code => "Code"
+    }
+}
+fn style_of(s: str) -> Option<Style> {
+    match s {
+        "Butter" => .Some(.Butter)
+        "Silk" => .Some(.Silk)
+        "Fisheye" => .Some(.Fisheye)
+        "Wall" => .Some(.Wall)
+        "Constellation" => .Some(.Constellation)
+        "Code" => .Some(.Code)
+        // The removed Slot machine style may still be in a saved file.
+        "Slot" => .Some(.Butter)
+        _ => .None
+    }
+}
+
+// The looks of the interface: glass, Material 3 Expressive with colours from the cover, or flat.
+@derive(Copy, Eq)
+pub enum Design {
+    Glass
+    Expressive
+    Legacy
+}
+pub fn Design.all() -> Vec<Design> { [.Glass, .Expressive, .Legacy] }
+pub fn Design.name(x: Design) -> str {
+    match x {
+        .Glass => "Liquid glass"
+        .Expressive => "Expressive"
+        .Legacy => "Legacy"
+    }
+}
+// As written in the settings file.
+fn Design.code(x: Design) -> str {
+    match x {
+        .Glass => "Glass"
+        .Expressive => "Expressive"
+        .Legacy => "Legacy"
+    }
+}
+fn design_of(s: str) -> Option<Design> {
+    match s {
+        "Glass" => .Some(.Glass)
+        "Expressive" => .Some(.Expressive)
+        "Legacy" => .Some(.Legacy)
+        _ => .None
+    }
+}
+
+// How the light along the edges of the screen moves.
+@derive(Copy, Eq)
+pub enum Edge {
+    Chase
+    Breathe
+    Comet
+    Waves
+    Sparkle
+    Cross
+}
+pub fn Edge.all() -> Vec<Edge> { [.Chase, .Breathe, .Comet, .Waves, .Sparkle, .Cross] }
+pub fn Edge.name(x: Edge) -> str {
+    match x {
+        .Chase => "Chase"
+        .Breathe => "Breathe"
+        .Comet => "Comet"
+        .Waves => "Waves"
+        .Sparkle => "Sparkle"
+        .Cross => "Cross"
+    }
+}
+// As written in the settings file.
+fn Edge.code(x: Edge) -> str {
+    match x {
+        .Chase => "Chase"
+        .Breathe => "Breathe"
+        .Comet => "Comet"
+        .Waves => "Waves"
+        .Sparkle => "Sparkle"
+        .Cross => "Cross"
+    }
+}
+fn edge_of(s: str) -> Option<Edge> {
+    match s {
+        "Chase" => .Some(.Chase)
+        "Breathe" => .Some(.Breathe)
+        "Comet" => .Some(.Comet)
+        "Waves" => .Some(.Waves)
+        "Sparkle" => .Some(.Sparkle)
+        "Cross" => .Some(.Cross)
+        _ => .None
+    }
+}
+
+// What happens at the end of a song and of the queue.
+@derive(Copy, Eq)
+pub enum Repeat {
+    Off
+    All
+    One
+}
+pub fn Repeat.name(x: Repeat) -> str {
+    match x {
+        .Off => "Off"
+        .All => "All"
+        .One => "One"
+    }
+}
+// As written in the settings file.
+fn Repeat.code(x: Repeat) -> str {
+    match x {
+        .Off => "Off"
+        .All => "All"
+        .One => "One"
+    }
+}
+fn repeat_of(s: str) -> Option<Repeat> {
+    match s {
+        "Off" => .Some(.Off)
+        "All" => .Some(.All)
+        "One" => .Some(.One)
+        _ => .None
+    }
+}
+
+// The music service shown in the window.
+@derive(Copy, Eq)
+pub enum Service {
+    Spotify
+    YouTubeMusic
+}
+pub fn Service.all() -> Vec<Service> { [.Spotify, .YouTubeMusic] }
+pub fn Service.name(x: Service) -> str {
+    match x {
+        .Spotify => "Spotify"
+        .YouTubeMusic => "YouTube Music"
+    }
+}
+// As written in the settings file.
+fn Service.code(x: Service) -> str {
+    match x {
+        .Spotify => "Spotify"
+        .YouTubeMusic => "YouTubeMusic"
+    }
+}
+fn service_of(s: str) -> Option<Service> {
+    match s {
+        "Spotify" => .Some(.Spotify)
+        "YouTubeMusic" => .Some(.YouTubeMusic)
+        _ => .None
+    }
+}
+
+pub fn Service.home(s: Service) -> str {
+    match s {
+        .Spotify => "https://open.spotify.com/"
+        .YouTubeMusic => "https://music.youtube.com/"
+    }
+}
+
+@derive(Eq)
+pub struct Preset { pub name: str, pub lyric: str, pub accent: str, pub glow_a: str, pub glow_b: str }
+
+fn preset(name: str, lyric: str, accent: str, glow_a: str, glow_b: str) -> Preset {
+    Preset { name: name.clone(), lyric: lyric.clone(), accent: accent.clone(), glow_a: glow_a.clone(), glow_b: glow_b.clone() }
+}
+
+// Ready-made colours. The first are those of a new Config.
+pub fn presets() -> Vec<Preset> {
+    [
+        preset("Rose", "F58C9A", "B3183F", "FF2E7A", "D8142E"),
+        preset("Amber", "FFC27A", "C2611B", "FF8A2B", "E0401C"),
+        preset("Moss", "B5D99C", "4E8A3C", "7FD858", "1F9E6E"),
+        preset("Ice", "A9D6F5", "2F7DB8", "4CB4FF", "2A5BE8"),
+        preset("Bone", "ECE6DA", "8C8478", "FFF1D6", "B9A88A"),
+        preset("Iris", "C9B6F2", "6A4FC0", "9A78FF", "D04CB4"),
+    ]
+}
+
+// The name shown and the one Windows knows the font by.
+@derive(Eq)
+pub struct Font { pub name: str, pub family: str }
+
+pub fn fonts() -> Vec<Font> {
+    [
+        Font { name: "Segoe", family: "Segoe UI Variable Display" },
+        Font { name: "Bahnschrift", family: "Bahnschrift" },
+        Font { name: "Georgia", family: "Georgia" },
+        Font { name: "Trebuchet", family: "Trebuchet MS" },
+        Font { name: "Consolas", family: "Consolas" },
+        Font { name: "Arial", family: "Arial" },
+    ]
+}
+
+pub shareable extern service Desktop {
+    fn ask(what: u32, n: u32, mut on: i32, flags: u32) -> i32 = "SystemParametersInfoW"
+}
+
+// Whether Windows itself is set to show animations.
+pub fn wanted_by_windows() -> bool needs { Desktop } {
+    let on: i32 = 1
+    // SPI_GETCLIENTAREAANIMATION
+    let _ = Desktop.ask(0x1042, 0, mut on, 0)
+    on != 0
+}
+
+// One number for anything that tells a control apart, for the values in motion.blood.
+pub fn key<T: std.Hash>(of: T) -> u64 { std.Hash.hash(of) }
+
+// A folder Windows names in `variable`, or the one for temporary files.
+pub fn base_dir(variable: str) -> str needs { std.sys.Env } {
+    for name in [variable.clone(), "TEMP", "TMP"] {
+        if std.sys.Env.var_non_empty(name) is .Some(d) { return d.clone() }
+    }
+    "."
+}
+
+// Where the settings lie. A test that calls this gives a made-up std.sys.Env, to keep away from those of the NightRust in use.
+pub fn data_dir() -> str needs { std.sys.Env } { std.path.join(base_dir("APPDATA"), "nightrust") }
+pub fn settings() -> str needs { std.sys.Env } { std.path.join(data_dir(), "config.json") }
+
+@derive(Eq)
+pub struct Config {
+    pub service: Service = .YouTubeMusic
+    // Play Spotify through NightRust's own interface instead of showing Spotify's page.
+    pub spotify_built_in: bool = false
+    // Let Spotify's hidden page load its check for robots, which takes about 25 MB.
+    pub spotify_check: bool = false
+    // Ask Spotify for lists directly instead of reading them from its hidden page.
+    pub spotify_direct: bool = false
+    // On the phone: browse and play Spotify in NightRust. Without it Spotify's own app is used.
+    pub spotify_here: bool = true
+    // Also show lyrics for music playing outside NightRust, such as in a browser.
+    pub follow_others: bool = true
+    pub block_ads: bool = true
+    // Volume of the built-in player, 0..1.
+    pub volume: f32 = 1.0
+    pub shuffle: bool = false
+    pub repeat: Repeat = .Off
+    // How long the sleep timer runs.
+    pub sleep_minutes: u32 = 30
+    // The most memory NightRust and its web view may hold together, in MB.
+    pub memory_limit: u32 = 400
+    pub check_updates: bool = true
+    // Use the NightRust written in Blood instead of the one written in Rust.
+    pub blood: bool = false
+    // Movement in the interface. Until chosen here, as set in Windows.
+    pub animations: bool = true
+    pub style: Style = .Butter
+    pub show_lyrics: bool = true
+    pub show_glow: bool = true
+    // On a phone: the edge light and lyrics over other apps.
+    pub over_apps: bool = false
+    pub over_lyrics: bool = true
+    // Seconds they stay after the music is paused.
+    pub over_stay: f32 = 5.0
+    pub match_album: bool = true
+    pub pulse: bool = true
+    pub icons: bool = true
+    pub design: Design = .Glass
+    pub edge: Edge = .Chase
+    pub keep_awake: bool = true
+    // Open the full-screen player after `idle_minutes` without input while music plays.
+    pub auto_player: bool = true
+    pub idle_minutes: u32 = 5
+    pub size: f32 = 1.0
+    // Vertical position of the desktop overlay, 0 = top, 1 = bottom.
+    pub position: f32 = 0.78
+    pub thickness: f32 = 0.4
+    pub glow: f32 = 0.6
+    pub offset: f32 = 0.0
+    pub display: u32 = 0
+    pub font: str = "Segoe UI Variable Display"
+    pub lyric_color: str = "F58C9A"
+    pub accent_color: str = "B3183F"
+    pub glow_a: str = "FF2E7A"
+    pub glow_b: str = "D8142E"
+    // Colours follow the cover in this version. The one written in Rust has `match_album`.
+    pub blood_match: bool = true
+    // The colour chosen here: 0 is blood red, then the presets. Never saved, so every start is red.
+    pub tint: u64 = 0
+}
+
+// What is written to the file.
+@derive(std.Json)
+struct Saved {
+    service: str
+    spotify_built_in: bool
+    spotify_check: bool
+    spotify_direct: bool
+    spotify_here: bool
+    follow_others: bool
+    block_ads: bool
+    volume: f32
+    shuffle: bool
+    repeat: str
+    sleep_minutes: u32
+    memory_limit: u32
+    check_updates: bool
+    blood: bool
+    animations: bool
+    style: str
+    show_lyrics: bool
+    show_glow: bool
+    over_apps: bool
+    over_lyrics: bool
+    over_stay: f32
+    match_album: bool
+    pulse: bool
+    icons: bool
+    design: str
+    edge: str
+    keep_awake: bool
+    auto_player: bool
+    idle_minutes: u32
+    size: f32
+    position: f32
+    thickness: f32
+    glow: f32
+    offset: f32
+    display: u32
+    font: str
+    lyric_color: str
+    accent_color: str
+    glow_a: str
+    glow_b: str
+    blood_match: bool
+}
+
+pub fn Config.text(c: Config) -> str {
+    let s = Saved {
+        service: c.service.code()
+        spotify_built_in: c.spotify_built_in
+        spotify_check: c.spotify_check
+        spotify_direct: c.spotify_direct
+        spotify_here: c.spotify_here
+        follow_others: c.follow_others
+        block_ads: c.block_ads
+        volume: c.volume
+        shuffle: c.shuffle
+        repeat: c.repeat.code()
+        sleep_minutes: c.sleep_minutes
+        memory_limit: c.memory_limit
+        check_updates: c.check_updates
+        blood: c.blood
+        animations: c.animations
+        style: c.style.code()
+        show_lyrics: c.show_lyrics
+        show_glow: c.show_glow
+        over_apps: c.over_apps
+        over_lyrics: c.over_lyrics
+        over_stay: c.over_stay
+        match_album: c.match_album
+        pulse: c.pulse
+        icons: c.icons
+        design: c.design.code()
+        edge: c.edge.code()
+        keep_awake: c.keep_awake
+        auto_player: c.auto_player
+        idle_minutes: c.idle_minutes
+        size: c.size
+        position: c.position
+        thickness: c.thickness
+        glow: c.glow
+        offset: c.offset
+        display: c.display
+        font: c.font.clone()
+        lyric_color: c.lyric_color.clone()
+        accent_color: c.accent_color.clone()
+        glow_a: c.glow_a.clone()
+        glow_b: c.glow_b.clone()
+        blood_match: c.blood_match
+    }
+    let raw = std.json.encode(s)
+    std.json.format_pretty(raw) ?? raw
+}
+
+// Settings that are missing keep their defaults. None if it is not a settings file.
+pub fn parse(text: str, animations: bool) -> Option<Config> {
+    let c = read_all(text, Config { animations: animations }) ?? return .None
+    .Some(c)
+}
+
+struct Unknown {}
+
+fn read_all(text: str, d: Config) -> Config fails { std.json.Bad, Unknown } {
+    // Refuses a file that is cut off or has a typo anywhere, also in what is not read below.
+    std.json.format_pretty(text)?
+    let c = std.json.Cursor.new(text)
+    let r = Config {
+        service: service_of(c.str_or("service", d.service.code())?) ?? fail Unknown {}
+        spotify_built_in: c.bool_or("spotify_built_in", d.spotify_built_in)?
+        spotify_check: c.bool_or("spotify_check", d.spotify_check)?
+        spotify_direct: c.bool_or("spotify_direct", d.spotify_direct)?
+        spotify_here: c.bool_or("spotify_here", d.spotify_here)?
+        follow_others: c.bool_or("follow_others", d.follow_others)?
+        block_ads: c.bool_or("block_ads", d.block_ads)?
+        volume: c.f64_or("volume", d.volume.to_f64())?.to_f32()
+        shuffle: c.bool_or("shuffle", d.shuffle)?
+        repeat: repeat_of(c.str_or("repeat", d.repeat.code())?) ?? fail Unknown {}
+        sleep_minutes: whole(c.u64_or("sleep_minutes", d.sleep_minutes.to_u64())?)?
+        memory_limit: whole(c.u64_or("memory_limit", d.memory_limit.to_u64())?)?
+        check_updates: c.bool_or("check_updates", d.check_updates)?
+        blood: c.bool_or("blood", d.blood)?
+        animations: c.bool_or("animations", d.animations)?
+        style: style_of(c.str_or("style", d.style.code())?) ?? fail Unknown {}
+        show_lyrics: c.bool_or("show_lyrics", d.show_lyrics)?
+        show_glow: c.bool_or("show_glow", d.show_glow)?
+        over_apps: c.bool_or("over_apps", d.over_apps)?
+        over_lyrics: c.bool_or("over_lyrics", d.over_lyrics)?
+        over_stay: c.f64_or("over_stay", d.over_stay.to_f64())?.to_f32()
+        match_album: c.bool_or("match_album", d.match_album)?
+        pulse: c.bool_or("pulse", d.pulse)?
+        icons: c.bool_or("icons", d.icons)?
+        design: design_of(c.str_or("design", d.design.code())?) ?? fail Unknown {}
+        edge: edge_of(c.str_or("edge", d.edge.code())?) ?? fail Unknown {}
+        keep_awake: c.bool_or("keep_awake", d.keep_awake)?
+        auto_player: c.bool_or("auto_player", d.auto_player)?
+        idle_minutes: whole(c.u64_or("idle_minutes", d.idle_minutes.to_u64())?)?
+        size: c.f64_or("size", d.size.to_f64())?.to_f32()
+        position: c.f64_or("position", d.position.to_f64())?.to_f32()
+        thickness: c.f64_or("thickness", d.thickness.to_f64())?.to_f32()
+        glow: c.f64_or("glow", d.glow.to_f64())?.to_f32()
+        offset: c.f64_or("offset", d.offset.to_f64())?.to_f32()
+        display: whole(c.u64_or("display", d.display.to_u64())?)?
+        font: c.str_or("font", d.font)?
+        lyric_color: c.str_or("lyric_color", d.lyric_color)?
+        accent_color: c.str_or("accent_color", d.accent_color)?
+        glow_a: c.str_or("glow_a", d.glow_a)?
+        glow_b: c.str_or("glow_b", d.glow_b)?
+        blood_match: c.bool_or("blood_match", d.blood_match)?
+    }
+    // How `design` was saved before there were three.
+    if c.bool_or("material_you", false)? { r.design = .Expressive }
+    r.volume = std.f32.clamp(r.volume, 0.0, 1.0)
+    r.memory_limit = std.num.max(r.memory_limit, least_memory())
+    r.size = std.f32.clamp(r.size, 0.5, 1.8)
+    r.position = std.f32.clamp(r.position, 0.1, 0.9)
+    r.thickness = std.f32.clamp(r.thickness, 0.0, 1.0)
+    r.glow = std.f32.clamp(r.glow, 0.0, 1.0)
+    r.offset = std.f32.clamp(r.offset, -3.0, 3.0)
+    r.over_stay = std.f32.clamp(r.over_stay, 0.0, 30.0)
+    r.sleep_minutes = std.num.clamp(r.sleep_minutes, 1, longest())
+    r
+}
+fn whole(n: u64) -> u32 fails { Unknown } {
+    if n > 0xFFFF_FFFF { fail Unknown {} }
+    n.to_u32()
+}
+
+// `animations` is what Windows is set to, for as long as nothing was chosen here.
+pub fn load(path: str, animations: bool) -> Config needs { std.sys.Fs, std.sys.Clock } {
+    let tries: u64 = 0
+    while true {
+        try {
+            let text = std.sys.Fs.read_text(path)?
+            if parse(text, animations) is .Some(c) { return c }
+            break
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                // While another copy saves, the file can be out of reach for a moment.
+                if kind == .NotFound || tries >= 20 { return Config { animations: animations } }
+            }
+            std.Malformed { .. } => { break }
+        }
+        tries += 1
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    // Keep a hand-edited file with a typo instead of silently overwriting it.
+    std.sys.Fs.rename(path, "$path.bad") ?? ()
+    Config { animations: animations }
+}
+
+pub fn Config.save(c: Config, path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let text = c.text()
+    if std.path.parent_view(path) is .Some(dir) {
+        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir.to_owned()) ?? () }
+    }
+    for i in 0..20 {
+        // Written beside it and then swapped in, so nobody ever reads half a file.
+        try {
+            std.sys.Fs.write_atomic(path, text)?
+            return true
+        } catch {
+            std.sys.IoError { .. } => {}
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+// Whether NightRust draws the player itself and keeps the service's page hidden.
+pub fn Config.built_in(c: Config) -> bool { c.service == .YouTubeMusic || c.spotify_built_in }
+// Whether lists come from Spotify directly. Never with Spotify's own page on show.
+pub fn Config.direct(c: Config) -> bool { c.service == .Spotify && c.spotify_built_in && c.spotify_direct }
+// What the engine keeps out: adverts, or in Spotify's hidden page its check for robots.
+pub fn Config.blocks(c: Config) -> bool {
+    if c.service == .Spotify && c.spotify_built_in { !c.spotify_check } else { c.block_ads }
+}
+// The colours while no cover is followed.
+pub fn Config.tinted(c: Config) -> nightrust.colour.Palette {
+    if c.tint == 0 { return nightrust.look.blood() }
+    let all = presets()
+    if c.tint > all.len() { return nightrust.look.blood() }
+    let p = all[c.tint - 1]
+    Config { lyric_color: p.lyric.clone(), accent_color: p.accent.clone(), glow_a: p.glow_a.clone(), glow_b: p.glow_b.clone() }.palette()
+}
+pub fn Config.palette(c: Config) -> nightrust.colour.Palette {
+    let d = Config {}
+    nightrust.colour.Palette {
+        lyric: either(c.lyric_color, d.lyric_color)
+        accent: either(c.accent_color, d.accent_color)
+        glow_a: either(c.glow_a, d.glow_a)
+        glow_b: either(c.glow_b, d.glow_b)
+    }
+}
+fn either(s: str, d: str) -> nightrust.colour.Rgb {
+    if nightrust.colour.hex(s) is .Some(c) { return c }
+    nightrust.colour.hex(d) ?? nightrust.colour.white()
+}

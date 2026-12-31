@@ -1,0 +1,46 @@
+// Where words end in scripts written without spaces, found by the ICU library that Windows has.
+namespace nightrust.segment
+
+pub shareable extern service Icu {
+    fn open(kind: i32, locale: u64, text: [u16], mut status: i32) -> u64 = "ubrk_open"
+    fn next(at: u64) -> i32 = "ubrk_next"
+    fn close(at: u64) = "ubrk_close"
+}
+
+// The byte positions between words, with both ends.
+pub fn cuts(s: str) -> Vec<u64> needs { Icu } {
+    let units: Vec<u16> = []
+    // The byte each UTF-16 unit starts at.
+    let bytes: Vec<u64> = []
+    let at: u64 = 0
+    for c in s.chars() {
+        let code: u32 = c
+        bytes.push(at)
+        if code < 0x10000 {
+            units.push(code.to_u16())
+        } else {
+            let high = code - 0x10000
+            units.push((0xD800 + high / 1024).to_u16())
+            units.push((0xDC00 + high % 1024).to_u16())
+            bytes.push(at)
+        }
+        at += nightrust.icons.size(code)
+    }
+    bytes.push(at)
+    let out: Vec<u64> = [0]
+    let status: i32 = 0
+    let words = Icu.open(1, 0, units, mut status)
+    if status > 0 || words == 0 {
+        out.push(at)
+        return out
+    }
+    let n = Icu.next(words)
+    while n >= 0 {
+        out.push(bytes[n.to_u64()])
+        n = Icu.next(words)
+    }
+    Icu.close(words)
+    // ICU reads the text until here, so it has to live this long.
+    assert units.len() + 1 == bytes.len()
+    out
+}

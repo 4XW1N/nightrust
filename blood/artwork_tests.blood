@@ -1,0 +1,81 @@
+namespace nightrust.artwork
+
+fn test_card(w: u32, h: u32, flip: bool) -> nightrust.media.Cover {
+    let side = (if w < h { w } else { h }).to_f32()
+    let x0 = (w.to_f32() - side) / 2.0
+    let y0 = (h.to_f32() - side) / 2.0
+    let bgra: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            let u = std.f32.clamp((x.to_f32() - x0) / side, 0.0, 1.0)
+            let v = std.f32.clamp((y.to_f32() - y0) / side, 0.0, 1.0)
+            let across = if flip { 1.0 - u } else { u }
+            bgra.push((across * 255.0).to_u8())
+            bgra.push((v * 255.0).to_u8())
+            bgra.push(90)
+            bgra.push(255)
+        }
+    }
+    nightrust.media.Cover { w: w, h: h, bgra: bgra }
+}
+
+test "the same picture at other sizes" {
+    let a = signature(test_card(120, 120, false))
+    assert difference(a, signature(test_card(600, 600, false))) < 4.0
+    // Video thumbnails are wide, with the cover in the middle.
+    assert difference(a, signature(test_card(320, 180, false))) < 4.0
+    assert difference(a, signature(test_card(120, 120, true))) > same()
+}
+
+test "addresses are taken apart" {
+    assert nightrust.web.split("https://a.b/c/d.jpg") == .Some(nightrust.web.Place { host: "a.b", path: "/c/d.jpg" })
+    assert nightrust.web.split("http://a.b/c") == .None
+    assert nightrust.web.split("https://a.b") == .None
+    assert larger("https://a.b/x/100x100bb.jpg") == "https://a.b/x/1000x1000bb.jpg"
+}
+
+fn finds(title: str, artist: str, duration: f32) -> bool needs { nightrust.web.Web, nightrust.web.WinHttp, std.sys.Clock, nightrust.media.Pictures, nightrust.gpu.Gpu, std.tasks.Tasks } fails { nightrust.web.Unreachable } {
+    let t = nightrust.lyrics.Track { title: title.clone(), artist: artist.clone(), duration: duration }
+    let .Some(c) = fetch(t.clone(), .None)? else { return false }
+    // A small copy of a real cover must lead to a large one too.
+    let .Some(again) = fetch(t, .Some(shrunk(c)))? else { return false }
+    c.w >= 1000 && again.w >= 1000 && difference(signature(c), signature(again)) < same()
+}
+
+// Every eighth pixel.
+fn shrunk(c: nightrust.media.Cover) -> nightrust.media.Cover {
+    let w = c.w / 8
+    let h = c.h / 8
+    let bgra: Vec<u8> = []
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let i = (y * 8 * c.w.to_u64() + x * 8) * 4
+            for k in 0..4 { bgra.push(c.bgra[i + k]) }
+        }
+    }
+    nightrust.media.Cover { w: w, h: h, bgra: bgra }
+}
+
+test "online: the cover of Lover Girl" {
+    provide { std.Unsafe, std.sys.Clock.Live, std.tasks.PoolTasks, nightrust.web.WinHttp, nightrust.web.Web.Windows, nightrust.media.Pictures, nightrust.gpu.Gpu } {
+        assert finds("Lover Girl", "Laufey", 164.0)?
+    }
+}
+
+test "online: the cover of From The Start" {
+    provide { std.Unsafe, std.sys.Clock.Live, std.tasks.PoolTasks, nightrust.web.WinHttp, nightrust.web.Web.Windows, nightrust.media.Pictures, nightrust.gpu.Gpu } {
+        assert finds("From The Start", "Laufey", 169.0)?
+    }
+}
+
+test "online: the cover of Counting Stars" {
+    provide { std.Unsafe, std.sys.Clock.Live, std.tasks.PoolTasks, nightrust.web.WinHttp, nightrust.web.Web.Windows, nightrust.media.Pictures, nightrust.gpu.Gpu } {
+        assert finds("Counting Stars", "OneRepublic", 257.0)?
+    }
+}
+
+test "online: the cover of Blinding Lights" {
+    provide { std.Unsafe, std.sys.Clock.Live, std.tasks.PoolTasks, nightrust.web.WinHttp, nightrust.web.Web.Windows, nightrust.media.Pictures, nightrust.gpu.Gpu } {
+        assert finds("Blinding Lights", "The Weeknd", 200.0)?
+    }
+}

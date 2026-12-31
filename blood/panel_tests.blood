@@ -1,0 +1,263 @@
+namespace nightrust.panel
+
+fn at(x: u64, y: u64) -> u64 { (y * 372 + x) * 4 }
+
+fn has(out: [nightrust.ui.Action], want: (nightrust.ui.Action) -> bool) -> bool {
+    for a in out { if want(a) { return true } }
+    false
+}
+fn is_service(a: nightrust.ui.Action) -> bool { a is .Service }
+fn is_changed(a: nightrust.ui.Action) -> bool { a is .Changed }
+
+// Draws one frame, pressed at this place.
+fn frame(mut it: Panel, mut p: nightrust.painter.Painter, target: u64, h: f32, mut cfg: nightrust.config.Config, song: nightrust.lyrics.Song) -> Vec<nightrust.ui.Action> needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let info = nightrust.ui.Info { title: "", artist: "", status: .Idle, song: song, t: 6.0, displays: 1, autostart: false, update: .Unknown }
+    shown(mut it, mut p, target, h, mut cfg, info)?
+}
+fn shown(mut it: Panel, mut p: nightrust.painter.Painter, target: u64, h: f32, mut cfg: nightrust.config.Config, info: nightrust.ui.Info) -> Vec<nightrust.ui.Action> needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    p.begin(target)
+    let pal = cfg.palette()
+    let out = it.draw(mut p, 1.0, h, 0.016, mut cfg, pal, info)
+    p.end()?
+    out
+}
+fn press(x: f32, y: f32) -> nightrust.ui.Input { nightrust.ui.Input { x: x, y: y, press: true } }
+
+test "numbers read well" {
+    assert percent(0.784) == "78%" && percent(1.8) == "180%"
+    assert seconds(0.0) == "+0.0 s" && seconds(-0.5) == "-0.5 s" && seconds(1.2) == "+1.2 s" && seconds(-2.0) == "-2.0 s"
+    assert status_text(.Found { word_sync: true, loose: true }) == "Lyrics from another version, may drift"
+    assert status_text(.Found { word_sync: true, loose: false }) == "Lyrics found, timed word by word"
+}
+
+test "choosing a music player" {
+    provide { std.Unsafe, nightrust.gpu.Gpu, nightrust.segment.Icu } {
+        let p = nightrust.painter.painter()?
+        let target = p.offscreen(372, 700)?
+        let .Some(song) = nightrust.lyrics.demo() else { assert false }
+        let cfg = nightrust.config.Config {}
+        let it = Panel {}
+        it.input = press(100.0, 60.0)
+        assert has(frame(mut it, mut p, target, 700.0, mut cfg, song)?, is_service)
+        assert cfg.service == .Spotify
+        // Choosing the current one again must not reload its page.
+        assert !has(frame(mut it, mut p, target, 700.0, mut cfg, song)?, is_service)
+        it.input = press(270.0, 60.0)
+        assert has(frame(mut it, mut p, target, 700.0, mut cfg, song)?, is_service)
+        assert cfg.service == .YouTubeMusic
+        nightrust.gpu.release(target)
+        p.close()
+    }
+}
+
+// Presses the switches below the music players, one place after another, until this happens.
+fn seek(mut it: Panel, mut p: nightrust.painter.Painter, target: u64, last: u64, mut cfg: nightrust.config.Config, song: nightrust.lyrics.Song, want: (nightrust.ui.Action) -> bool) -> bool needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let y: u64 = 90
+    while y < last {
+        it.input = press(332.0, y.to_f32())
+        if has(frame(mut it, mut p, target, 700.0, mut cfg, song)?, want) { return true }
+        y += 4
+    }
+    false
+}
+
+test "Spotify has its own page or our screens" {
+    provide { std.Unsafe, nightrust.gpu.Gpu, nightrust.segment.Icu } {
+        let p = nightrust.painter.painter()?
+        let target = p.offscreen(372, 700)?
+        let .Some(song) = nightrust.lyrics.demo() else { assert false }
+        let it = Panel {}
+        let cfg = nightrust.config.Config { service: .Spotify }
+        assert !cfg.built_in()
+        assert seek(mut it, mut p, target, 150, mut cfg, song, is_service)? && cfg.spotify_built_in
+        assert seek(mut it, mut p, target, 150, mut cfg, song, is_service)? && !cfg.spotify_built_in
+        cfg.service = .YouTubeMusic
+        assert !seek(mut it, mut p, target, 150, mut cfg, song, is_service)?
+
+        // With NightRust's screens, the switch below decides about Spotify's check for robots.
+        cfg.service = .Spotify
+        cfg.spotify_built_in = true
+        assert cfg.blocks() && !cfg.spotify_check
+        let asked = false
+        let y: u64 = 90
+        while y < 230 && !asked {
+            it.input = press(332.0, y.to_f32())
+            asked = has(frame(mut it, mut p, target, 700.0, mut cfg, song)?, { a => a is .SpotifyCheck })
+            if !asked { cfg.spotify_built_in = true }
+            y += 4
+        }
+        assert asked && cfg.spotify_check && !cfg.blocks()
+        nightrust.gpu.release(target)
+        p.close()
+    }
+}
+
+test "choosing a design" {
+    provide { std.Unsafe, nightrust.gpu.Gpu, nightrust.segment.Icu } {
+        let p = nightrust.painter.painter()?
+        let target = p.offscreen(372, 1900)?
+        let .Some(song) = nightrust.lyrics.demo() else { assert false }
+        let cfg = nightrust.config.Config {}
+        let it = Panel {}
+        for (x, want) in [(180.0f32, nightrust.config.Design.Expressive), (300.0, .Legacy), (80.0, .Glass)] {
+            it.input = press(x, 276.0)
+            assert has(frame(mut it, mut p, target, 1900.0, mut cfg, song)?, is_changed)
+            assert cfg.design == want
+            // The second time it is drawn in the new design.
+            it.input.press = false
+            assert !has(frame(mut it, mut p, target, 1900.0, mut cfg, song)?, is_changed)
+            let px = p.read(target)?
+            let bg = nightrust.look.of(want, cfg.palette()).bg
+            assert std.f32.abs(px[at(5, 1890) + 2].to_f32() / 255.0 - bg.r) < 0.02 && px[at(5, 1890) + 3] == 255
+        }
+        nightrust.gpu.release(target)
+        p.close()
+    }
+}
+
+test "idle time can be changed" {
+    provide { std.Unsafe, nightrust.gpu.Gpu, nightrust.segment.Icu } {
+        let p = nightrust.painter.painter()?
+        let target = p.offscreen(372, 1900)?
+        let .Some(song) = nightrust.lyrics.demo() else { assert false }
+        // Find the slider, then press both of its ends.
+        let y: f32 = 600.0
+        while idle(mut p, target, song, 352.0, y, true)?.0 == 5 {
+            y += 10.0
+            assert y < 1600.0
+        }
+        assert idle(mut p, target, song, 352.0, y, true)? == (60, true)
+        assert idle(mut p, target, song, 20.0, y, true)? == (1, true)
+        assert idle(mut p, target, song, 352.0, y, false)?.0 == 5
+        nightrust.gpu.release(target)
+        p.close()
+    }
+}
+fn idle(mut p: nightrust.painter.Painter, target: u64, song: nightrust.lyrics.Song, x: f32, y: f32, auto_player: bool) -> (u32, bool) needs { nightrust.gpu.Gpu } fails { nightrust.gpu.Broken } {
+    let cfg = nightrust.config.Config { auto_player: auto_player }
+    let it = Panel {}
+    it.input = nightrust.ui.Input { x: x, y: y, press: true, down: true }
+    let out = frame(mut it, mut p, target, 1900.0, mut cfg, song)?
+    (cfg.idle_minutes, has(out, is_changed))
+}
+
+test "a short window scrolls, and the rest answers too" {
+    provide { std.Unsafe, nightrust.gpu.Gpu, nightrust.segment.Icu } {
+        let p = nightrust.painter.painter()?
+        let target = p.offscreen(372, 700)?
+        let .Some(song) = nightrust.lyrics.demo() else { assert false }
+        let cfg = nightrust.config.Config {}
+        let it = Panel {}
+        let update = nightrust.update.State.Failed { why: "No connection" }
+        let info = nightrust.ui.Info { title: "A song with a title too long to fit in the column", artist: "Somebody", status: .Searching, song: song, t: 6.0, displays: 2, autostart: true, update: update }
+        let _ = shown(mut it, mut p, target, 700.0, mut cfg, info)?
+        assert it.full > 1500.0 && it.full < 2000.0
+        let full = it.full
+        // The wheel is used up, and stops at the end.
+        it.input.wheel = -9999.0
+        let _ = shown(mut it, mut p, target, 700.0, mut cfg, info)?
+        assert it.input.wheel == 0.0 && std.f32.abs(it.scroll - (full - 700.0)) < 1.0 && std.f32.abs(it.full - full) < 1.0
+        // The last button is 52 above the end.
+        it.input = press(300.0, 700.0 - 52.0 + 10.0)
+        assert has(shown(mut it, mut p, target, 700.0, mut cfg, info)?, { a => a is .CheckUpdate })
+        let next = false
+        let looks: u64 = 0
+        let y: f32 = 100.0
+        while y < 640.0 {
+            it.input = press(60.0, y)
+            let out = shown(mut it, mut p, target, 700.0, mut cfg, info)?
+            if has(out, { a => a is .NextDisplay }) { next = true }
+            if has(out, is_changed) { looks += 1 }
+            y += 10.0
+        }
+        // Down here are the edge lights, fonts and displays.
+        assert next && looks >= 3 && cfg != nightrust.config.Config {}
+        // The scrollbar goes back to the top.
+        it.input = nightrust.ui.Input { x: 368.0, y: 2.0, press: true, down: true }
+        let _ = shown(mut it, mut p, target, 700.0, mut cfg, info)?
+        assert it.scroll == 0.0
+        it.input = nightrust.ui.Input { x: 100.0, y: 690.0, down: true }
+        let _ = shown(mut it, mut p, target, 700.0, mut cfg, info)?
+        assert it.scroll > 0.0
+        it.input = nightrust.ui.Input { x: 100.0, y: 0.0 }
+        let _ = shown(mut it, mut p, target, 700.0, mut cfg, info)?
+        assert it.drag is .None
+        nightrust.gpu.release(target)
+        p.close()
+    }
+}
+
+test "Windows is told about starting along, the config is not" {
+    provide { std.Unsafe, nightrust.gpu.Gpu, nightrust.segment.Icu } {
+        let p = nightrust.painter.painter()?
+        let target = p.offscreen(372, 1900)?
+        let .Some(song) = nightrust.lyrics.demo() else { assert false }
+        let release = nightrust.update.State.Downloading { share: 0.5 }
+        let info = nightrust.ui.Info { title: "Song", artist: "Artist", status: .Missing, song: song, t: 6.0, displays: 1, autostart: true, update: release }
+        let found = false
+        let y: f32 = 700.0
+        while y < 1500.0 && !found {
+            let cfg = nightrust.config.Config {}
+            let it = Panel {}
+            it.input = press(330.0, y)
+            let out = shown(mut it, mut p, target, 1900.0, mut cfg, info)?
+            if has(out, { a => if a is .Autostart { on } { !on } else { false } }) {
+                found = true
+                assert !has(out, is_changed) && cfg == nightrust.config.Config {}
+            }
+            y += 16.0
+        }
+        assert found
+        nightrust.gpu.release(target)
+        p.close()
+    }
+}
+
+test "the version written in Rust is asked for once, the running one never" {
+    provide { std.Unsafe, nightrust.gpu.Gpu, nightrust.segment.Icu } {
+        let p = nightrust.painter.painter()?
+        let target = p.offscreen(372, 1900)?
+        let .Some(song) = nightrust.lyrics.demo() else { assert false }
+        let cfg = nightrust.config.Config {}
+        let it = Panel {}
+        let _ = frame(mut it, mut p, target, 1900.0, mut cfg, song)?
+        for (x, want) in [(60.0f32, true), (310.0, false)] {
+            // The updates below the choice are 100 high.
+            it.input = press(x, it.full - 100.0 - 40.0)
+            let out = frame(mut it, mut p, target, 1900.0, mut cfg, song)?
+            assert has(out, { a => a is .SwitchVersion }) == want && out.len() == (if want { 1 } else { 0 })
+            it.input.press = false
+            assert frame(mut it, mut p, target, 1900.0, mut cfg, song)?.len() == 0
+        }
+        assert cfg == nightrust.config.Config {}
+        nightrust.gpu.release(target)
+        p.close()
+    }
+}
+
+test "a colour can be chosen, and leaves the Rust version's alone" {
+    provide { std.Unsafe, nightrust.gpu.Gpu, nightrust.segment.Icu } {
+        let p = nightrust.painter.painter()?
+        let target = p.offscreen(372, 1900)?
+        let .Some(song) = nightrust.lyrics.demo() else { assert false }
+        for (x, want) in [(30.0f32, 0u64), (78.0, 1), (318.0, 6)] {
+            let found = false
+            let y: f32 = 900.0
+            while y < 1700.0 && !found {
+                let cfg = nightrust.config.Config { tint: 3 }
+                let it = Panel {}
+                it.input = press(x, y)
+                let out = frame(mut it, mut p, target, 1900.0, mut cfg, song)?
+                if cfg.tint != 3 {
+                    found = true
+                    assert has(out, is_changed) && cfg.tint == want && !cfg.blood_match
+                    assert cfg.match_album && cfg.lyric_color == nightrust.config.Config {}.lyric_color
+                }
+                y += 10.0
+            }
+            assert found
+        }
+        nightrust.gpu.release(target)
+        p.close()
+    }
+}

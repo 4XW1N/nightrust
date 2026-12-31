@@ -1,0 +1,155 @@
+namespace nightrust.app
+
+// Settings go to a folder of its own, and the windows are far outside the screen.
+fn command_app(name: str) -> App needs { std.Unsafe, All } fails { nightrust.gpu.Broken } {
+    let folder = std.path.join(nightrust.config.base_dir("TEMP"), "nightrust-commands-$name-${std.sys.Clock.now()}")
+    std.sys.Fs.make_dir_all(folder) ?? ()
+    nightrust.window.register(0)
+    let far = nightrust.window.Rect { left: -30000, top: -30000, right: -29960, bottom: -29970 }
+    let overlay = nightrust.window.create("nightrust", "test overlay", nightrust.window.THROUGH, nightrust.window.POPUP, 0, far)
+    let backdrop = nightrust.window.create("nightrust-backdrop", "test backdrop", 0x0800_0080, nightrust.window.POPUP, 0, far)
+    assert overlay != 0 && backdrop != 0
+    let now = nightrust.media.seconds()
+    let cfg = nightrust.config.Config { show_lyrics: true, show_glow: true, style: .Code, check_updates: false }
+    App {
+        cfg: cfg.clone(), folder: folder.clone(), local: folder.clone(), player: nightrust.music.player(cfg.service, 0.5, 7, now),
+        thumbs: nightrust.library.thumbs(), p: nightrust.painter.painter()?, desk: nightrust.window.desk(), overlay: overlay, backdrop: backdrop,
+        size: nightrust.painter.Point { x: 40.0, y: 30.0 }, origin: nightrust.window.Point { x: -30000, y: -30000 }, mouse_at: nightrust.painter.Point { x: 0.0, y: 0.0 },
+        mouse_moved: now, mode_since: now, rest: 300.0, icon: nightrust.desktop.make_icon(), clock: Clock {}, ear: nightrust.beat.ear(), palette: cfg.palette(), demo: .None, last: now
+    }
+}
+fn command_side() -> Side {
+    Side { media: nightrust.media.media(false), covers: nightrust.library.covers(), update: nightrust.update.updates(), directs: std.sync.Channel.unbounded(), chores: std.sync.Channel.unbounded() }
+}
+fn command_end(move a: App) needs { std.Unsafe, All } {
+    if a.surface.take() is .Some(s) { s.close() }
+    a.p.close()
+    let _ = nightrust.window.Win.destroy(a.overlay)
+    let _ = nightrust.window.Win.destroy(a.backdrop)
+    let _ = nightrust.desktop.Screens.drop_icon(a.icon)
+    a.desk.close()
+    std.sys.Fs.remove_tree(a.folder) ?? ()
+    let App { direct, .. } = move a
+    match move direct { .Some(d) => free_direct(move d), .None => {} }
+}
+fn command_side_end(move s: Side) {
+    let Side { media, covers, update, directs, chores } = move s
+    nightrust.media.Media.free(move media)
+    nightrust.library.Covers.free(move covers)
+    nightrust.update.Updates.free(move update)
+    std.sync.Channel.close_drain(move directs) { move d => free_direct(move d) }
+    std.sync.Channel.release(move chores)
+}
+fn command_saved(a: App) -> bool needs { std.Unsafe, All } { std.sys.Fs.exists(std.path.join(a.folder, "config.json")) ?? false }
+
+test "commands change the settings and save them" {
+    provide { std.Unsafe, All } {
+        let (a, s) = (command_app("settings")?, command_side())
+        for id in [0u64, 5, 13, 99, 106, 5000] { a.command(s, id) }
+        assert !command_saved(a) && a.cfg.style == .Code
+        a.command(s, nightrust.tray.QUIT)
+        assert a.quit && !command_saved(a)
+        a.command(s, nightrust.tray.LYRICS)
+        assert !a.cfg.show_lyrics && a.cfg.show_glow && command_saved(a)
+        a.command(s, nightrust.tray.GLOW)
+        assert !a.cfg.show_glow
+        a.command(s, nightrust.tray.LYRICS)
+        assert a.cfg.show_lyrics
+        // After the last style comes the first.
+        a.command(s, nightrust.tray.STYLE)
+        assert a.cfg.style == .Butter
+        a.command(s, nightrust.tray.STYLE)
+        assert a.cfg.style == .Silk
+        a.command(s, nightrust.tray.STYLES + 5)
+        assert a.cfg.style == .Code
+        a.command(s, nightrust.tray.STYLES + 2)
+        assert a.cfg.style == .Fisheye
+        assert a.mode == .Desktop && !a.visible
+        command_end(move a)
+        command_side_end(move s)
+    }
+}
+
+test "full-screen modes take clicks and give them back" {
+    provide { std.Unsafe, All } {
+        let (a, s) = (command_app("modes")?, command_side())
+        let through: i64 = 0x0008_0020
+        assert nightrust.window.Win.long(a.overlay, -20) & through == through
+        a.curtain = 0.7
+        a.mode_since = 0.0
+        a.command(s, nightrust.tray.NIGHT)
+        assert a.mode == .Night && a.visible && a.curtain == 0.0 && a.mode_since > 0.0 && a.mouse_moved == a.mode_since
+        assert nightrust.window.Win.visible(a.overlay) != 0 && nightrust.window.Win.long(a.overlay, -20) & through == 0
+        // From one to the other the picture stays.
+        a.curtain = 0.6
+        a.scrub = .Some(3.0)
+        a.command(s, nightrust.tray.PLAYER)
+        assert a.mode == .Player && a.curtain == 0.6 && a.scrub is .None && a.snooze == 0
+        a.command(s, nightrust.tray.PLAYER)
+        assert a.mode == .Desktop && a.curtain == 0.6 && a.snooze > 0 && a.visible
+        assert nightrust.window.Win.long(a.overlay, -20) & through == through
+        a.mode_since = 0.0
+        a.set_mode(.Desktop)
+        assert a.mode_since == 0.0 && !command_saved(a)
+        a.show(false)
+        assert !a.visible && nightrust.window.Win.visible(a.overlay) == 0
+        command_end(move a)
+        command_side_end(move s)
+    }
+}
+
+test "the backdrop goes right behind the overlay" {
+    provide { std.Unsafe, All } {
+        let a = command_app("back")?
+        a.show(true)
+        a.back(true)
+        assert a.backdrop_shown && nightrust.window.Win.visible(a.backdrop) != 0
+        let r = nightrust.window.Rect {}
+        let _ = nightrust.window.Win.outer(a.backdrop, mut r)
+        assert r == nightrust.window.Rect { left: -30000, top: -30000, right: -29960, bottom: -29970 }
+        // The next window below, leaving out hidden ones of other programs.
+        let w = nightrust.window.Win.next_window(a.overlay, 2)
+        while w != 0 && w != a.backdrop && nightrust.window.Win.visible(w) == 0 { w = nightrust.window.Win.next_window(w, 2) }
+        assert w == a.backdrop
+        a.back(false)
+        assert !a.backdrop_shown && nightrust.window.Win.visible(a.backdrop) == 0
+        command_end(move a)
+    }
+}
+
+test "the overlay is placed over its display, also again" {
+    provide { std.Unsafe, All } {
+        let a = command_app("place")?
+        let want = nightrust.desktop.monitors()[0]
+        // A display that is gone gives the first.
+        a.cfg.display = 50
+        for _ in 0..2 {
+            a.back(true)
+            assert (try a.place()) is .Ok(_)
+            let r = nightrust.window.Rect {}
+            let _ = nightrust.window.Win.outer(a.overlay, mut r)
+            assert r == want && a.origin.x == want.left && a.origin.y == want.top
+            assert a.size.x == (want.right - want.left).to_f32() && a.size.y == (want.bottom - want.top).to_f32()
+            assert a.surface is .Some(_) && !a.backdrop_shown && a.interval >= 1 && a.interval <= 4
+            assert nightrust.window.Win.visible(a.overlay) == 0
+            // The second time it must not show over the whole screen.
+            a.origin = nightrust.window.Point { x: -30000, y: -30000 }
+            a.size = nightrust.painter.Point { x: 40.0, y: 30.0 }
+        }
+        command_end(move a)
+    }
+}
+
+test "the icon comes and goes" {
+    provide { std.Unsafe, All } {
+        let a = command_app("tray")?
+        a.tray(true)
+        // Windows refuses the same icon twice.
+        let twice = nightrust.tray.add(a.overlay, a.icon)
+        a.tray(false)
+        let again = nightrust.tray.add(a.overlay, a.icon)
+        a.tray(false)
+        command_end(move a)
+        assert !twice && again
+    }
+}

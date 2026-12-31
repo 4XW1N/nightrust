@@ -1,4 +1,4 @@
-//! The animation: a moon rises, stars rush past while files are copied, and the ring bursts when done.
+//! The animation: a white moon rises, stars rush past while files are copied, and the ring bursts when done.
 use crate::config::{Palette, Rgb};
 use crate::install::Work;
 use crate::painter::{Align, LINE_H, Painter, rect};
@@ -169,7 +169,7 @@ impl Show {
     }
 }
 
-/// The moon, sharp and at three strengths of blur. It fills the middle half of each picture.
+/// The white moon, sharp and at three strengths of blur. It fills the middle half of each picture.
 pub struct Moon([ID2D1Bitmap1; 4]);
 impl Moon {
     pub fn new(p: &Painter) -> Result<Moon> {
@@ -182,7 +182,7 @@ impl Moon {
                 let disc = ((14.0 - (fx - 15.5).hypot(fy - 16.5)) * unit).clamp(0.0, 1.0);
                 let bite = ((11.5 - (fx - 21.0).hypot(fy - 11.5)) * unit).clamp(0.0, 1.0);
                 let a = disc * (1.0 - bite);
-                let c = PAL.lyric.mix(Rgb::WHITE, 0.35).mix(PAL.lyric.mix(PAL.accent, 0.35), smooth((fx + fy) / 44.0));
+                let c = Rgb::WHITE.mix(SOFT, smooth((fx + fy) / 44.0));
                 px.extend([c.2, c.1, c.0, 1.0].map(|v| (v * a * 255.0) as u8));
             }
         }
@@ -353,14 +353,14 @@ pub fn draw(p: &mut Painter, moon: &Moon, k: f32, s: &Show) {
             p.text(&percent, W / 2.0, 382.0, 15.0, 400, Align::Center, GREY, smooth((age - 0.5) / 0.4));
         }
         Phase::Done => {
-            p.melt(if s.update { "NightRust is up to date" } else { "NightRust is ready" }, 300.0, 42.0, age - 0.25, 0.03, 0.0, SOFT);
+            p.melt(if s.update { "Nightline is up to date" } else { "Nightline is ready" }, 300.0, 42.0, age - 0.25, 0.03, 0.0, SOFT);
             let a = smooth((age - 1.1) / 0.5);
             if s.webview2 {
                 p.text("Put on a song and watch the words.", W / 2.0, 368.0, 16.0, 400, Align::Center, GREY, a);
             } else {
                 p.text("The music player also needs Microsoft's free WebView2 Runtime.", W / 2.0, 368.0, 16.0, 400, Align::Center, PAL.lyric, a);
             }
-            button(&mut p, s, if s.preview { "Play again" } else { "Open NightRust" }, smooth((age - 1.3) / 0.5));
+            button(&mut p, s, if s.preview { "Play again" } else { "Open Nightline" }, smooth((age - 1.3) / 0.5));
         }
         Phase::Failed([what, detail]) => {
             p.melt("That did not work", 300.0, 38.0, age, 0.025, 0.0, SOFT);
@@ -385,7 +385,7 @@ pub fn draw(p: &mut Painter, moon: &Moon, k: f32, s: &Show) {
 }
 
 fn welcome(p: &mut Pen, s: &Show, age: f32, out: f32) {
-    p.melt("NightRust", 282.0, 58.0, age - 0.8, 0.07, out, SOFT);
+    p.melt("Nightline", 282.0, 58.0, age - 0.8, 0.07, out, SOFT);
     let line = "Your music, with words that move";
     p.text(line, W / 2.0, 366.0, 17.0, 400, Align::Center, GREY, smooth((age - 1.7) / 0.6) * (1.0 - out));
     let a = smooth((age - 2.1) / 0.5) * (1.0 - out);
