@@ -103,7 +103,7 @@ To show the edge light and lyrics over other apps, switch on **Show over other a
 You need [Rust](https://rustup.rs). The project is built with the `x86_64-pc-windows-gnu` toolchain and MinGW-w64.
 
 ```powershell
-cargo run --release     # build and start NightRust
+cargo run --release     # build and start Nightline
 cargo test --release    # run the tests
 ```
 

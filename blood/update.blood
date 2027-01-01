@@ -2,7 +2,7 @@
 // `check` and `install` wait for the network, so the app calls them away from its window.
 namespace nightrust.update
 
-pub fn version() -> str { "3.3.1" }
+pub fn version() -> str { "4.0.0" }
 // Updates come from here and nowhere else.
 fn files() -> str { "https://github.com/4XW1N/nightrust/releases/download/" }
 // Far larger than any so far.

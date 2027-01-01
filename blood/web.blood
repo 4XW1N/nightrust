@@ -70,7 +70,7 @@ fn fetch(host: str, path: str, ms: u32) -> Option<str> needs { WinHttp, std.sys.
 // The bytes at an address, `most` at the most, or None when there is none (404). `tell` hears how many are here.
 pub fn bytes(host: str, path: str, ms: u32, most: u64, tell: (u64) -> ()) -> Option<Vec<u8>> needs { WinHttp, std.sys.Clock } fails { Unreachable } {
     let until = std.sys.Clock.now() + ms.to_u64() * 1_000_000
-    let agent = wide("nightrust/3.3.1")
+    let agent = wide("nightrust/4.0.0")
     // 4: the proxy Windows is set to.
     let session = WinHttp.open(agent, 4, 0, 0, 0)
     if session == 0 { fail Unreachable { why: "no session" } }

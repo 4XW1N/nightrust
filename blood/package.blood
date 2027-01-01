@@ -1,6 +1,6 @@
 Package {
     name: "nightrust"
-    version: "3.3.1"
+    version: "4.0.0"
     entry: "nightrust.main.main"
     windows: Windows { icon: "nightrust.ico", product: "NightBlood", description: "NightBlood", company: "4XW1N", copyright: "GPL-3.0-only" }
     ffi: Ffi {

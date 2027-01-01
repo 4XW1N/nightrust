@@ -1,6 +1,6 @@
 ; Makes the installer that the animated setup (installer\setup) carries and runs silently.
 ; Run installer\build.ps1 to make the finished nightline-setup-<version>.exe.
-#define Version "3.3.1"
+#define Version "4.0.0"
 #ifndef Bin
   #define Bin "..\target\release"
 #endif

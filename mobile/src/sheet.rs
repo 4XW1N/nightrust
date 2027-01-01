@@ -13,7 +13,7 @@ use crate::update::{self, State};
 use std::time::Instant;
 
 /// The last one stands with the version.
-const TOGGLES: [&str; 8] = ["Edge lighting", "Icons in lyrics", "Match the album cover", "Edge light follows the words", "NightRust screens for Spotify", "Show over other apps", "Lyrics over other apps", "Look for updates every day"];
+const TOGGLES: [&str; 8] = ["Edge lighting", "Icons in lyrics", "Match the album cover", "Edge light follows the words", "Nightline screens for Spotify", "Show over other apps", "Lyrics over other apps", "Look for updates every day"];
 const SPOTIFY: usize = 4;
 const OVER: usize = 5;
 /// Name, lowest and highest value.
@@ -483,7 +483,7 @@ impl Player {
             Part::Stop => {
                 let on = self.music.stop.is_some();
                 self.label("Sleep timer", q.x, mid - u * 0.024, size, 500, Align::Left, self.look.text, 1.0);
-                self.label("For music that NightRust plays", q.x, mid + u * 0.028, u * 0.032, 400, Align::Left, self.look.muted, 1.0);
+                self.label("For music that Nightline plays", q.x, mid + u * 0.028, u * 0.032, 400, Align::Left, self.look.muted, 1.0);
                 self.label(&self.music.stop_name(), q.x + q.w, mid, size, 600, Align::Right, if on { accent } else { self.look.muted }, 1.0);
             }
             Part::Check => self.button(full_button(q, u), "Check now", false),
