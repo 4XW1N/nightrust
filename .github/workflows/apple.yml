@@ -1,0 +1,80 @@
+name: Nightline for iPhone, iPad and Mac
+# Only when started by hand: Mac time uses up the free minutes.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the iPhone and iPad app
+        run: |
+          set -e
+          rustup target add aarch64-apple-ios
+          (cd mobile && cargo rustc --locked --release --lib --crate-type staticlib --target aarch64-apple-ios)
+          V=$(sed -n 's/^version = "\(.*\)"/\1/p' mobile/Cargo.toml | head -1)
+          A=Payload/Nightline.app; mkdir -p $A
+          cp mobile/ios/*.png $A/
+          sed "s/VERSION/$V/" mobile/ios/Info.plist > $A/Info.plist
+          plutil -convert binary1 $A/Info.plist
+          xcrun -sdk iphoneos swiftc -O -swift-version 5 -parse-as-library -module-name Nightline -import-objc-header mobile/ios/nightrust.h \
+            -target arm64-apple-ios16.0 mobile/ios/*.swift mobile/target/aarch64-apple-ios/release/libnightrust.a -o $A/Nightline
+          file $A/Nightline; ls -la $A
+          zip -qry Nightline-$V.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: Nightline-*.ipa
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the Mac app
+        run: |
+          set -e
+          V=$(sed -n 's/^version = "\(.*\)"/\1/p' mobile/Cargo.toml | head -1)
+          for T in aarch64-apple-darwin x86_64-apple-darwin; do
+            rustup target add $T
+            (cd mobile && cargo rustc --locked --release --lib --crate-type staticlib --target $T)
+          done
+          A=build/Nightline.app/Contents; mkdir -p $A/MacOS $A/Resources
+          cat > $A/Info.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>CFBundleName</key><string>Nightline</string>
+          <key>CFBundleDisplayName</key><string>Nightline</string>
+          <key>CFBundleIdentifier</key><string>com.nightrust.player.mac</string>
+          <key>CFBundleExecutable</key><string>Nightline</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleShortVersionString</key><string>$V</string>
+          <key>CFBundleVersion</key><string>$V</string>
+          <key>LSMinimumSystemVersion</key><string>13.0</string>
+          <key>NSHighResolutionCapable</key><true/>
+          <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><true/></dict>
+          </dict></plist>
+          EOF
+          SRC="mobile/ios/Canvas.swift mobile/ios/Engine.swift mobile/ios/Masks.swift mobile/ios/Shaders.swift mobile/macos/Mac.swift"
+          FW="-framework AppKit -framework Metal -framework WebKit -framework MediaPlayer -framework AVFoundation -framework Accelerate -framework CoreText -framework QuartzCore"
+          for P in "arm64:aarch64-apple-darwin" "x86_64:x86_64-apple-darwin"; do
+            AARCH=${P%%:*}; RUST=${P##*:}
+            xcrun -sdk macosx swiftc -O -swift-version 5 -parse-as-library -module-name Nightline \
+              -import-objc-header mobile/ios/nightrust.h -target $AARCH-apple-macos13.0 $FW \
+              $SRC mobile/target/$RUST/release/libnightrust.a -o $A/MacOS/Nightline-$AARCH
+          done
+          lipo -create $A/MacOS/Nightline-arm64 $A/MacOS/Nightline-x86_64 -output $A/MacOS/Nightline
+          rm $A/MacOS/Nightline-arm64 $A/MacOS/Nightline-x86_64
+          chmod +x $A/MacOS/Nightline
+          file $A/MacOS/Nightline
+          ditto -c -k --sequesterRsrc --keepParent build/Nightline.app Nightline-$V.zip
+          hdiutil create -volname Nightline -srcfolder build/Nightline.app -ov -format UDZO Nightline-$V.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-app
+          path: |
+            Nightline-*.zip
+            Nightline-*.dmg

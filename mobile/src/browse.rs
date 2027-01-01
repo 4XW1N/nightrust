@@ -146,7 +146,7 @@ impl Player {
         if !self.music.queue.is_empty() {
             names.push((Tab::Queue, "Queue"));
         }
-        if self.shell.side == Some(Side::Spotify) {
+        if self.shell.side == Some(Side::Spotify) && !self.shell.ios {
             names.push((Tab::App, "Spotify app"));
         }
         if self.music.ready && !self.music.signed_in && !self.outside() {
@@ -406,6 +406,9 @@ impl Player {
             return self.press_sheet(x, y);
         }
         (self.browse.hold, self.browse.drop.hold, self.browse.menu_hold) = (None, None, None);
+        if self.on_column(x, y) {
+            return self.press_sheet(x, y);
+        }
         if self.browse.menu.is_some() {
             self.browse.menu_hold = Some(y);
             return false;
@@ -451,7 +454,7 @@ impl Player {
             *h = (x, true);
             return true;
         }
-        if self.starting() && self.shell.settings {
+        if self.starting() && (self.shell.settings || self.shell.sheet.held()) {
             return self.drag_sheet(x, y);
         }
         if !self.browsing() {

@@ -672,6 +672,18 @@ impl Player {
         }
         self.out.push(json!({"do": if on { "play" } else { "pause" }}));
     }
+    /// Whether the music is to play, also while something else holds it up.
+    pub fn meant(&self) -> bool {
+        self.wants && self.song().is_some()
+    }
+    /// Plays, also when the system paused the page behind our back: then it has to be told again.
+    pub fn insist(&mut self) {
+        if !self.wants {
+            self.set_playing(true);
+        } else if self.loaded && !self.playing && !self.out.iter().any(|m| m["do"] == "play" || m["do"] == "load") {
+            self.out.push(json!({"do": "play"}));
+        }
+    }
     /// The song is over.
     fn ended(&mut self) {
         if self.stop == Some(Stop::SongEnd) {
@@ -1348,6 +1360,29 @@ mod tests {
         assert_eq!(p.length(), 200.0);
         p.receive(r#"{"type":"state","state":1,"id":"a","at":0,"length":162}"#);
         assert_eq!(p.length(), 162.0);
+    }
+    #[test]
+    fn music_the_system_paused_is_asked_to_play_again() {
+        let mut p = Player::of(Service::YouTubeMusic, 1.0);
+        p.insist();
+        assert!(!p.meant() && p.take_messages().is_empty());
+        p.receive(r#"{"type":"ready","signed_in":true}"#);
+        p.play_list(&[song("a"), song("b")], 0);
+        assert_eq!(loaded(&mut p), ["a"]);
+        p.receive(r#"{"type":"state","state":1,"id":"a","at":5,"length":162}"#);
+        p.insist();
+        assert!(p.meant() && p.playing && p.take_messages().is_empty());
+        // Nobody asked for this pause.
+        p.receive(r#"{"type":"state","state":2,"id":"a","at":6,"length":162}"#);
+        assert!(p.meant() && !p.playing);
+        p.insist();
+        p.insist();
+        assert_eq!(p.take_messages().iter().filter(|m| m["do"] == "play").count(), 1);
+        p.set_playing(false);
+        assert!(!p.meant());
+        p.take_messages();
+        p.insist();
+        assert!(p.meant() && p.take_messages().iter().filter(|m| m["do"] == "play").count() == 1);
     }
     #[test]
     fn a_song_that_is_still_loading_can_be_paused() {

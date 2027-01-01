@@ -166,7 +166,8 @@ impl Player {
         if !self.look.you {
             return;
         }
-        let bar = self.starting() && self.shell.side.is_some() && !self.shell.settings && self.room().bar.has(x, y);
+        let r = self.room();
+        let bar = self.starting() && self.shell.side.is_some() && !self.shell.settings && r.column.is_none() && r.bar.has(x, y);
         self.motion.squeeze = Spring::default();
         self.motion.touch = self.aim(x, y).map(|aim| Touch { aim, x, y, began: Instant::now(), up: None, dragged: false, bar });
     }
@@ -266,7 +267,7 @@ impl Player {
         let (w, h) = self.size;
         let room = self.room();
         let u = room.u;
-        let from = rect(u * 0.03, room.bar.y - u * 0.146, w - u * 0.06, u * 0.142);
+        let from = rect(u * 0.03, room.bar.y - u * 0.146, room.page.w - u * 0.06, u * 0.142);
         let k = arrive(k);
         let r = rect(mix(from.x, 0.0, k), mix(from.y, 0.0, k), mix(from.w, w, k), mix(from.h, h, k));
         Some((r, u * 0.055, k))

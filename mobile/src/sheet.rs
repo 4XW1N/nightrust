@@ -8,7 +8,7 @@ use crate::drop::Spring;
 use crate::look::{EDGE_STEPS, edge_light};
 use crate::lyrics::{DEMO_LEN, Song};
 use crate::painter::{Align, Rect, rect};
-use crate::styles::{self, View};
+use crate::styles::{self, View, smooth};
 use crate::update::{self, State};
 use std::time::Instant;
 
@@ -30,6 +30,8 @@ const STAY: usize = 4;
 /// These two stand below the sleep timer while it runs.
 const HOURS: usize = 5;
 const MINUTES: usize = 6;
+/// Seconds the demos go on after a touch when the settings are always in sight.
+const USED: f32 = 20.0;
 /// Kinds of edge light in a row.
 const EDGES: usize = 3;
 
@@ -72,10 +74,19 @@ pub(super) struct Sheet {
     knobs: Option<([Spring; TOGGLES.len()], [Spring; SLIDERS.len()])>,
     /// How far each slider's knob has lifted off under a finger.
     grip: [Spring; SLIDERS.len()],
+    /// The last touch, for settings that are always in sight.
+    touched: Option<Instant>,
 }
 impl Sheet {
     pub(super) fn new() -> Sheet {
-        Sheet { scroll: 0.0, speed: 0.0, hold: None, demo: Song::demo(), began: Instant::now(), knobs: None, grip: Default::default() }
+        Sheet { scroll: 0.0, speed: 0.0, hold: None, demo: Song::demo(), began: Instant::now(), knobs: None, grip: Default::default(), touched: None }
+    }
+    /// Whether the settings were touched a moment ago. Nothing has to move all day beside the songs.
+    pub(super) fn used(&self) -> bool {
+        self.hold.is_some() || self.speed != 0.0 || self.touched.is_some_and(|t| t.elapsed().as_secs_f32() < USED)
+    }
+    pub(super) fn held(&self) -> bool {
+        self.hold.is_some()
     }
     fn time(&self) -> f32 {
         self.began.elapsed().as_secs_f32()
@@ -84,6 +95,9 @@ impl Sheet {
 
 /// The part of the open sheet that scrolls.
 pub(super) fn list(r: &Room) -> Rect {
+    if let Some(c) = r.column {
+        return rect(c.x, r.header.h, c.w, c.h - r.header.h);
+    }
     let top = r.header.h + r.u * 0.13;
     rect(0.0, top, r.bar.w, r.bar.y + r.bar.h - top)
 }
@@ -91,8 +105,9 @@ pub(super) fn list(r: &Room) -> Rect {
 /// Everything in the sheet from its top, and the whole height.
 pub(super) fn parts(r: &Room) -> (Vec<(Rect, Part)>, f32) {
     let u = r.u;
-    let w = (r.bar.w - u * 0.1).min(u * 1.1);
-    let x = (r.bar.w - w) / 2.0;
+    let all = list(r);
+    let w = (all.w - u * 0.1).min(u * 1.1);
+    let x = all.x + (all.w - w) / 2.0;
     let mut v = vec![];
     let mut y = u * 0.01;
     let mut row = |v: &mut Vec<(Rect, Part)>, high: f32, p: Part| {
@@ -112,7 +127,7 @@ pub(super) fn parts(r: &Room) -> (Vec<(Rect, Part)>, f32) {
         v.push((rect(x + (i % 2) as f32 * (cw + gap), top + (i / 2) as f32 * (ch + gap), cw, ch), Part::Style(i)));
     }
     let mut y = top + Style::ALL.len().div_ceil(2) as f32 * (ch + gap) + u * 0.02;
-    for i in 0..TOGGLES.len() - 1 {
+    for i in (0..TOGGLES.len() - 1).filter(|i| !r.ios || ![SPOTIFY, OVER, OVER + 1].contains(i)) {
         v.push((rect(x, y, w, u * 0.12), Part::Toggle(i)));
         y += u * 0.12;
     }
@@ -124,7 +139,8 @@ pub(super) fn parts(r: &Room) -> (Vec<(Rect, Part)>, f32) {
             y += u * 0.16;
         }
     }
-    for i in 0..HOURS {
+    // iOS lets no app draw over others.
+    for i in (0..HOURS).filter(|i| !r.ios || *i != STAY) {
         v.push((rect(x, y, w, u * 0.16), Part::Slider(i)));
         y += u * 0.16;
     }
@@ -142,6 +158,11 @@ pub(super) fn parts(r: &Room) -> (Vec<(Rect, Part)>, f32) {
         v.push((rect(x + i as f32 * pw, y, pw, u * 0.17), Part::Preset(i)));
     }
     y += u * 0.17;
+    // The system's own bar lies over the end.
+    let end = u * 0.05 + if r.column.is_some() { r.bar.h } else { r.bar.h - u * 0.13 };
+    if r.ios {
+        return (v, y + end);
+    }
     v.push((rect(x, y, w, u * 0.12), Part::Head("Updates")));
     y += u * 0.12;
     v.push((rect(x, y, w, u * 0.12), Part::Toggle(TOGGLES.len() - 1)));
@@ -149,8 +170,7 @@ pub(super) fn parts(r: &Room) -> (Vec<(Rect, Part)>, f32) {
     let side = u * 0.32;
     v.push((rect(x, y, w - side, u * 0.14), Part::Version));
     v.push((rect(x + w - side, y + u * 0.01, side, u * 0.12), Part::Check));
-    // Android's own bar lies over the end.
-    (v, y + u * 0.14 + u * 0.05 + (r.bar.h - u * 0.13))
+    (v, y + u * 0.14 + end)
 }
 
 fn full_button(q: Rect, u: f32) -> Rect {
@@ -284,6 +304,7 @@ impl Player {
             _ => None,
         });
         s.hold = Some(Hold { x, y, slider, sliding: None });
+        s.touched = Some(Instant::now());
         moved
     }
     pub(super) fn drag_sheet(&mut self, x: f32, y: f32) -> bool {
@@ -309,6 +330,7 @@ impl Player {
         let r = self.room();
         let area = list(&r);
         if !area.has(x, y) {
+            // Beside the songs they are always open.
             self.shell.settings = false;
             return Tap::Nothing;
         }
@@ -397,6 +419,15 @@ impl Player {
 
     /// Draws the bar, or as much of the sheet as has come up. Returns whether it moves.
     pub(super) fn settings(&mut self, r: &Room, w: f32, h: f32, dt: f32) -> bool {
+        if let Some(c) = r.column {
+            // They come in from the right with the songs, and the seam is a thin line.
+            let away = c.w * (1.0 - smooth(self.shell.reveal()));
+            self.p.fill(rect(c.x + away, 0.0, c.w, h), 0.0, self.look.raised.mix(self.look.bg, if self.look.you { 0.0 } else { 0.5 }), 1.0);
+            self.p.fill(rect(c.x + away, 0.0, 1.5, h), 0.0, self.look.line, 1.0);
+            self.label("Settings", c.x + away + r.u * 0.05, self.shell.edges.0 + r.u * 0.075, r.u * 0.042, 700, Align::Left, self.look.text, 1.0);
+            self.sheet_parts(r, (away, 0.0), dt);
+            return away > 0.0 || self.music.playing || self.shell.sheet.used();
+        }
         // A little below 0 or above 1 while it springs; `k` stays inside.
         let open = self.shell.drawer.x;
         let k = open.clamp(0.0, 1.0);
@@ -424,6 +455,14 @@ impl Player {
             self.shell.sheet.knobs = None;
             return false;
         }
+        self.sheet_parts(r, (0.0, shift), dt);
+        // The demos keep singing.
+        true
+    }
+
+    /// Everything in the list, moved by `away` while it comes in.
+    fn sheet_parts(&mut self, r: &Room, away: (f32, f32), dt: f32) {
+        let shift = away.1;
         self.knobs(dt);
         let v = self.shell.sheet.speed;
         if v != 0.0 {
@@ -432,6 +471,7 @@ impl Player {
             self.shell.sheet.speed = if v.abs() < 24.0 { 0.0 } else { v };
         }
         let mut area = list(r);
+        area.x += away.0;
         area.y += shift;
         area.h += (-shift).max(0.0);
         // The screen may have been turned since.
@@ -439,14 +479,13 @@ impl Player {
         let up = self.shell.sheet.scroll;
         self.p.clip(area);
         for (mut q, part) in parts(r).0 {
+            q.x += away.0;
             q.y += area.y - up;
             if q.y < area.y + area.h && q.y + q.h > area.y {
-                self.part(q, part, u);
+                self.part(q, part, r.u);
             }
         }
         self.p.unclip();
-        // The demos keep singing.
-        true
     }
 
     fn part(&mut self, q: Rect, part: Part, u: f32) {

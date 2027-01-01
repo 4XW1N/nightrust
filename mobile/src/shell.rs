@@ -71,10 +71,14 @@ pub struct Shell {
     pub app: bool,
     /// Room Android's bars take at the top and bottom.
     pub edges: (f32, f32),
+    /// Width of the settings when they always stand at the right, as on an iPad; 0 on a phone.
+    pub column: f32,
+    /// On iOS the app can neither update itself nor see what other apps play.
+    pub ios: bool,
 }
 impl Shell {
     pub fn new() -> Shell {
-        Shell { side: None, top: Side::YouTubeMusic, grow: 0.0, reveal: 0.0, drawer: Spring::default(), pull: None, settings: false, sheet: Sheet::new(), last: Instant::now(), intro: INTRO, introduced: false, app: false, edges: (0.0, 0.0) }
+        Shell { side: None, top: Side::YouTubeMusic, grow: 0.0, reveal: 0.0, drawer: Spring::default(), pull: None, settings: false, sheet: Sheet::new(), last: Instant::now(), intro: INTRO, introduced: false, app: false, edges: (0.0, 0.0), column: 0.0, ios: cfg!(target_os = "ios") }
     }
     /// Plays the logo reveal, the first time only: the app can be left and opened again while it runs.
     fn introduce(&mut self) {
@@ -97,6 +101,9 @@ impl Shell {
     }
     pub fn close(&mut self) {
         (self.side, self.settings, self.reveal, self.pull) = (None, false, 0.0, None);
+    }
+    pub(super) fn reveal(&self) -> f32 {
+        self.reveal
     }
     pub(super) fn grown(&self) -> bool {
         self.grow >= 1.0
@@ -129,11 +136,29 @@ pub(super) struct Room {
     pub(super) news: bool,
     /// The sleep timer runs, and its length can be set.
     pub(super) timer: bool,
+    pub(super) ios: bool,
+    /// The settings that always stand beside the songs.
+    pub(super) column: Option<Rect>,
 }
 fn room(w: f32, h: f32, edges: (f32, f32)) -> Room {
     let u = super::layout(w, h).u;
     let (top, low) = (edges.0 + u * 0.15, edges.1 + u * 0.13);
-    Room { u, header: rect(0.0, 0.0, w, top), bar: rect(0.0, h - low, w, low), page: rect(0.0, top, w, h - low - top), news: false, timer: false }
+    Room { u, header: rect(0.0, 0.0, w, top), bar: rect(0.0, h - low, w, low), page: rect(0.0, top, w, h - low - top), news: false, timer: false, ios: false, column: None }
+}
+/// The songs keep the measures of a phone, and the settings stand beside them.
+fn wide_room(w: f32, h: f32, edges: (f32, f32), column: f32) -> Room {
+    let (u, left) = (column, w - column);
+    let (top, low) = (edges.0 + u * 0.15, edges.1);
+    Room {
+        u,
+        header: rect(0.0, 0.0, left, top),
+        bar: rect(0.0, h - low, left, low),
+        page: rect(0.0, top, left, h - low - top),
+        news: false,
+        timer: false,
+        ios: false,
+        column: Some(rect(left, 0.0, column, h)),
+    }
 }
 impl Room {
     /// The part of the page below the tabs.
@@ -186,7 +211,10 @@ impl Player {
     pub(super) fn room(&self) -> Room {
         use crate::update::State::*;
         let news = matches!(*self.update.lock().unwrap(), Available(_) | Downloading(_) | Installing);
-        Room { news, timer: self.music.stop_time().is_some(), ..room(self.size.0, self.size.1, self.shell.edges) }
+        let ((w, h), s) = (self.size, &self.shell);
+        // Beside a second app there may be too little room for both.
+        let r = if s.column > 0.0 && w >= s.column * 1.9 { wide_room(w, h, s.edges, s.column) } else { room(w, h, s.edges) };
+        Room { news: news && !s.ios, timer: self.music.stop_time().is_some(), ios: s.ios, ..r }
     }
 
     /// A finger comes down. Returns whether it is on the settings bar, or on the top of the open sheet.
@@ -194,6 +222,9 @@ impl Player {
         self.shell.pull = None;
         let (r, s) = (self.room(), &self.shell);
         if !self.starting() || s.side.is_none() || !s.grown() {
+            return false;
+        }
+        if r.column.is_some() {
             return false;
         }
         let on = if s.settings { y >= r.header.h && y < super::sheet::list(&r).y } else { r.bar.has(x, y) };
@@ -224,15 +255,24 @@ impl Player {
 
     /// Heights taken by the header and the closed settings bar.
     pub fn hole(&self) -> [f32; 2] {
-        let r = room(self.size.0, self.size.1, self.shell.edges);
+        let r = self.room();
         [r.header.h, r.bar.h]
+    }
+
+    /// Width taken by the settings at the right.
+    pub fn beside(&self) -> f32 {
+        self.room().column.map_or(0.0, |c| c.w)
+    }
+    /// Whether a touch lands on the settings that always stand at the right.
+    pub(super) fn on_column(&self, x: f32, y: f32) -> bool {
+        self.starting() && self.shell.side.is_some() && self.shell.grown() && self.room().column.is_some_and(|c| c.has(x, y))
     }
 
     /// Whether a touch here belongs to the page below.
     pub fn through(&self, x: f32, y: f32) -> bool {
         let s = &self.shell;
         self.signing && self.starting() && s.side.is_some() && s.grow >= 1.0 && !s.settings
-            && room(self.size.0, self.size.1, s.edges).page.has(x, y)
+            && self.room().page.has(x, y)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -268,14 +308,16 @@ impl Player {
         let mut moving = self.shell.step(dt);
         let r = self.room();
         let (g, u, top) = (smooth(self.shell.grow), r.u, self.shell.top);
+        // The halves fill the whole screen, with or without settings beside the songs.
+        let v = super::layout(w, h).u;
         let reveal = if self.signing { self.shell.reveal } else { 0.0 };
         let half = h / 2.0;
-        let big = u * 0.085;
+        let big = v * 0.085;
         let name = self.p.text_width("NightRust", UI, 1.0, 600) + 1.3;
         let pill = big * 2.1;
         let other = top.other();
         if g < 1.0 {
-            self.side(other, 0.0, w, h, &r, pill);
+            self.side(other, 0.0, w, h, v, pill);
             let seam = w * glide(self.shell.part(HANDOVER, 0.5));
             self.p.fill(rect((w - seam) / 2.0, half - 1.0, seam, 2.0), 0.0, self.look.line, 1.0);
         }
@@ -291,7 +333,7 @@ impl Player {
             let y = if top == Side::Spotify { half * (1.0 - g) } else { 0.0 };
             self.p.fill(rect(0.0, y, w, mix(half, h, g)), 0.0, c, 1.0);
         }
-        self.side(top, g, w, h, &r, pill);
+        self.side(top, g, w, h, v, pill);
         // The songs run under everything that follows.
         let inside = g >= 1.0 && !self.signing && self.shell.side.is_some();
         if inside {
@@ -302,7 +344,7 @@ impl Player {
         // The corner shows the other service, because a touch there switches to it.
         if g > 0.0 {
             let small = u * 0.038;
-            self.p.icon(other.icon(), w - u * 0.05 - small, self.shell.edges.0 + u * 0.075, small, Rgb::WHITE, g);
+            self.p.icon(other.icon(), r.page.w - u * 0.05 - small, self.shell.edges.0 + u * 0.075, small, Rgb::WHITE, g);
         }
 
         // The name travels from the middle to the header.
@@ -328,7 +370,8 @@ impl Player {
             moving |= self.settings(&r, w, h, dt);
         }
         // As on the PC, the light shows while something plays and while it is being set up.
-        if self.cfg.show_glow && !self.signing && (self.music.playing || self.shell.drawer.x > 0.0) {
+        let setting = self.shell.drawer.x > 0.0 || r.column.is_some() && self.shell.sheet.used();
+        if self.cfg.show_glow && !self.signing && (self.music.playing || setting) {
             self.edge_light();
             moving = true;
         }
@@ -340,8 +383,8 @@ impl Player {
         if s == Side::Spotify { self.look.raised } else { self.look.bg }
     }
     /// A half with its logo and name; `g` is how far it has grown.
-    fn side(&mut self, s: Side, g: f32, w: f32, h: f32, r: &Room, pill: f32) {
-        let (half, u) = (h / 2.0, r.u);
+    fn side(&mut self, s: Side, g: f32, w: f32, h: f32, u: f32, pill: f32) {
+        let half = h / 2.0;
         let (y0, y1) = if s == Side::YouTubeMusic { (self.shell.edges.0, half - pill / 2.0) } else { (half + pill / 2.0, h - self.shell.edges.1) };
         // After the logo reveal the halves come in from the top and the bottom.
         let come = glide(self.shell.part(HANDOVER, 0.5));
@@ -355,7 +398,11 @@ impl Player {
         if a > 0.0 {
             self.p.icon(s.icon(), w / 2.0, mid - k * 0.75, k * (1.0 + g), Rgb::WHITE, a);
             self.label(s.name(), w / 2.0, mid + k * 0.95, k * 0.56, 600, Align::Center, self.look.text, a);
-            let hint = if s == Side::Spotify && !self.cfg.spotify_here { "Plays in the Spotify app" } else { s.hint() };
+            let hint = match s {
+                _ if self.shell.ios => Side::YouTubeMusic.hint(),
+                Side::Spotify if !self.cfg.spotify_here => "Plays in the Spotify app",
+                _ => s.hint(),
+            };
             self.label(hint, w / 2.0, mid + k * 1.6, k * 0.32, 400, Align::Center, self.look.text, a * 0.75);
         }
     }
@@ -391,7 +438,7 @@ impl Player {
     /// Starts what a side plays with. Spotify's own app needs nothing here, so what plays goes on.
     fn enter(&mut self, side: Side) -> Tap {
         self.signing = false;
-        self.shell.app = side == Side::Spotify && !self.cfg.spotify_here && self.music.service != Service::Spotify;
+        self.shell.app = side == Side::Spotify && !self.cfg.spotify_here && !self.shell.ios && self.music.service != Service::Spotify;
         if self.shell.app {
             return Tap::Nothing;
         }
@@ -413,8 +460,8 @@ impl Player {
     }
 
     pub(super) fn tap_shell(&mut self, x: f32, y: f32) -> Tap {
-        let (w, h) = self.size;
-        let r = room(w, h, self.shell.edges);
+        let h = self.size.1;
+        let r = self.room();
         if self.shell.side.is_none() {
             // A touch during the logo reveal only ends it.
             if std::mem::replace(&mut self.shell.intro, INTRO) < INTRO {
@@ -427,23 +474,23 @@ impl Player {
         if self.shell.grow < 1.0 {
             return Tap::Nothing;
         }
-        if self.shell.settings {
+        if self.shell.settings || self.on_column(x, y) {
             return self.tap_sheet(x, y);
         }
         if self.browse.menu.is_some() {
             self.tap_menu(&r, x, y);
             return Tap::Nothing;
         }
-        if r.bar.has(x, y) {
+        if r.column.is_none() && r.bar.has(x, y) {
             self.shell.settings = true;
             return Tap::Nothing;
         }
         if r.header.has(x, y) {
             // The name leads back to the two halves.
-            if x < w / 2.0 {
+            if x < r.page.w / 2.0 {
                 self.signing = false;
                 self.shell.close();
-            } else if x > w - r.u * 0.2 {
+            } else if x > r.page.w - r.u * 0.2 {
                 let to = self.shell.top.other();
                 self.shell.stay(to);
                 return self.enter(to);
@@ -465,16 +512,17 @@ impl Player {
         if !self.shell.grown() {
             return None;
         }
-        if self.shell.settings {
+        if self.shell.settings || self.on_column(x, y) {
             return self.aim_sheet(x, y);
         }
         if self.browse.menu.is_some() {
             return self.aim_menu(&r, x, y);
         }
-        if r.bar.has(x, y) {
+        if r.column.is_none() && r.bar.has(x, y) {
             return aim(rect(u * 0.03, r.bar.y + u * 0.004, w - u * 0.06, u * 0.122), u * 0.06);
         }
         if r.header.has(x, y) {
+            let w = r.page.w;
             let (mid, d) = (self.shell.edges.0 + u * 0.075, u * 0.055);
             let name = (self.p.text_width("NightRust", UI, 1.0, 600) + 1.3) * u * 0.052;
             return match () {
@@ -705,6 +753,81 @@ mod tests {
             p.drag(w / 2.0, h);
             p.release(0.0, 0.0);
             assert!(!p.shell.settings);
+        }
+    }
+
+    /// iPads in pixels, upright and on their side, and one beside another app.
+    const PADS: [(f32, f32); 5] = [(2360.0, 1640.0), (1640.0, 2360.0), (2732.0, 2048.0), (2048.0, 2732.0), (1488.0, 2266.0)];
+    fn pad(w: f32, h: f32) -> Player {
+        let mut p = player();
+        (p.size, p.access) = ((w, h), Access::Nothing);
+        (p.shell.column, p.shell.ios, p.shell.edges) = (680.0, true, (48.0, 40.0));
+        p.shell.stay(Side::YouTubeMusic);
+        p
+    }
+
+    #[test]
+    fn on_an_ipad_the_settings_stand_beside_the_songs() {
+        use super::super::sheet::{list, parts};
+        for (w, h) in PADS {
+            let mut p = pad(w, h);
+            p.frame(w, h, 0.0, false);
+            let r = p.room();
+            let c = r.column.expect("no column");
+            assert!(r.page.x + r.page.w <= c.x && c.x + c.w <= w && r.page.w >= r.u * 0.99, "{w}x{h}");
+            assert_eq!(p.beside(), 680.0);
+            for (q, part) in parts(&r).0 {
+                assert!(q.x >= c.x && q.x + q.w <= w, "{part:?} leaves the column on {w}x{h}");
+            }
+            let l = p.parts(&r);
+            assert!(l.field.x + l.field.w <= c.x);
+            // A switch works at once, and nothing closes the column.
+            let (x, y) = (c.x + c.w / 2.0, list(&r).y);
+            let q = parts(&r).0.into_iter().find(|q| q.1 == super::super::sheet::Part::Style(1)).unwrap().0;
+            assert_eq!(p.tap(x, y + r.u * 0.06), Tap::Full);
+            p.set_night(false);
+            p.tap(q.x + q.w / 2.0, y + q.y + q.h / 2.0);
+            assert!(p.cfg.style == crate::config::Style::ALL[1]);
+            assert_eq!(p.tap(x, r.header.h / 2.0), Tap::Nothing);
+            assert!(p.shell.side.is_some() && !p.shell.settings);
+            // It scrolls under a finger, and the songs do not.
+            let page = p.music.page().scroll;
+            p.press(x, h * 0.8);
+            assert!(p.drag(x, h * 0.8 - 300.0));
+            p.release(0.0, 0.0);
+            assert_eq!(p.music.page().scroll, page);
+            // The header's ends belong to the songs' side.
+            assert_eq!(p.tap(r.page.w - r.u * 0.088, r.header.h - r.u * 0.075), Tap::StartSpotify);
+            p.tap(r.u * 0.1, r.header.h - r.u * 0.075);
+            assert!(p.shell.side.is_none());
+        }
+        // Beside another app there is only room for the phone's layout.
+        let mut p = pad(1000.0, 2000.0);
+        assert!(p.room().column.is_none() && p.beside() == 0.0);
+        p.tap(500.0, 1995.0);
+        assert!(p.shell.settings);
+    }
+
+    #[test]
+    fn a_sign_in_page_stays_clear_of_the_column() {
+        let mut p = pad(2360.0, 1640.0);
+        p.signing = true;
+        assert!(p.through(500.0, 800.0) && !p.through(2000.0, 800.0));
+    }
+
+    #[test]
+    fn ios_offers_only_what_it_can_do() {
+        use super::super::sheet::{Part, parts};
+        for (w, h) in SCREENS {
+            let mut p = player();
+            (p.size, p.access, p.shell.ios) = ((w, h), Access::Nothing, true);
+            p.cfg.spotify_here = false;
+            assert_eq!(p.tap(w / 2.0, h * 0.8), Tap::StartSpotify);
+            assert!(!p.outside());
+            let all: Vec<Part> = parts(&p.room()).0.into_iter().map(|q| q.1).collect();
+            for no in [Part::News, Part::Version, Part::Check, Part::Toggle(4), Part::Toggle(5)] {
+                assert!(!all.contains(&no), "{no:?} is shown");
+            }
         }
     }
 
