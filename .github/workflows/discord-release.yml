@@ -96,9 +96,9 @@ jobs:
 
           assets = [a for a in release["assets"]
                     if a["state"] == "uploaded" and not a["name"].lower().endswith(SKIP)]
-          # The copy under the old name is only there for updates from NightRust 3.3.1 and older.
+          # Copies under the old name are only there for updates from NightRust 3.3.1 and older.
           names = {a["name"] for a in assets}
-          assets = [a for a in assets if not (a["name"].startswith("nightrust-setup-")
+          assets = [a for a in assets if not (a["name"].startswith("nightrust-")
                     and a["name"].replace("nightrust-", "nightline-", 1) in names)]
           order = [p for p, _ in PLATFORMS] + ["Other"]
           assets.sort(key=lambda a: order.index(platform(a["name"])))
