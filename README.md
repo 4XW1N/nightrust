@@ -1,6 +1,6 @@
 # Nightline
 
-**Your music, with words that move.** Nightline is a music player for Windows and Android with animated, word-by-word lyrics in the colours of the album cover. It can draw them over your Windows desktop, or over other apps on Android. It comes in two editions, NightRust and NightBlood.
+**Your music, with words that move.** Nightline is a music player for Windows, Android, iPhone, iPad and Mac with animated, word-by-word lyrics in the colours of the album cover. It can draw them over your Windows desktop, or over other apps on Android. It comes in two editions, NightRust and NightBlood.
 
 [Website](https://4xw1n.github.io/nightrust/) · [Download](https://github.com/4XW1N/nightrust/releases/latest) · [Privacy policy](https://4xw1n.github.io/nightrust/privacy.html) · [Terms of service](https://4xw1n.github.io/nightrust/terms.html)
 
@@ -10,7 +10,7 @@
 
 Nightline is one app with two editions, because the line keeps the blood from going rusty.
 
-- **NightRust** is written in Rust. It is the one that opens first, and the one on Android.
+- **NightRust** is written in Rust. It is the one that opens first, and the one on Android, iPhone, iPad and Mac.
 - **NightBlood** is written in [Blood](https://github.com/anomalyco/blood) and always opens in blood red. It is for Windows only and needs Windows 10 version 1903 or later.
 
 The Windows setup installs both. Switch whenever you like with **Edition** in the settings: the app closes and opens again in the other one, with the same settings and sign-ins.
@@ -33,7 +33,7 @@ Both apps have all three. Expressive follows Material 3 and takes its colours fr
 
 ## What it does
 
-On Windows and Android:
+On Windows, Android, iPhone, iPad and Mac:
 
 - Plays YouTube Music or Spotify with your own account.
 - Shuffles, and repeats the queue or one song.
@@ -81,6 +81,11 @@ You need 64-bit Windows 10 (1809 or later) or Windows 11. The player uses Micros
 You need Android 8 or later. The edge light over other apps needs Android 9.
 
 To show the edge light and lyrics over other apps, switch on **Show over other apps** in Nightline's settings, then turn on Nightline in Android's accessibility settings. If Android says the setting is restricted, open Nightline's page in Android's app settings, tap the three dots, choose **Allow restricted settings** and try again. Nightline uses the service only to draw.
+
+## Install on iPhone, iPad and Mac
+
+- **iPhone and iPad (iOS 16 or later):** download the `.ipa` from the [latest release](https://github.com/4XW1N/nightrust/releases/latest) and install it with a sideloading app such as AltStore or SideStore. It isn't signed for the App Store.
+- **Mac (macOS 13 or later, Apple silicon or Intel):** download the `.dmg` or `.zip` from the [latest release](https://github.com/4XW1N/nightrust/releases/latest) and drag Nightline into Applications. It isn't notarised, so for the first launch right-click the app, choose **Open**, then **Open** again.
 
 ## Shortcuts
 

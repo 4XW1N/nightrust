@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Nightline: lyrics that move with the music</title>
-<meta name="description" content="A music player for Windows and Android that puts animated, word-by-word lyrics on your screen.">
+<meta name="description" content="A music player for Windows, Android, iPhone, iPad and Mac that puts animated, word-by-word lyrics on your screen.">
 <meta name="theme-color" content="#000000">
 <link rel="icon" href="favicon.ico">
 <style>
@@ -350,7 +350,7 @@ if (document.documentElement.classList.contains('intro')) played = new Promise(o
     <p class="say late">Nightline plays YouTube Music and Spotify, and puts every word on your screen as it is sung.</p>
     <div class="act late">
       <a class="get" id="get" href="https://github.com/4XW1N/nightrust/releases/latest"><span class="key"><span class="under" aria-hidden="true"><svg viewBox="0 0 20 20"><path class="arrow" d="M10 3v9M6 8.5l4 4 4-4M4 16.5h12"/><path class="tick" d="M4.5 10.5l4 4 7-8"/></svg></span><span class="face"><span class="label">Download for Windows</span><svg aria-hidden="true" viewBox="0 0 20 20"><path class="arrow" d="M10 3v9M6 8.5l4 4 4-4M4 16.5h12"/></svg></span><span class="curl" aria-hidden="true"><span class="flap"></span></span></span></a>
-      <a href="#install" id="other">Also for Android</a>
+      <a href="#install" id="other">Also for Android, iPhone, iPad and Mac</a>
     </div>
   </div>
 </div>
@@ -455,6 +455,18 @@ if (document.documentElement.classList.contains('intro')) played = new Promise(o
       <li>Press <b>Install</b>. It also updates an older NightRust.</li>
     </ol>
     <a class="get" href="https://github.com/4XW1N/nightrust/releases/latest"><span class="key"><span class="under" aria-hidden="true"><svg viewBox="0 0 20 20"><path class="arrow" d="M10 3v9M6 8.5l4 4 4-4M4 16.5h12"/><path class="tick" d="M4.5 10.5l4 4 7-8"/></svg></span><span class="face"><span class="label">Download for Android</span><svg aria-hidden="true" viewBox="0 0 20 20"><path class="arrow" d="M10 3v9M6 8.5l4 4 4-4M4 16.5h12"/></svg></span><span class="curl" aria-hidden="true"><span class="flap"></span></span></span></a></div>
+  <div class="way"><h3>On iPhone and iPad</h3><p class="quiet">iOS 16 or later.</p>
+    <ol>
+      <li>Download the <b>.ipa</b> file from the latest release and open it in a sideloading app such as AltStore or SideStore.</li>
+      <li>The app isn't signed for the App Store, so you install it with your own signing certificate.</li>
+    </ol>
+    <a class="get" href="https://github.com/4XW1N/nightrust/releases/latest"><span class="key"><span class="under" aria-hidden="true"><svg viewBox="0 0 20 20"><path class="arrow" d="M10 3v9M6 8.5l4 4 4-4M4 16.5h12"/><path class="tick" d="M4.5 10.5l4 4 7-8"/></svg></span><span class="face"><span class="label">Download for iPhone and iPad</span><svg aria-hidden="true" viewBox="0 0 20 20"><path class="arrow" d="M10 3v9M6 8.5l4 4 4-4M4 16.5h12"/></svg></span><span class="curl" aria-hidden="true"><span class="flap"></span></span></span></a></div>
+  <div class="way"><h3>On Mac</h3><p class="quiet">macOS 13 or later, Apple silicon or Intel.</p>
+    <ol>
+      <li>Download the <b>.dmg</b> file (or the .zip) from the latest release and open it.</li>
+      <li>Drag Nightline into Applications. The app isn't notarised, so for the first launch right-click it, choose <b>Open</b>, then <b>Open</b> again.</li>
+    </ol>
+    <a class="get" href="https://github.com/4XW1N/nightrust/releases/latest"><span class="key"><span class="under" aria-hidden="true"><svg viewBox="0 0 20 20"><path class="arrow" d="M10 3v9M6 8.5l4 4 4-4M4 16.5h12"/><path class="tick" d="M4.5 10.5l4 4 7-8"/></svg></span><span class="face"><span class="label">Download for Mac</span><svg aria-hidden="true" viewBox="0 0 20 20"><path class="arrow" d="M10 3v9M6 8.5l4 4 4-4M4 16.5h12"/></svg></span><span class="curl" aria-hidden="true"><span class="flap"></span></span></span></a></div>
 </div></section>
 <section id="discord"><div class="grid talk">
   <div class="words"><h2 class="head">Join our Discord</h2>
@@ -538,7 +550,10 @@ toggle.hidden = false;
 toggle.onclick = () => { try { localStorage.setItem('motion', still ? 'on' : 'off'); } catch {} location.reload(); };
 
 // The first button is for the device that is looking.
-if (/Android/i.test(navigator.userAgent)) { $('get').querySelector('.label').textContent = 'Download for Android'; $('other').textContent = 'Also for Windows'; }
+const ua = navigator.userAgent;
+if (/Android/i.test(ua)) { $('get').querySelector('.label').textContent = 'Download for Android'; $('other').textContent = 'Also for Windows, iPhone, iPad and Mac'; }
+else if (/iPhone|iPad|iPod/i.test(ua)) { $('get').querySelector('.label').textContent = 'Download for iPhone and iPad'; $('other').textContent = 'Also for Windows, Android and Mac'; }
+else if (/Macintosh/i.test(ua)) { $('get').querySelector('.label').textContent = 'Download for Mac'; $('other').textContent = 'Also for Windows, Android, iPhone and iPad'; }
 for (const get of document.querySelectorAll('.get')) {
   const label = get.querySelector('.label'), says = label.textContent;
   const ready = () => { get.classList.remove('gone', 'down'); label.textContent = says; get.style.minWidth = ''; };
