@@ -86,8 +86,9 @@ jobs:
           PLATFORMS = [
               ("Windows", (".exe", ".msi", ".msix")),
               ("Android", (".apk", ".aab")),
+              ("iOS", (".ipa",)),
+              ("macOS", (".dmg", ".pkg", ".zip")),
               ("Linux", (".appimage", ".deb", ".rpm", ".flatpak")),
-              ("macOS", (".dmg", ".pkg")),
           ]
           SKIP = (".sha256", ".sha512", ".sig", ".asc", ".blockmap", ".json", ".yml", ".txt")
 
