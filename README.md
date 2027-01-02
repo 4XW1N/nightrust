@@ -2,7 +2,7 @@
 
 **Your music, with words that move.** Nightline is a music player for Windows, Android, iPhone, iPad and Mac with animated, word-by-word lyrics in the colours of the album cover. It can draw them over your Windows desktop, or over other apps on Android. It comes in two editions, NightRust and NightBlood.
 
-[Website](https://4xw1n.github.io/nightrust/) · [Download](https://github.com/4XW1N/nightrust/releases/latest) · [Privacy policy](https://4xw1n.github.io/nightrust/privacy.html) · [Terms of service](https://4xw1n.github.io/nightrust/terms.html)
+[Website](https://4xw1n.github.io/nightline/) · [Download](https://github.com/4XW1N/nightline/releases/latest) · [Privacy policy](https://4xw1n.github.io/nightline/privacy.html) · [Terms of service](https://4xw1n.github.io/nightrust/terms.html)
 
 ![The night screen: a clock, lyrics and a glow around the edges](docs/img/night.jpg)
 
@@ -66,7 +66,7 @@ Lyrics come from [LRCLIB](https://lrclib.net), with [NetEase Cloud Music](https:
 
 ![The animated setup, half way through installing](docs/img/setup.jpg)
 
-1. Download the setup from the [latest release](https://github.com/4XW1N/nightrust/releases/latest) and open it.
+1. Download the setup from the [latest release](https://github.com/4XW1N/nightline/releases/latest) and open it.
 2. The file isn't signed, so Windows may show a warning. Choose **More info**, then **Run anyway**.
 3. Pick a folder and a memory limit (400 MB or more) if you want different ones, then press **Install**. No administrator rights needed.
 
@@ -74,7 +74,7 @@ You need 64-bit Windows 10 (1809 or later) or Windows 11. The player uses Micros
 
 ## Install on Android
 
-1. On your phone, download the APK from the [latest release](https://github.com/4XW1N/nightrust/releases/latest) and open it.
+1. On your phone, download the APK from the [latest release](https://github.com/4XW1N/nightline/releases/latest) and open it.
 2. Allow your browser or file app to install apps if Android asks.
 3. Press **Install**. It also updates an older NightRust.
 
@@ -84,8 +84,8 @@ To show the edge light and lyrics over other apps, switch on **Show over other a
 
 ## Install on iPhone, iPad and Mac
 
-- **iPhone and iPad (iOS 16 or later):** download the `.ipa` from the [latest release](https://github.com/4XW1N/nightrust/releases/latest) and install it with a sideloading app such as AltStore or SideStore. It isn't signed for the App Store.
-- **Mac (macOS 13 or later, Apple silicon or Intel):** download the `.dmg` or `.zip` from the [latest release](https://github.com/4XW1N/nightrust/releases/latest) and drag Nightline into Applications. It isn't notarised, so for the first launch right-click the app, choose **Open**, then **Open** again.
+- **iPhone and iPad (iOS 16 or later):** download the `.ipa` from the [latest release](https://github.com/4XW1N/nightline/releases/latest) and install it with a sideloading app such as AltStore or SideStore. It isn't signed for the App Store.
+- **Mac (macOS 13 or later, Apple silicon or Intel):** download the `.dmg` or `.zip` from the [latest release](https://github.com/4XW1N/nightline/releases/latest) and drag Nightline into Applications. It isn't notarised, so for the first launch right-click the app, choose **Open**, then **Open** again.
 
 ## Shortcuts
 
